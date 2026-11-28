@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.3
+
+### Added
+
+- Check for stable updates from the app menu and open GitHub Releases for manual download and installation.
+
 ## 0.9.2
 
 ### Added

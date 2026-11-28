@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct MutyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = AppModel()
+    @StateObject private var updateChecker = UpdateChecker()
     @ObservedObject private var highlights = OutputHighlightStore.shared
     @ViewState private var showingSettings = false
     @AppStorage("showButtonBar") private var showButtonBar = true
@@ -62,6 +63,11 @@ struct MutyApp: App {
         .windowToolbarStyle(.unifiedCompact)
         .defaultSize(width: 1150, height: 740)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button(updateChecker.checking ? "Checking for Updates…" : "Check for Updates…") {
+                    updateChecker.check()
+                }.disabled(updateChecker.checking)
+            }
             CommandGroup(replacing: .appSettings) {}
             CommandGroup(replacing: .systemServices) {}
             CommandGroup(replacing: .newItem) {

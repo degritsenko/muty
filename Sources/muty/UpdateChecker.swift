@@ -1,0 +1,74 @@
+import AppKit
+import Foundation
+
+@MainActor
+final class UpdateChecker: ObservableObject {
+    @Published private(set) var checking = false
+    private let releasesURL = URL(string: "https://github.com/degritsenko/muty/releases/latest")!
+
+    private struct Release: Decodable {
+        let tag_name: String
+        let draft: Bool
+        let prerelease: Bool
+    }
+
+    func check() {
+        guard !checking else { return }
+        checking = true
+        Task {
+            defer { checking = false }
+            do {
+                var request = URLRequest(url: URL(string: "https://api.github.com/repos/degritsenko/muty/releases/latest")!)
+                request.timeoutInterval = 20
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                request.setValue("muty", forHTTPHeaderField: "User-Agent")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse else { throw MutyError("Invalid update response.") }
+                guard http.statusCode == 200 else {
+                    throw MutyError(http.statusCode == 403 || http.statusCode == 429
+                        ? "GitHub temporarily limited update checks. Try again later."
+                        : "Could not check for updates (HTTP \(http.statusCode)).")
+                }
+                let release = try JSONDecoder().decode(Release.self, from: data)
+                let latest = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
+                guard !release.draft, !release.prerelease,
+                      let remote = Self.version(latest),
+                      let currentString = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                      let current = Self.version(currentString) else {
+                    throw MutyError("Could not determine the release version.")
+                }
+                let alert = NSAlert()
+                if current.lexicographicallyPrecedes(remote) {
+                    alert.messageText = "muty \(latest) is available"
+                    alert.informativeText = "You are using \(currentString). Open GitHub Releases to read the changes and download the update. Install it manually."
+                    alert.addButton(withTitle: "Open Release")
+                    alert.addButton(withTitle: "Later")
+                    if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasesURL) }
+                } else {
+                    alert.messageText = "You’re up to date"
+                    alert.informativeText = "You are using muty \(currentString). Latest stable release: \(latest)."
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                }
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Could Not Check for Updates"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "OK")
+                alert.addButton(withTitle: "Open Releases")
+                if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(releasesURL) }
+            }
+        }
+    }
+
+    private static func version(_ string: String) -> [Int]? {
+        let parts = string.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        let numbers = parts.compactMap { part -> Int? in
+            guard !part.isEmpty, part.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return Int(part)
+        }
+        return numbers.count == 3 ? numbers : nil
+    }
+}
