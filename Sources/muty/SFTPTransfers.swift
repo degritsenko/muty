@@ -11,10 +11,23 @@ struct SFTPTransfersView: View {
     private var done: Int { queue.items.filter { $0.state == .done }.count }
     private var actionsDisabled: Bool { browser.busy || browser.disconnected }
     private var summary: String {
-        var counts = ["\(done) transferred"]
+        var counts = ["\(queue.completedFileCount) of \(queue.fileCount) files"]
         if waiting > 0 { counts.append("\(waiting) waiting") }
         if !interrupted.isEmpty { counts.append("\(interrupted.count) interrupted") }
+        if let total = queue.totalFileBytes {
+            counts.append(Self.bytes(queue.copiedFileBytes) + " / " + Self.bytes(total))
+        }
+        if queue.running && !queue.paused, let rate = queue.bytesPerSecond {
+            counts.append(Self.bytes(rate) + "/s")
+        }
+        if let seconds = queue.remainingSeconds, seconds.isFinite, seconds < Double(Int.max) {
+            counts.append("~" + String(max(1, Int(seconds / 60))) + " min left")
+        }
         return counts.joined(separator: " · ")
+    }
+
+    private static func bytes(_ value: Double) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(min(Double(Int64.max - 1024), max(0, value))), countStyle: .file)
     }
 
     var body: some View {

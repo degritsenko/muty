@@ -4,6 +4,18 @@ import Foundation
 @MainActor
 final class UpdateChecker: ObservableObject {
     @Published private(set) var checking = false
+    private var startupCheckStarted = false
+
+    init() {
+        UserDefaults.standard.register(defaults: ["checkUpdatesOnLaunch": true])
+    }
+
+    func checkOnStartup() {
+        guard !startupCheckStarted else { return }
+        startupCheckStarted = true
+        if UserDefaults.standard.bool(forKey: "checkUpdatesOnLaunch") { check(automatically: true) }
+    }
+
     private let releasesURL = URL(string: "https://github.com/degritsenko/muty/releases/latest")!
 
     private struct Release: Decodable {
@@ -12,7 +24,7 @@ final class UpdateChecker: ObservableObject {
         let prerelease: Bool
     }
 
-    func check() {
+    func check(automatically: Bool = false) {
         guard !checking else { return }
         checking = true
         Task {
@@ -40,18 +52,26 @@ final class UpdateChecker: ObservableObject {
                 }
                 let alert = NSAlert()
                 if current.lexicographicallyPrecedes(remote) {
+                    if automatically {
+                        while !NSApp.isActive || NSApp.modalWindow != nil || NSApp.keyWindow?.attachedSheet != nil {
+                            try await Task.sleep(for: .seconds(1))
+                        }
+                        guard UserDefaults.standard.bool(forKey: "checkUpdatesOnLaunch") else { return }
+                    }
                     alert.messageText = "muty \(latest) is available"
                     alert.informativeText = "You are using \(currentString). Open GitHub Releases to read the changes and download the update. Install it manually."
                     alert.addButton(withTitle: "Open Release")
                     alert.addButton(withTitle: "Later")
                     if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasesURL) }
                 } else {
+                    guard !automatically else { return }
                     alert.messageText = "You’re up to date"
-                    alert.informativeText = "You are using muty \(currentString). Latest stable release: \(latest)."
+                    alert.informativeText = "You are using muty \(currentString). Latest version: \(latest)."
                     alert.addButton(withTitle: "OK")
                     alert.runModal()
                 }
             } catch {
+                guard !automatically else { return }
                 let alert = NSAlert()
                 alert.messageText = "Could Not Check for Updates"
                 alert.informativeText = error.localizedDescription

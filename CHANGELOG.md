@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.9.4
+
+### Added
+
+- Mark the active button set and shorten long command tooltips.
+- Check for updates at startup by default, with an option to disable; notify only when a newer release is available.
+- Search within each terminal pane using the tab bar search button or Command-F; close with Escape while keeping the query.
+- Focus the active SFTP filename filter with Command-F and show filtered and selected item counts.
+- Compare remote editor conflicts with a read-only server snapshot, save drafts locally, or reload from the server after confirming discarded changes.
+- Show SFTP queue byte totals, transfer rate and estimated remaining time when sufficient progress data is available.
+
+### Fixed
+
+- Preserve explicit Button Bar choices and duplicated temporary tab selections; switch references to Default when removing a set.
+- Restore saved tabs in their last SSH or SFTP mode, including after reconnect; retain the previous SFTP directories.
+- Show SFTP connection and reconnect screens without briefly displaying the terminal; support Enter to reconnect.
+- Keep tabs accessible in narrow split panels with scroll arrows and automatic positioning of the selected tab.
+- Register the resize cursor on the SFTP Local/Remote divider and suppress the oversized focus effect on workspace dividers.
+- Preserve the active input focus when a background SFTP tab reconnects.
+- Keep conflict actions usable in narrow editor windows and update transfer totals from actual progress.
+- Move focus from button name to command with Tab in the Button Bar editor.
+
+### Changed
+
+- Move Bookmarks to an icon beside Remote Copy, removing the separate header row.
+- Use “Latest version” in the update check result.
+
 ## 0.9.3
 
 ### Added

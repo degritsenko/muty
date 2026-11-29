@@ -4,40 +4,14 @@ import UniformTypeIdentifiers
 struct SFTPBrowserView: View {
     @ObservedObject var browser: SFTPBrowserModel
     let endpoint: String
+    var visible = true
     @ViewState private var visibleOperationID: UUID?
     @ViewState private var statusShownAt: ContinuousClock.Instant?
-    @ObservedObject private var bookmarks = SFTPBookmarks.shared
-
-    private var destinationBookmarks: [SFTPBookmark] {
-        guard let destination = browser.bookmarkDestination else { return [] }
-        return (bookmarks.byDestination[destination] ?? []).sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
-        }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
-            if browser.bookmarkDestination != nil {
-                HStack {
-                    Spacer()
-                    Menu("Bookmarks", systemImage: "bookmark") {
-                        Button("Add Current Directories…") { browser.promptForBookmark() }
-                        if !destinationBookmarks.isEmpty {
-                            Divider()
-                            ForEach(destinationBookmarks) { bookmark in
-                                Button(bookmark.name) { browser.openBookmark(bookmark) }
-                            }
-                            Menu("Remove Bookmark") {
-                                ForEach(destinationBookmarks) { bookmark in
-                                    Button(bookmark.name, role: .destructive) { browser.removeBookmark(bookmark) }
-                                }
-                            }
-                        }
-                    }.disabled(browser.busy || browser.disconnected || browser.remotePath.isEmpty)
-                }.controlSize(.small).padding(.horizontal, 8).padding(.vertical, 4)
-            }
             HSplitView {
                 SFTPFilePane(browser: browser, queue: browser.transferQueue, remote: false, title: "Local")
+                    .background(SFTPDividerCursor(enabled: visible))
                 SFTPFilePane(browser: browser, queue: browser.transferQueue, remote: true, title: "Remote · " + endpoint)
             }
             SFTPTransfersView(queue: browser.transferQueue, browser: browser)
@@ -104,6 +78,41 @@ struct SFTPBrowserView: View {
     }
 }
 
+private struct SFTPBookmarksMenu: View {
+    @ObservedObject var browser: SFTPBrowserModel
+    @ObservedObject private var bookmarks = SFTPBookmarks.shared
+
+    private var destinationBookmarks: [SFTPBookmark] {
+        guard let destination = browser.bookmarkDestination else { return [] }
+        return (bookmarks.byDestination[destination] ?? []).sorted {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    var body: some View {
+        Menu("Bookmarks", systemImage: "bookmark") {
+            Button("Add Current Directories…") { browser.promptForBookmark() }
+            if !destinationBookmarks.isEmpty {
+                Divider()
+                ForEach(destinationBookmarks) { bookmark in
+                    Button(bookmark.name) { browser.openBookmark(bookmark) }
+                }
+                Menu("Remove Bookmark") {
+                    ForEach(destinationBookmarks) { bookmark in
+                        Button(bookmark.name, role: .destructive) { browser.removeBookmark(bookmark) }
+                    }
+                }
+            }
+        }
+        .labelStyle(.iconOnly)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Bookmarks")
+        .accessibilityLabel("Bookmarks")
+        .disabled(browser.busy || browser.disconnected || browser.remotePath.isEmpty)
+    }
+}
+
 private struct SFTPFilePane: View {
     static let dragType = "local.muty.sftp-items"
     @ObservedObject var browser: SFTPBrowserModel
@@ -133,6 +142,7 @@ private struct SFTPFilePane: View {
     @ViewState private var renaming: BrowserFile?
     @ViewState private var sortOrder = [KeyPathComparator(\BrowserFile.name)]
     @ViewState private var nameFilter = ""
+    @FocusState private var filterFocused: Bool
     private var files: [BrowserFile] {
         (remote ? browser.visibleRemote : browser.visibleLocal).filter {
             nameFilter.isEmpty || $0.name.localizedStandardContains(nameFilter)
@@ -235,6 +245,9 @@ private struct SFTPFilePane: View {
                 Button("Copy", systemImage: remote ? "arrow.left" : "arrow.right") {
                     transfer(selection.wrappedValue)
                 }.disabled(browser.busy || browser.disconnected || browser.remotePath.isEmpty || selectedFiles.isEmpty)
+                if remote && browser.bookmarkDestination != nil {
+                    SFTPBookmarksMenu(browser: browser)
+                }
             }
             HStack(spacing: 6) {
                 Button { browser.navigateHistory(remote: remote, forward: false) } label: {
@@ -269,6 +282,7 @@ private struct SFTPFilePane: View {
             HStack(spacing: 6) {
                 Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
                 TextField("Filter names", text: $nameFilter)
+                    .focused($filterFocused)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel(remote ? "Filter remote filenames" : "Filter local filenames")
                 if !nameFilter.isEmpty {
@@ -348,10 +362,20 @@ private struct SFTPFilePane: View {
                 if file.isDirectory || file.isSymlink { navigate(file.path) }
                 else if remote { browser.openEditor(file, readOnly: false) }
             }
-            Text("\(files.count) items").font(.system(size: 10)).foregroundStyle(.secondary)
+            Text("\(files.count) of \((remote ? browser.visibleRemote : browser.visibleLocal).count) · \(selectedFiles.count) selected").font(.system(size: 10)).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(8).frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
+        .simultaneousGesture(TapGesture().onEnded { browser.activePaneRemote = remote })
+        .onChange(of: filterFocused) { _, focused in
+            if focused { browser.activePaneRemote = remote }
+        }
+        .onChange(of: browser.filterFocusRequest) { _, _ in
+            if browser.activePaneRemote == remote { filterFocused = true }
+        }
+        .onChange(of: selection.wrappedValue) { _, values in
+            if !values.isEmpty { browser.activePaneRemote = remote }
+        }
         .onDrop(of: remote ? [UTType.fileURL.identifier] : [Self.dragType], isTargeted: nil, perform: drop)
         .controlSize(.small)
         .onAppear { path = directory }

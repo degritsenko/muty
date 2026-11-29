@@ -18,7 +18,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
             throw MutyError("Transfer is too large or deeply nested.")
           }
           let a = try source.resourceValues(forKeys: [
-            .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey,
+            .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
           ])
           guard a.isSymbolicLink != true else { throw MutyError("Symbolic links are not copied.") }
           if a.isDirectory == true {
@@ -39,7 +39,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
             jobs.append(
               .init(
                 kind: .upload, source: source.resolvingSymlinksInPath().path,
-                destination: destination))
+                destination: destination, size: a.fileSize.map { UInt64(max(0, $0)) }))
           }
         }
         for file in files {
@@ -64,7 +64,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
               throw MutyError("Directory changed while preparing transfer.")
             }
           } else {
-            jobs.append(.init(kind: .download, source: source, destination: destination))
+            jobs.append(.init(kind: .download, source: source, destination: destination, size: a.size))
           }
         }
         for file in files { try visit(file.path, try BrowserFile.join(target, file.name), 0) }

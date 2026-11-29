@@ -192,9 +192,7 @@ struct TerminalWorkspace<Pane: View>: View {
 
     private func tabBar(_ group: AppModel.TabGroup, connections: [UUID: SSHConnection], index: Int, split: Bool) -> some View {
         HStack(spacing: 8) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                    HStack(spacing: 2) {
+            PaneTabStrip(tabs: group.tabs, selected: group.selected) {
                         ForEach(group.tabs, id: \.self) { id in
                             if let connection = connections[id] {
                                 SessionTab(connection: connection, model: model, selected: group.selected == id,
@@ -206,20 +204,27 @@ struct TerminalWorkspace<Pane: View>: View {
                                     }
                             }
                         }
-                    }.padding(.horizontal, 6).padding(.vertical, 2)
-                }
-                .scrollIndicators(.hidden)
-                .onChange(of: group.selected, initial: true) { _, selected in
-                    if let selected { proxy.scrollTo(selected) }
-                }
-                .onChange(of: group.tabs) { _, _ in
-                    if let selected = group.selected { proxy.scrollTo(selected) }
-                }
             }
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .clipped()
             if let id = group.selected, let connection = connections[id],
                connection.profile.connectionType == .ssh, !connection.profile.tunnelOnly,
                connection.profile.sshEnabled, connection.profile.sftpEnabled {
-                SessionModePicker(connection: connection, model: model).padding(.trailing, 8)
+                SessionModePicker(connection: connection, model: model)
+                    .fixedSize().layoutPriority(1).padding(.trailing, 8)
+            }
+            if let id = group.selected, let connection = connections[id],
+               !connection.showingSFTP, !connection.profile.tunnelOnly {
+                Button {
+                    model.selectTab(id)
+                    model.requestFind()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .buttonStyle(.plain)
+                .help("Find in terminal (⌘F)")
+                .accessibilityLabel("Find in terminal")
+                .padding(.trailing, 8)
             }
             if split && !group.tabs.isEmpty {
                 sessionMenu(group, index: index) {
@@ -331,6 +336,7 @@ private struct SplitDividerControls: ViewModifier {
     func body(content: Content) -> some View {
         content
             .focusable()
+            .focusEffectDisabled()
             .onKeyPress(decrease) { adjust(-0.05); return .handled }
             .onKeyPress(increase) { adjust(0.05); return .handled }
             .accessibilityLabel(label)
@@ -349,5 +355,85 @@ private struct SplitDividerControls: ViewModifier {
         guard next != fraction else { return }
         fraction = next
         save()
+    }
+}
+
+private struct PaneTabStrip<Content: View>: View {
+    let tabs: [UUID]
+    let selected: UUID?
+    @ViewBuilder var content: () -> Content
+    @ViewState private var contentWidth: CGFloat = 0
+    @StateObject private var scrolling = TabStripScrolling()
+
+    var body: some View {
+        GeometryReader { geometry in
+            ScrollViewReader { proxy in
+                let overflowing = contentWidth > geometry.size.width
+                HStack(spacing: 2) {
+                    if overflowing {
+                        Button {
+                            scrolling.scroll(direction: -1)
+                        } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(.plain).help("Scroll tabs left")
+                        .accessibilityLabel("Scroll tabs left")
+                    }
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 2) { content() }
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(TabStripScrollLocator(scrolling: scrolling))
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
+                    }
+                    .scrollIndicators(.hidden)
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .clipped()
+                    if overflowing {
+                        Button {
+                            scrolling.scroll(direction: 1)
+                        } label: { Image(systemName: "chevron.right") }
+                        .buttonStyle(.plain).help("Scroll tabs right")
+                        .accessibilityLabel("Scroll tabs right")
+                    }
+                }
+                .frame(height: geometry.size.height)
+                .onChange(of: selected, initial: true) { _, id in reveal(id, proxy: proxy) }
+                .onChange(of: tabs) { _, _ in reveal(selected, proxy: proxy) }
+                .onChange(of: geometry.size.width) { _, _ in reveal(selected, proxy: proxy) }
+                .onChange(of: overflowing) { _, _ in reveal(selected, proxy: proxy) }
+            }
+        }
+    }
+
+    private func reveal(_ id: UUID?, proxy: ScrollViewProxy) {
+        guard let id else { return }
+        proxy.scrollTo(id, anchor: .center)
+    }
+}
+
+private final class TabStripScrolling: ObservableObject {
+    weak var scrollView: NSScrollView?
+    func scroll(direction: CGFloat) {
+        guard let scrollView, let document = scrollView.documentView else { return }
+        let clip = scrollView.contentView
+        let x = min(max(0, document.bounds.width - clip.bounds.width),
+                    max(0, clip.bounds.minX + direction * clip.bounds.width * 0.75))
+        clip.scroll(to: NSPoint(x: x, y: clip.bounds.minY))
+        scrollView.reflectScrolledClipView(clip)
+    }
+}
+
+private struct TabStripScrollLocator: NSViewRepresentable {
+    let scrolling: TabStripScrolling
+    func makeNSView(context: Context) -> Locator { Locator() }
+    func updateNSView(_ view: Locator, context: Context) {
+        view.scrolling = scrolling
+        view.locate()
+    }
+    final class Locator: NSView {
+        weak var scrolling: TabStripScrolling?
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); locate() }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        func locate() {
+            scrolling?.scrollView = enclosingScrollView
+        }
     }
 }

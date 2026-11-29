@@ -26,6 +26,7 @@ struct SFTPTransfer: Codable, Identifiable {
   var state: State = .waiting
   var error: String?
   var privilege: Privilege?
+  var size: UInt64? = nil
   var isUpload: Bool { kind == .upload || kind == .uploadDirectory }
   var isDirectory: Bool { kind == .uploadDirectory || kind == .downloadDirectory }
   var canRetry: Bool { state == .failed || state == .cancelled || state == .interrupted }
@@ -107,6 +108,42 @@ final class SFTPTransferQueue: ObservableObject {
   }
   @Published private(set) var paused = false
   @Published private(set) var running = false
+  @Published private(set) var transferredBytes: [UUID: UInt64] = [:]
+  @Published private(set) var bytesPerSecond: Double?
+  private var speedSamples: [(time: TimeInterval, bytes: UInt64)] = []
+
+  var fileCount: Int { items.filter { !$0.isDirectory }.count }
+  var completedFileCount: Int { items.filter { !$0.isDirectory && $0.state == .done }.count }
+  var totalFileBytes: Double? {
+    let files = items.filter { !$0.isDirectory && $0.state != .skipped }
+    guard !files.isEmpty, files.allSatisfy({ $0.size != nil }) else { return nil }
+    return files.reduce(0) { $0 + Double($1.size ?? 0) }
+  }
+  var copiedFileBytes: Double {
+    items.filter { !$0.isDirectory && $0.state != .skipped }.reduce(0) { total, item in
+      total + Double(item.state == .done ? (item.size ?? transferredBytes[item.id] ?? 0) : (transferredBytes[item.id] ?? 0))
+    }
+  }
+  var remainingSeconds: Double? {
+    guard running, !paused, let rate = bytesPerSecond, rate > 0,
+          let total = totalFileBytes, total > copiedFileBytes,
+          !items.contains(where: { $0.state == .failed || $0.state == .cancelled || $0.state == .interrupted }) else { return nil }
+    return (total - copiedFileBytes) / rate
+  }
+
+  private func recordProgress(_ value: SFTPProgress, id: UUID) {
+    transferredBytes[id] = value.bytes
+    if let index = items.firstIndex(where: { $0.id == id }), let total = value.total {
+      items[index].size = max(total, value.bytes)
+    }
+    let now = ProcessInfo.processInfo.systemUptime
+    speedSamples.append((now, value.bytes))
+    speedSamples.removeAll { now - $0.time > 5 }
+    guard !paused, let first = speedSamples.first, now - first.time >= 2,
+          value.bytes >= first.bytes else { bytesPerSecond = nil; return }
+    bytesPerSecond = Double(value.bytes - first.bytes) / (now - first.time)
+  }
+
   var localPath: String?
   var remotePath: String?
   private var owner: UUID?
@@ -155,12 +192,16 @@ final class SFTPTransferQueue: ObservableObject {
   func pause(owner: UUID) {
     guard self.owner == owner, running else { return }
     paused = true
+    speedSamples = []
+    bytesPerSecond = nil
     executor?.setPaused(true)
   }
 
   func resume(owner: UUID) {
     guard self.owner == owner else { return }
     paused = false
+    speedSamples = []
+    bytesPerSecond = nil
     executor?.setPaused(false)
   }
 
@@ -238,11 +279,16 @@ final class SFTPTransferQueue: ObservableObject {
     }
     guard !paused, !awaitingStart || transferID != nil else { return }
     running = true
+    bytesPerSecond = nil
+    speedSamples = []
     var allChoice: SFTPConflictResolution.Choice?
     while operation == token, !cancelled, !Task.isCancelled, !paused,
       let index = items.firstIndex(where: { $0.state == .waiting && $0.privilege == privilege && (transferID == nil || $0.id == transferID) })
     {
       let transfer = items[index]
+      transferredBytes[transfer.id] = 0
+      speedSamples = []
+      bytesPerSecond = nil
       items[index].state = .copying
       saveItems([items[index]])
       status("Copying " + (transfer.source as NSString).lastPathComponent)
@@ -281,13 +327,18 @@ final class SFTPTransferQueue: ObservableObject {
           items[index].destination = target
           saveItems([items[index]])
         }
+        speedSamples = [(ProcessInfo.processInfo.systemUptime, 0)]
         try await executor.copy(transfer, to: target, replace: exists && choice == .replace) {
           [weak self] value in
           guard let self, self.operation == token, !self.cancelled else { return }
+          self.recordProgress(value, id: transfer.id)
           progress(value)
         }
         // A completed atomic copy stays done even if cancel arrived just after commit.
         guard operation == token else { break }
+        if let copied = transferredBytes[transfer.id], !transfer.isDirectory {
+          items[index].size = copied
+        }
         items[index].state = .done
       } catch {
         guard operation == token else { break }

@@ -24,6 +24,13 @@ struct RemoteTextSnapshot: Equatable {
     }
 }
 
+struct RemoteTextConflict: LocalizedError {
+    let latest: RemoteTextSnapshot
+    var errorDescription: String? {
+        "The file changed on the server. Your draft is still available."
+    }
+}
+
 @MainActor private final class RemoteEditorWindow: NSWindow {
     var saveAction: (() -> Void)?
     var findAction: (() -> Void)?
@@ -53,6 +60,14 @@ struct RemoteTextSnapshot: Equatable {
     private let editor = NSTextView()
     private let saveButton = NSButton(title: "Save", target: nil, action: nil)
     private let message = NSTextField(wrappingLabelWithString: "")
+    private let compareButton = NSButton(title: "Compare Versions…", target: nil, action: nil)
+    private let reloadButton = NSButton(title: "Reload from Server…", target: nil, action: nil)
+    private let reloadDocument: (() async throws -> RemoteTextSnapshot)?
+    private let conflictPanel = NSStackView()
+    private var draftButton: NSButton?
+    private let path: String
+    private let endpoint: String?
+    private var conflictingSnapshot: RemoteTextSnapshot?
     private var snapshot: RemoteTextSnapshot
     private let readOnly: Bool
     private let usesYAMLIndentation: Bool
@@ -63,8 +78,11 @@ struct RemoteTextSnapshot: Equatable {
     private var dirty: Bool { editor.string != snapshot.text }
 
     init(path: String, endpoint: String? = nil, snapshot: RemoteTextSnapshot, readOnly: Bool, tabGroupID: UUID,
+         reload: (() async throws -> RemoteTextSnapshot)? = nil,
          save: @escaping (Data, RemoteTextSnapshot) async throws -> RemoteTextSnapshot) {
+        self.reloadDocument = reload
         self.snapshot = snapshot; self.readOnly = readOnly; self.saveDocument = save
+        self.path = path; self.endpoint = endpoint
         usesYAMLIndentation = ["yaml", "yml"].contains((path as NSString).pathExtension.lowercased())
         let window = RemoteEditorWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 580),
                                         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -96,16 +114,31 @@ struct RemoteTextSnapshot: Equatable {
         editor.string = snapshot.text; editor.delegate = self; scroll.documentView = editor
         let find = NSButton(title: "Find…", target: self, action: #selector(findText))
         find.bezelStyle = .rounded
+        let saveDraft = NSButton(title: "Save Draft Locally…", target: self, action: #selector(saveDraftClicked))
+        draftButton = saveDraft
+        saveDraft.bezelStyle = .rounded; saveDraft.isHidden = readOnly
+        compareButton.target = self; compareButton.action = #selector(compareClicked)
+        compareButton.bezelStyle = .rounded; compareButton.isHidden = true
+        reloadButton.target = self; reloadButton.action = #selector(reloadClicked)
+        reloadButton.bezelStyle = .rounded; reloadButton.isHidden = true
         saveButton.target = self; saveButton.action = #selector(saveClicked); saveButton.bezelStyle = .rounded
         saveButton.isHidden = readOnly
         let close = NSButton(title: "Close", target: self, action: #selector(closeClicked)); close.bezelStyle = .rounded
         message.font = .systemFont(ofSize: 11); message.textColor = .secondaryLabelColor
-        let buttons = NSStackView(views: [message, find, saveButton, close]); buttons.orientation = .horizontal; buttons.spacing = 8
+        let conflictDraft = NSButton(title: "Save Draft Locally…", target: self, action: #selector(saveDraftClicked))
+        conflictDraft.bezelStyle = .rounded
+        let conflictActions = RemoteConflictActions(views: [compareButton, reloadButton, conflictDraft])
+        conflictActions.spacing = 8
+        conflictPanel.orientation = .vertical; conflictPanel.alignment = .leading; conflictPanel.spacing = 6
+        conflictPanel.addArrangedSubview(NSTextField(labelWithString: "File changed on server"))
+        conflictPanel.addArrangedSubview(conflictActions)
+        conflictPanel.isHidden = true
+        let buttons = NSStackView(views: [message, find, saveDraft, saveButton, close]); buttons.orientation = .horizontal; buttons.spacing = 8
         message.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let metadata = NSTextField(wrappingLabelWithString: "Saving replaces the file. ACLs, extended attributes, and hard links are not preserved.")
         metadata.font = .systemFont(ofSize: 11)
         metadata.textColor = .secondaryLabelColor
-        let stack = NSStackView(views: readOnly ? [pathLabel, scroll, buttons] : [pathLabel, metadata, scroll, buttons]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
+        let stack = NSStackView(views: readOnly ? [pathLabel, scroll, buttons] : [pathLabel, metadata, conflictPanel, scroll, buttons]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
         guard let content = window.contentView else { return }
         content.addSubview(stack); stack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -117,6 +150,8 @@ struct RemoteTextSnapshot: Equatable {
             buttons.widthAnchor.constraint(equalTo: stack.widthAnchor),
             pathLabel.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
+        if !readOnly { conflictPanel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+        conflictActions.widthAnchor.constraint(equalTo: conflictPanel.widthAnchor).isActive = true
         if !readOnly { metadata.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         window.initialFirstResponder = editor; window.center(); update()
     }
@@ -158,8 +193,11 @@ struct RemoteTextSnapshot: Equatable {
         update()
     }
     private func update() {
+        conflictPanel.isHidden = conflictingSnapshot == nil
+        draftButton?.isHidden = readOnly || conflictingSnapshot != nil
         window?.isDocumentEdited = dirty
         saveButton.isEnabled = dirty && !saving && !readOnly && !disconnected
+        reloadButton.isEnabled = !saving && !disconnected
         editor.isEditable = !readOnly && !saving
     }
     func connectionEnded() {
@@ -171,6 +209,56 @@ struct RemoteTextSnapshot: Equatable {
         editor.performFindPanelAction(item)
     }
     @objc private func saveClicked() { save() }
+    @objc private func saveDraftClicked() {
+        let panel = NSSavePanel()
+        panel.title = "Save Local Draft"
+        panel.prompt = "Save Local Draft"
+        panel.nameFieldStringValue = (path as NSString).lastPathComponent
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try BackupArchive.write(snapshot.encode(editor.string), to: url)
+            message.stringValue = "Draft copy saved locally."
+        } catch {
+            message.stringValue = error.localizedDescription
+        }
+    }
+    @objc private func reloadClicked() {
+        guard !saving, !disconnected, let reloadDocument else { return }
+        let alert = NSAlert()
+        alert.messageText = "Discard your draft and reload from server?"
+        alert.informativeText = "Your unsaved changes will be lost. Save a local draft first if you want to keep them."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Discard and Reload")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        saving = true; message.stringValue = "Reloading…"; update()
+        Task { [self] in
+            do {
+                let latest = try await reloadDocument()
+                snapshot = latest; editor.string = latest.text
+                editor.undoManager?.removeAllActions()
+                conflictingSnapshot = nil; compareButton.isHidden = true; reloadButton.isHidden = true
+                message.stringValue = "Reloaded from server"
+            } catch { message.stringValue = error.localizedDescription }
+            saving = false; update()
+        }
+    }
+    @objc private func compareClicked() {
+        guard let latest = conflictingSnapshot else { return }
+        let server = RemoteTextEditor(path: path, endpoint: endpoint, snapshot: latest, readOnly: true,
+                                      tabGroupID: UUID()) { _, _ in
+            throw MutyError("The server comparison is read-only.")
+        }
+        server.window?.title = "Server Version — " + (path as NSString).lastPathComponent
+        server.window?.tabbingMode = .disallowed
+        server.showWindow(nil)
+        if let original = window, let comparison = server.window, let visible = original.screen?.visibleFrame {
+            let halfWidth = max(500, visible.width / 2)
+            original.setFrame(NSRect(x: visible.minX, y: visible.minY, width: halfWidth, height: visible.height), display: true)
+            comparison.setFrame(NSRect(x: visible.maxX - halfWidth, y: visible.minY,
+                                       width: halfWidth, height: visible.height), display: true)
+        }
+        server.activate()
+    }
     @objc private func closeClicked() { window?.performClose(nil) }
     private func save(closeAfter: Bool = false) {
         guard !saving, !disconnected, !readOnly, dirty else { return }
@@ -179,8 +267,12 @@ struct RemoteTextSnapshot: Equatable {
         Task { [self] in
             do {
                 snapshot = try await saveDocument(data, expected)
+                conflictingSnapshot = nil; compareButton.isHidden = true; reloadButton.isHidden = true
                 message.stringValue = "Saved"; saving = false; update()
                 if closeAfter { window?.close() }
+            } catch let conflict as RemoteTextConflict {
+                conflictingSnapshot = conflict.latest; compareButton.isHidden = false; reloadButton.isHidden = reloadDocument == nil
+                saving = false; message.stringValue = conflict.localizedDescription; update()
             } catch {
                 saving = false; message.stringValue = error.localizedDescription; update()
             }
@@ -199,4 +291,12 @@ struct RemoteTextSnapshot: Equatable {
         return result == .alertSecondButtonReturn
     }
     func windowWillClose(_ notification: Notification) { onClose?(); Self.openEditors[editorID] = nil }
+}
+
+@MainActor private final class RemoteConflictActions: NSStackView {
+    override func layout() {
+        let desired: NSUserInterfaceLayoutOrientation = bounds.width < 600 ? .vertical : .horizontal
+        if orientation != desired { orientation = desired; alignment = desired == .vertical ? .leading : .centerY }
+        super.layout()
+    }
 }

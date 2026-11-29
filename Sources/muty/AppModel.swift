@@ -189,6 +189,14 @@ final class AppModel: ObservableObject {
         selectTab(candidates[(current + direction + candidates.count) % candidates.count])
     }
 
+    func requestFind() {
+        if let connection = selectedConnection, connection.showingSFTP, let browser = connection.fileBrowser {
+            browser.focusFilter()
+        } else {
+            terminalFindRequest = UUID()
+        }
+    }
+
     @Published var terminalFindRequest = UUID()
     @Published var quickConnect = false
     static let localShellButtonBarKey = "localShellButtonBarSet"
@@ -303,6 +311,8 @@ final class AppModel: ObservableObject {
                     for (index, saved) in document.tabs.enumerated() {
                         guard let profile = profiles.first(where: { $0.id == saved.profileID }) else { continue }
                         let tab = SSHConnection(profile: profile, manual: false, credentials: passwordStore, deferredStart: true)
+                        tab.restoreSFTPOnReady = saved.showingSFTP == true && profile.connectionType == .ssh && profile.sftpEnabled && !profile.tunnelOnly
+                        tab.showingSFTP = tab.restoreSFTPOnReady
                         tab.tabName = saved.name
                         tab.buttonBarSelection = saved.buttonBarSelection
                         configurePasswordSaving(tab)
@@ -510,6 +520,37 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    func removeButtonBarSet(_ id: UUID) throws {
+        guard !readOnly else { throw MutyError("Profiles are read-only.") }
+        let buttons = SendStringButtonStore.shared
+        let checkpoint = buttons.checkpoint()
+        let value = id.uuidString
+        let affectedProfiles = Set(profiles.filter { $0.buttonBarSet == value }.map(\.id))
+        var updated = profiles
+        for index in updated.indices where updated[index].buttonBarSet == value {
+            updated[index].buttonBarSet = ""
+        }
+        try buttons.removeSet(id)
+        do {
+            if !affectedProfiles.isEmpty { try saveCatalog(updated, folders: emptyFolders) }
+        } catch {
+            buttons.rollback(checkpoint)
+            throw error
+        }
+        profiles = updated
+        for tab in tabs {
+            let profileMatched = tab.profile.buttonBarSet == value || (!tab.temporary && affectedProfiles.contains(tab.profile.id))
+            if tab.profile.buttonBarSet == value { tab.profile.buttonBarSet = "" }
+            if tab.buttonBarSelection == .named(id) || (tab.buttonBarSelection == nil && profileMatched) {
+                tab.buttonBarSelection = .defaultSet
+            }
+        }
+        if UserDefaults.standard.string(forKey: Self.localShellButtonBarKey) == value {
+            UserDefaults.standard.set("", forKey: Self.localShellButtonBarKey)
+        }
+        persistWorkspace()
+    }
+
     func persistWorkspace() {
         guard workspaceReady, !workspaceBlocked, !readOnly,
               UserDefaults.standard.bool(forKey: "restoreTabsOnLaunch") else { return }
@@ -522,7 +563,7 @@ final class AppModel: ObservableObject {
             groups: splitGroups.map { $0.tabs.compactMap { indices[$0] } }
         )
         let document = WorkspaceDocument(
-            tabs: valid.map { .init(profileID: $0.profile.id, name: $0.tabName, buttonBarSelection: $0.buttonBarSelection) },
+            tabs: valid.map { .init(profileID: $0.profile.id, name: $0.tabName, showingSFTP: $0.showingSFTP || $0.restoreSFTPOnReady, buttonBarSelection: $0.buttonBarSelection) },
             selectedIndex: selectedTab.flatMap { indices[$0] }, split: split
         )
         do { try workspaceStore.save(document) }
@@ -1101,7 +1142,11 @@ final class AppModel: ObservableObject {
 
     func duplicateTab(_ connection: SSHConnection) {
         if connection.temporary {
+            let previousCount = tabs.count
             connect(connection.profile, manual: connection.manual, temporary: true)
+            if tabs.count == previousCount + 1 {
+                tabs.last?.buttonBarSelection = connection.buttonBarSelection
+            }
         } else if let current = profiles.first(where: { $0.id == connection.profile.id }) {
             if !current.sameDestination(as: connection.profile) {
                 guard confirm("Destination Changed", text: "Duplicate will connect to \(current.endpoint).") else { return }
@@ -1265,6 +1310,12 @@ final class AppModel: ObservableObject {
             guard let self, let connection else { return }
             self.noteTerminalOutput(connection)
         }
+        connection.onWorkspaceModeChanged = { [weak self] in self?.persistWorkspace() }
+        connection.onSFTPReady = { [weak self, weak connection] in
+            guard let self, let connection, connection.restoreSFTPOnReady else { return }
+            connection.restoreSFTPOnReady = false
+            connection.openFileBrowser(app: self)
+        }
         connection.onTerminalShown = { [weak self] in self?.clearVisibleOutputIndicators() }
         let connectionID = connection.id
         connection.resolveJumpProfile = { [weak self] id in
@@ -1286,7 +1337,7 @@ final class AppModel: ObservableObject {
         do { profile = try effectiveProfile(value) }
         catch { errorMessage = error.localizedDescription; return }
         let connection = SSHConnection(profile: profile, manual: manual, temporary: temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword)
-        if temporary, profile.connectionType == .localShell,
+        if temporary, profile.connectionType == .localShell, profile.buttonBarSet == nil,
            let selection = UserDefaults.standard.string(forKey: Self.localShellButtonBarKey) {
             connection.buttonBarSelection = UUID(uuidString: selection).map(ButtonBarSelection.named) ?? .defaultSet
         }
@@ -1350,6 +1401,10 @@ final class AppModel: ObservableObject {
         guard let index = tabs.firstIndex(where: { $0.id == connection.id }) else { return }
         replacement.tabName = connection.tabName
         replacement.buttonBarSelection = connection.buttonBarSelection
+        replacement.restoreSFTPOnReady = (connection.restoreSFTPOnReady || connection.showingSFTP)
+            && replacement.profile.connectionType == .ssh && replacement.profile.sftpEnabled
+            && !replacement.profile.tunnelOnly && replacement.profile.sameDestination(as: connection.profile)
+        replacement.showingSFTP = replacement.restoreSFTPOnReady
         if let group = splitGroups.firstIndex(where: { $0.tabs.contains(connection.id) }),
            let position = splitGroups[group].tabs.firstIndex(of: connection.id) {
             splitGroups[group].tabs[position] = replacement.id

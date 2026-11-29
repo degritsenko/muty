@@ -47,6 +47,8 @@ struct TerminalSearchField: NSViewRepresentable {
     static let toolbarFont = SavedSessionSearchField.toolbarFont
     @Binding var text: String
     let request: UUID
+    var cancel: (() -> Void)? = nil
+    var focusOnAppear = false
     var submit: () -> Void
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         var parent: TerminalSearchField
@@ -54,6 +56,13 @@ struct TerminalSearchField: NSViewRepresentable {
         init(_ parent: TerminalSearchField) { self.parent = parent; self.lastRequest = parent.request }
         func controlTextDidChange(_ notification: Notification) {
             if let field = notification.object as? NSSearchField { parent.text = field.stringValue }
+        }
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)), let cancel = parent.cancel {
+                cancel()
+                return true
+            }
+            return false
         }
         @objc func search(_ sender: NSSearchField) { parent.text = sender.stringValue; parent.submit() }
     }
@@ -64,6 +73,9 @@ struct TerminalSearchField: NSViewRepresentable {
         field.delegate = context.coordinator; field.target = context.coordinator; field.action = #selector(Coordinator.search(_:))
         field.sendsSearchStringImmediately = false; field.sendsWholeSearchString = true
         field.setAccessibilityLabel("Find in terminal")
+        if focusOnAppear {
+            DispatchQueue.main.async { field.window?.makeFirstResponder(field); field.selectText(nil) }
+        }
         return field
     }
     func updateNSView(_ field: NSSearchField, context: Context) {

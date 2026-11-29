@@ -188,6 +188,7 @@ struct AppSettingsView: View {
 
 private struct GeneralSettingsView: View {
     @ObservedObject var model: AppModel
+    @AppStorage("checkUpdatesOnLaunch") private var checkUpdatesOnLaunch = true
     @AppStorage("restoreTabsOnLaunch") private var restoreTabs = false
     @AppStorage("startupSessionID") private var startupSessionID = ""
     @AppStorage("startupEmptyAction") private var startupEmptyAction = "empty"
@@ -196,6 +197,9 @@ private struct GeneralSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                Toggle("Check for updates at startup", isOn: $checkUpdatesOnLaunch)
+                Text("Checks GitHub Releases. Updates are installed manually.").font(.caption).foregroundStyle(.secondary)
+                Divider()
                 Text("On launch").font(.headline)
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                     GridRow {

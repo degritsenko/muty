@@ -817,13 +817,14 @@ final class SFTPClient: @unchecked Sendable {
         try bytes.write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         try upload(file, to: path, replace: true, preserveOwnership: true, beforeCommit: {
-            guard try self.readDocument(path) == expected else {
-                throw MutyError("The file changed on the server. Your changes were not saved. Open the file again to compare; your draft is still available.")
+            let latest = try self.readDocument(path)
+            guard latest == expected else {
+                throw RemoteTextConflict(latest: latest)
             }
         }, progress: { _, _, _ in })
         let result = try readDocument(path)
         guard result.bytes == bytes else {
-            throw MutyError("The server file changed immediately after saving. Your draft remains open; reopen the server file to compare.")
+            throw RemoteTextConflict(latest: result)
         }
         return result
     }

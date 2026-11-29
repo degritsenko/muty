@@ -26,13 +26,13 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private var jumpReceipt: SSHAuthenticationReceipt?
     private var pendingTargetPassword: (() throws -> Void)?
     private var pendingJumpPassword: (() throws -> Void)?
-    @Published var showingSFTP = false { didSet { if !showingSFTP { onTerminalShown?() } } }
+    @Published var showingSFTP = false { didSet { if !showingSFTP { restoreSFTPOnReady = false; onTerminalShown?() }; onWorkspaceModeChanged?() } }
     @Published private(set) var fileBrowser: SFTPBrowserModel?
     private var tunnelObservation: AnyCancellable?
     @Published private(set) var activeTunnels: ActiveTunnelManager? {
         didSet { tunnelObservation = activeTunnels?.objectWillChange.sink { [weak self] in self?.objectWillChange.send() } }
     }
-    @Published private(set) var canOpenSFTP = false
+    @Published private(set) var canOpenSFTP = false { didSet { if canOpenSFTP { onSFTPReady?() } } }
     var transportReady: Bool { sharedTransport?.isReady == true }
     private var sharedTransport: SSHSharedTransport?
     @Published private(set) var status = "Not Started"
@@ -42,6 +42,9 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     @Published private(set) var remoteTitle: String?
     @Published var hasUnreadOutput = false
     var onTerminalOutput: (() -> Void)?
+    var restoreSFTPOnReady = false
+    var onSFTPReady: (() -> Void)?
+    var onWorkspaceModeChanged: (() -> Void)?
     var onTerminalShown: (() -> Void)?
     @Published private(set) var isLogging = false
     @Published private(set) var logURL: URL?
@@ -207,7 +210,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         }
         showingSFTP = true
         terminal.cancelPendingPaste()
-        terminal.window?.makeFirstResponder(nil)
+        if app.selectedTab == id { terminal.window?.makeFirstResponder(nil) }
         fileBrowser?.start()
     }
 

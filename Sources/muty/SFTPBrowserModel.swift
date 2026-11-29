@@ -45,6 +45,9 @@ struct SFTPBookmark: Codable, Identifiable {
     @Published private(set) var silentOperationID: UUID?
     @Published private(set) var busy = false { didSet { if busy && !oldValue { operationID = UUID() } } }
     @Published private(set) var disconnected = false
+    @Published var activePaneRemote = true
+    @Published private(set) var filterFocusRequest = UUID()
+    func focusFilter() { filterFocusRequest = UUID() }
     @Published private(set) var progress: SFTPProgress?
     @Published private(set) var status = ""
     @Published var error: String?
@@ -680,7 +683,13 @@ struct SFTPBookmark: Codable, Identifiable {
         if let existing = editors[key] { existing.activate(); return }
         run("Opening file…", work: { try $0.readDocument(file.path) }) { [weak self] snapshot in
             guard let self else { return }
-            let controller = RemoteTextEditor(path: file.path, endpoint: self.endpoint, snapshot: snapshot, readOnly: readOnly, tabGroupID: self.id) { [weak self] bytes, expected in
+            let controller = RemoteTextEditor(path: file.path, endpoint: self.endpoint, snapshot: snapshot, readOnly: readOnly, tabGroupID: self.id, reload: { [weak self] in
+                guard let self, !self.disconnected else { throw MutyError("SSH connection ended.") }
+                guard !self.busy else { throw MutyError("Another SFTP operation is running.") }
+                self.busy = true
+                defer { self.busy = false; self.refreshAfterRemovalIfNeeded() }
+                return try await self.client.perform { try $0.readDocument(file.path) }
+            }) { [weak self] bytes, expected in
                 guard let self, !self.disconnected else { throw MutyError("SSH connection ended.") }
                 guard !self.busy else { throw MutyError("Another SFTP operation is running. Try saving again when it finishes.") }
                 self.busy = true; self.status = "Saving file…"

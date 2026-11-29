@@ -9,8 +9,6 @@ struct ContentView: View {
     @ViewState private var outsideDismissEvent: Int?
     @ViewState private var dismissedByOutsideClick = false
     @FocusState private var sessionSearchFocused: Bool
-    @ViewState private var terminalQuery = ""
-    @ViewState private var matchFound = true
     @ViewState private var selectedRows: Set<SessionRowID> = []
     @ViewState private var expandedFolders: Set<String> = []
     @FocusState private var managerListFocused: Bool
@@ -129,24 +127,11 @@ struct ContentView: View {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 10) {
                     SavedSessionSearchField(model: model).frame(width: 190, height: 24)
-                    Divider().frame(height: 18).padding(.horizontal, 6)
-                    HStack(spacing: 4) {
-                        TerminalSearchField(text: $terminalQuery, request: model.terminalFindRequest) {
-                            findInTerminal(backward: false)
-                        }.frame(width: 190, height: 24)
-                        if !terminalQuery.isEmpty {
-                            Button { terminalQuery = ""; matchFound = true } label: { Image(systemName: "xmark.circle.fill") }.help("Clear search")
-                        }
-                        Button { findInTerminal(backward: true) } label: { Image(systemName: "chevron.up") }.help("Previous match")
-                        Button { findInTerminal(backward: false) } label: { Image(systemName: "chevron.down") }.help("Next match")
-                        if !matchFound { Image(systemName: "exclamationmark.magnifyingglass").help("No match found") }
-                    }.disabled(model.selectedConnection == nil)
+
                 }.controlSize(.small)
             }
         }
         .background(TabKeyboardShortcuts(model: model).frame(width: 0, height: 0))
-        .onChange(of: terminalQuery) { _, _ in matchFound = true }
-        .onChange(of: model.selectedTab) { _, _ in matchFound = true }
         .sheet(isPresented: $model.fullBackupExport) { FullBackupExportView(model: model) }
         .sheet(item: $model.lockedBackup) { BackupUnlockView(model: model, backup: $0) }
         .sheet(item: $model.configurationImport) { ConfigurationImportView(model: model, backup: $0) }
@@ -499,10 +484,7 @@ struct ContentView: View {
         .fixedSize()
     }
 
-    private func findInTerminal(backward: Bool) {
-        guard !terminalQuery.isEmpty, let terminal = model.selectedConnection?.terminal else { return }
-        matchFound = backward ? terminal.findPrevious(terminalQuery) : terminal.findNext(terminalQuery)
-    }
+
 
 }
 
@@ -660,6 +642,27 @@ private struct SessionPane: View {
     let selected: Bool
     @ViewState private var tunnelsVisible = false
 
+    @ViewState private var searchVisible = false
+    @ViewState private var terminalQuery = ""
+    @ViewState private var matchFound = true
+    @ViewState private var searchRequest = UUID()
+
+    private func openSearch() {
+        model.selectTab(connection.id)
+        searchVisible = true
+        searchRequest = UUID()
+    }
+
+    private func closeSearch() {
+        searchVisible = false
+        connection.terminal.window?.makeFirstResponder(connection.terminal)
+    }
+
+    private func findInTerminal(backward: Bool) {
+        guard !terminalQuery.isEmpty else { return }
+        matchFound = backward ? connection.terminal.findPrevious(terminalQuery) : connection.terminal.findNext(terminalQuery)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let tunnels = connection.activeTunnels, tunnels.entries.contains(where: { $0.active }) {
@@ -692,8 +695,15 @@ private struct SessionPane: View {
                 .allowsHitTesting(!connection.showingSFTP)
                 .accessibilityHidden(connection.showingSFTP)
                 .overlay {
-                    if connection.showingSFTP, let browser = connection.fileBrowser {
-                        SFTPBrowserView(browser: browser, endpoint: connection.profile.endpoint)
+                    if connection.showingSFTP && (connection.fileBrowser == nil || !connection.running) {
+                        SFTPConnectionPlaceholder(connection: connection, model: model, selected: selected)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(nsColor: .windowBackgroundColor))
+                    } else if connection.showingSFTP, let browser = connection.fileBrowser {
+                        SFTPBrowserView(browser: browser, endpoint: connection.profile.endpoint,
+                                        visible: model.splitGroups.isEmpty
+                                            ? model.selectedTab == connection.id
+                                            : model.splitGroups.contains { $0.selected == connection.id })
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Color(nsColor: .windowBackgroundColor))
                             .clipped()
@@ -703,7 +713,31 @@ private struct SessionPane: View {
                 Divider()
                 ConnectionStatusBar(connection: connection)
             }
-        }.onChange(of: selected) { _, selected in
+        }
+        .overlay(alignment: .topTrailing) {
+            if searchVisible && !connection.showingSFTP && !connection.profile.tunnelOnly {
+                HStack(spacing: 6) {
+                        TerminalSearchField(text: $terminalQuery, request: searchRequest, cancel: closeSearch, focusOnAppear: true) {
+                            findInTerminal(backward: false)
+                        }.frame(minWidth: 80, maxWidth: .infinity).frame(height: 24)
+                        Button { findInTerminal(backward: true) } label: { Image(systemName: "chevron.up") }.help("Previous match")
+                        Button { findInTerminal(backward: false) } label: { Image(systemName: "chevron.down") }.help("Next match")
+                        if !matchFound { Text("No match").font(.caption).foregroundStyle(.secondary) }
+                        Button(action: closeSearch) { Image(systemName: "xmark") }.help("Close search (Esc)")
+                }
+                .controlSize(.small)
+                .padding(8)
+                .frame(maxWidth: 380)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.5)))
+                .padding(10)
+            }
+        }
+        .onChange(of: terminalQuery) { _, _ in matchFound = true }
+        .onChange(of: model.terminalFindRequest) { _, _ in
+            if selected && !connection.showingSFTP { openSearch() }
+        }
+        .onChange(of: selected) { _, selected in
             if selected, connection.showingSFTP, let window = connection.terminal.window,
                window.firstResponder is ReconnectTerminalView {
                 window.makeFirstResponder(nil)
@@ -713,7 +747,11 @@ private struct SessionPane: View {
         }.onAppear {
             applySettings()
             openSFTPIfNeeded()
-            connection.terminal.onFindRequested = { [weak model] in model?.terminalFindRequest = UUID() }
+            connection.terminal.onFindRequested = { [weak model, weak connection] in
+                guard let model, let connection else { return }
+                model.selectTab(connection.id)
+                model.requestFind()
+            }
             connection.terminal.reconnectOnReturn = { [weak model, weak connection] in
                 guard let connection, let model, !connection.running else { return false }
                 model.reconnect(connection)
@@ -905,5 +943,53 @@ func sessionColor(_ name: String?) -> Color {
     case "Blue": return .blue
     case "Purple": return .purple
     default: return .secondary
+    }
+}
+
+private struct SFTPConnectionPlaceholder: View {
+    @ObservedObject var connection: SSHConnection
+    @ObservedObject var model: AppModel
+    let selected: Bool
+    @FocusState private var focused: Bool
+
+    private func reconnect() {
+        guard !connection.running else { return }
+        model.selectTab(connection.id)
+        model.reconnect(connection)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if connection.running {
+                ProgressView().controlSize(.small)
+                Text("Connecting SFTP…")
+            } else {
+                Image(systemName: "network.slash").font(.title2)
+                Text("SFTP connection closed")
+                Button("Reconnect SFTP", action: reconnect)
+                Text("Press Enter to reconnect SFTP").font(.caption).foregroundStyle(.secondary)
+            }
+            if let error = connection.error {
+                Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            Button("Show SSH") {
+                model.selectTab(connection.id)
+                connection.showingSFTP = false
+                connection.terminal.window?.makeFirstResponder(connection.terminal)
+            }.buttonStyle(.link)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .focusable()
+        .focusEffectDisabled()
+        .focused($focused)
+        .onTapGesture { model.selectTab(connection.id); focused = true }
+        .onChange(of: selected, initial: true) { _, value in focused = value }
+        .onKeyPress(.return) {
+            guard selected, !connection.running else { return .ignored }
+            reconnect()
+            return .handled
+        }
     }
 }

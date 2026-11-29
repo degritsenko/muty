@@ -286,8 +286,14 @@ struct SendStringButtonBar: View {
                         else { Text("Follow Folder") }
                     }
                 }
-                Button("Default") { selectedSet = nil }
-                ForEach(store.document.sets) { set in Button(setLabel(set)) { selectedSet = set.id } }
+                Toggle("Default", isOn: Binding(
+                    get: { selectedSet == nil }, set: { if $0 { selectedSet = nil } }
+                ))
+                ForEach(store.document.sets) { set in
+                    Toggle(setLabel(set), isOn: Binding(
+                        get: { selectedSet == set.id }, set: { if $0 { selectedSet = set.id } }
+                    ))
+                }
                 Divider()
                 Button("New Set…") { setToRename = nil; setName = ""; editingSet = true }
                 Button("Add Starter Sets") {
@@ -296,8 +302,8 @@ struct SendStringButtonBar: View {
                 if let selectedSet {
                     Button("Rename Set…") { setToRename = selectedSet; setName = store.document.sets.first { $0.id == selectedSet }?.name ?? ""; editingSet = true }
                     Button("Remove Set…") {
-                        guard model.confirm("Remove Button Set?", text: "Its buttons will move to Default.", action: "Remove") else { return }
-                        perform { try store.removeSet(selectedSet); followFolder() }
+                        guard model.confirm("Remove Button Set?", text: "Its buttons and sessions using it will switch to Default. Folder assignments for this set will be removed.", action: "Remove") else { return }
+                        perform { try model.removeButtonBarSet(selectedSet) }
                     }
                 }
                 if let folder {
@@ -422,11 +428,11 @@ private struct ConnectedSendButton: View {
         }
         .tint(button.color.map { Color(nsColor: OutputHighlightStore.color($0)) })
         .foregroundStyle(button.color.map { Color(nsColor: OutputHighlightStore.color($0)) } ?? .primary)
-        .disabled(!canSend).help(button.string)
+        .disabled(!canSend).help(button.string.count > 240 ? String(button.string.prefix(240)) + "…\nEdit button to view the full command." : button.string)
     }
 }
 
-@MainActor private final class SendStringButtonEditor: CancellableModalPanel {
+@MainActor private final class SendStringButtonEditor: CancellableModalPanel, NSTextFieldDelegate {
     private var button: SendStringButton
     private let name = NSTextField()
     private let color = NSPopUpButton()
@@ -439,6 +445,8 @@ private struct ConnectedSendButton: View {
         super.init(title: isNew ? "New Button" : "Edit Button", width: 480, height: 360)
         _ = label("Name:", y: 322, width: 70)
         name.frame = NSRect(x: 90, y: 320, width: 370, height: 24)
+        name.delegate = self
+        name.nextKeyView = string
         name.stringValue = button.title; contentView?.addSubview(name)
         _ = label("Send string:", y: 288, width: 440)
         let scroll = NSScrollView(frame: NSRect(x: 20, y: 182, width: 440, height: 100))
@@ -468,6 +476,11 @@ private struct ConnectedSendButton: View {
         save.bezelStyle = .rounded; save.keyEquivalent = "\r"
         save.frame = NSRect(x: 370, y: 16, width: 90, height: 28)
         contentView?.addSubview(save); initialFirstResponder = name
+    }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === name, commandSelector == #selector(NSResponder.insertTab(_:)) else { return false }
+        makeFirstResponder(string)
+        return true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     @objc private func submit(_ sender: Any?) {

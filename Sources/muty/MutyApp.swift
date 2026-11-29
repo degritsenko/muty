@@ -58,7 +58,7 @@ struct MutyApp: App {
         Window("muty", id: "main") {
             ContentView(model: model)
             .background(WindowTitleHider().frame(width: 0, height: 0))
-            .onAppear { delegate.model = model; model.openStartupSession() }
+            .onAppear { delegate.model = model; model.openStartupSession(); updateChecker.checkOnStartup() }
         }
         .windowToolbarStyle(.unifiedCompact)
         .defaultSize(width: 1150, height: 740)
@@ -100,8 +100,8 @@ struct MutyApp: App {
                 Button("Import MobaXterm Sessions…") { model.chooseMobaXtermImport() }.disabled(model.readOnly)
             }
             CommandGroup(replacing: .textEditing) {
-                Button("Find in Terminal…") {
-                    if mainWindowIsKey { model.terminalFindRequest = UUID() }
+                Button(model.selectedConnection?.showingSFTP == true ? "Filter Files…" : "Find in Terminal…") {
+                    if mainWindowIsKey { model.requestFind() }
                 }.keyboardShortcut("f", modifiers: .command).disabled(showingSettings || model.selectedConnection == nil)
             }
             CommandGroup(after: .toolbar) {

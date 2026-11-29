@@ -4,6 +4,7 @@ struct WorkspaceDocument: Codable {
     struct Tab: Codable {
         var profileID: UUID
         var name: String?
+        var showingSFTP: Bool? = nil
         var buttonBarSelection: ButtonBarSelection? = nil
     }
     struct Split: Codable {
