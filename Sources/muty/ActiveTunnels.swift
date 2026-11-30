@@ -6,6 +6,7 @@ import AppKit
         var rule: PortForward
         var state = "Stopped"
         var active = false
+        var failure: String?
         var reconnectEnabled: Bool?
         var id: UUID { rule.id }
     }
@@ -37,7 +38,7 @@ import AppKit
         guard !busy, !ended, let transport, transport.isReady, let i = entries.firstIndex(where: { $0.id == id }), entries[i].active != start else { return }
         entries[i].reconnectEnabled = start
         var rule = entries[i].rule; rule.enabled = true
-        busy = true; entries[i].state = start ? "Starting…" : "Stopping…"
+        busy = true; entries[i].failure = nil; entries[i].state = start ? "Starting…" : "Stopping…"
         defer { busy = false }
         do {
             if start { try validateListener(rule) }
@@ -47,7 +48,10 @@ import AppKit
             guard !ended, let index = entries.firstIndex(where: { $0.id == id }) else { return }
             entries[index].active = start; entries[index].state = start ? "Listening" : "Stopped"
         } catch {
-            if let index = entries.firstIndex(where: { $0.id == id }), !ended { entries[index].state = error.localizedDescription }
+            if let index = entries.firstIndex(where: { $0.id == id }), !ended {
+                entries[index].failure = error.localizedDescription
+                entries[index].state = "Failed: " + error.localizedDescription
+            }
         }
     }
     func remove(_ id: UUID) async {
@@ -80,6 +84,49 @@ import AppKit
                 } catch { continuation.resume(throwing: error) }
             }
         }
+    }
+}
+
+struct TunnelOnlyPane: View {
+    @ObservedObject var manager: ActiveTunnelManager
+    let server: String
+    let manage: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Tunnels only", systemImage: "network").font(.headline)
+                Spacer()
+                Button("Manage Tunnels…", action: manage)
+            }
+            Text("SSH connected to \(server). No remote shell. Closing or disconnecting this tab stops all tunnels.")
+                .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(manager.entries) { entry in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(entry.rule.name?.isEmpty == false ? entry.rule.name! : entry.rule.kind.title).bold()
+                                Spacer()
+                                Button(entry.active ? "Stop" : "Start / Retry") {
+                                    Task { await manager.change(entry.id, start: !entry.active) }
+                                }.disabled(manager.busy || manager.ended)
+                            }
+                            Text(entry.rule.route(server: server)).font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            Text(entry.state).font(.caption)
+                                .foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary)
+                                .textSelection(.enabled)
+                        }
+                        Divider()
+                    }
+                    if manager.entries.isEmpty { Text("No forwarding rules. Add a rule in Manage Tunnels.").foregroundStyle(.secondary) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Text("Listening confirms the listener, not destination availability. Local destinations are reached from the SSH server; Remote destinations from this Mac. SOCKS5 must be configured in the client application.")
+                .font(.caption).foregroundStyle(.secondary)
+        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
@@ -132,12 +179,8 @@ struct ActiveTunnelsView: View {
                             }
                         }
                     }
-                    let destination = entry.rule.kind == .socks
-                        ? "SOCKS"
-                        : "\(entry.rule.destinationHost):\(entry.rule.destinationPort)"
-                    let address = "\(entry.rule.bindAddress):\(entry.rule.listenPort) → \(destination)"
-                    Text(address).font(.system(size: 11, design: .monospaced))
-                    Text(entry.state).font(.caption).foregroundStyle(entry.active ? .green : .secondary).textSelection(.enabled)
+                    Text(entry.rule.route(server: profile.host)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    Text(entry.state).font(.caption).foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary).textSelection(.enabled)
                 }.padding(.vertical, 4).disabled(manager.busy || manager.ended)
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }

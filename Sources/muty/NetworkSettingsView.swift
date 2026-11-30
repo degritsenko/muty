@@ -117,7 +117,9 @@ struct ForwardingSettingsView: View {
                 }
             }.frame(maxHeight: .infinity)
             Divider()
-            Toggle("Do not request a shell (tunnel only)", isOn: $profile.tunnelOnly)
+            Toggle("Tunnels only — no remote shell", isOn: $profile.tunnelOnly)
+            Text("Connect to the SSH server and run the enabled forwarding rules. The session shows each route and its status; closing it stops the tunnels.")
+                .font(.caption).foregroundStyle(.secondary)
         }
         .onAppear { if selectedRule == nil { selected = profile.forwards.first?.id } }
     }
@@ -144,15 +146,6 @@ struct ForwardRuleFields: View {
     @Binding var rule: PortForward
     let server: String
     private var serverLabel: String { "SSH server (" + (server.isEmpty ? "session host" : server) + ")" }
-    private var route: String {
-        let listen = PortForward.address(rule.bindAddress) + ":" + String(rule.listenPort)
-        let destination = PortForward.address(rule.destinationHost) + ":" + String(rule.destinationPort)
-        switch rule.kind {
-        case .local: return "This Mac " + listen + " → " + serverLabel + " → " + destination
-        case .remote: return serverLabel + " " + listen + " → This Mac → " + destination
-        case .socks: return "Apps → This Mac " + listen + " (SOCKS) → " + serverLabel + " → destination"
-        }
-    }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
@@ -203,7 +196,7 @@ struct ForwardRuleFields: View {
             Spacer(minLength: 0)
             Text(rule.kind == .remote ? "Destination localhost means this Mac. The listening interface belongs to the SSH server." : rule.kind == .local ? "Destination localhost means the SSH server. The listening interface belongs to this Mac." : "The SOCKS proxy listens on this Mac; connections are made from the SSH server.")
                 .font(.caption).foregroundStyle(.secondary)
-            Text(route).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+            Text(rule.route(server: server)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))

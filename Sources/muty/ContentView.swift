@@ -665,35 +665,40 @@ private struct SessionPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let tunnels = connection.activeTunnels, tunnels.entries.contains(where: { $0.active }) {
+            if let tunnels = connection.activeTunnels, !tunnels.entries.isEmpty {
                 HStack {
-                    Button("Active Tunnels (\(tunnels.entries.filter { $0.active }.count))…") { tunnelsVisible = true }
+                    Button("Tunnels (\(tunnels.entries.filter { $0.active }.count)/\(tunnels.entries.count) listening)…") { tunnelsVisible = true }
                     Spacer()
                 }.font(.caption).padding(.horizontal, 8).frame(height: 26)
             }
 
-            if connection.profile.tunnelOnly {
+            if connection.profile.tunnelOnly && !connection.transportReady {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Tunnel only · " + connection.status, systemImage: "network")
                     Text("No shell is started. Closing or disconnecting this tab stops the forwards.")
                         .font(.caption).foregroundStyle(.secondary)
-                    ForEach(connection.profile.forwards.filter { $0.enabled != false }) { rule in
-                        Text("\(rule.kind.title): \(rule.bindAddress):\(rule.listenPort)" + (rule.kind == .socks ? "" : " → \(rule.destinationHost):\(rule.destinationPort)"))
+                    ForEach(connection.profile.forwards) { rule in
+                        Text(rule.route(server: connection.profile.host) + (rule.enabled == false ? " · Off" : connection.running ? " · Waiting for SSH" : " · Not listening"))
                             .font(.caption.monospaced())
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
             TerminalPane(connection: connection, fontSize: fontSize,
-                         visible: !connection.showingSFTP && (model.splitGroups.isEmpty
+                         visible: !connection.showingSFTP && !(connection.profile.tunnelOnly && connection.transportReady) && (model.splitGroups.isEmpty
                              ? model.selectedTab == connection.id
                              : model.splitGroups.contains { $0.selected == connection.id }),
-                         selected: selected && !connection.showingSFTP,
+                         selected: selected && !connection.showingSFTP && !(connection.profile.tunnelOnly && connection.transportReady),
                          onSelect: { [weak model, weak connection] in
                              if let connection { model?.selectTab(connection.id) }
                          }, isCurrentSelection: { model.selectedTab == connection.id })
-                .opacity(connection.showingSFTP ? 0 : 1)
-                .allowsHitTesting(!connection.showingSFTP)
-                .accessibilityHidden(connection.showingSFTP)
+                .opacity(connection.showingSFTP || (connection.profile.tunnelOnly && connection.transportReady) ? 0 : 1)
+                .allowsHitTesting(!connection.showingSFTP && !(connection.profile.tunnelOnly && connection.transportReady))
+                .accessibilityHidden(connection.showingSFTP || (connection.profile.tunnelOnly && connection.transportReady))
+                .overlay {
+                    if connection.profile.tunnelOnly && connection.transportReady, let manager = connection.activeTunnels {
+                        TunnelOnlyPane(manager: manager, server: connection.profile.host) { tunnelsVisible = true }
+                    }
+                }
                 .overlay {
                     if connection.showingSFTP && (connection.fileBrowser == nil || !connection.running) {
                         SFTPConnectionPlaceholder(connection: connection, model: model, selected: selected)

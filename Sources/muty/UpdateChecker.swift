@@ -5,6 +5,7 @@ import Foundation
 final class UpdateChecker: ObservableObject {
     @Published private(set) var checking = false
     private var startupCheckStarted = false
+    private var checkTask: Task<Void, Never>?
 
     init() {
         UserDefaults.standard.register(defaults: ["checkUpdatesOnLaunch": true])
@@ -26,13 +27,15 @@ final class UpdateChecker: ObservableObject {
 
     func check(automatically: Bool = false) {
         guard !checking else { return }
+        checkTask?.cancel()
         checking = true
-        Task {
-            defer { checking = false }
+        checkTask = Task {
+            defer { if !Task.isCancelled { checking = false } }
             do {
                 var request = URLRequest(url: URL(string: "https://api.github.com/repos/degritsenko/muty/releases/latest")!)
                 request.timeoutInterval = 20
                 request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
                 request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
                 request.setValue("muty", forHTTPHeaderField: "User-Agent")
                 let (data, response) = try await URLSession.shared.data(for: request)
@@ -53,9 +56,11 @@ final class UpdateChecker: ObservableObject {
                 let alert = NSAlert()
                 if current.lexicographicallyPrecedes(remote) {
                     if automatically {
+                        checking = false
                         while !NSApp.isActive || NSApp.modalWindow != nil || NSApp.keyWindow?.attachedSheet != nil {
                             try await Task.sleep(for: .seconds(1))
                         }
+                        try Task.checkCancellation()
                         guard UserDefaults.standard.bool(forKey: "checkUpdatesOnLaunch") else { return }
                     }
                     alert.messageText = "muty \(latest) is available"
@@ -71,6 +76,7 @@ final class UpdateChecker: ObservableObject {
                     alert.runModal()
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 guard !automatically else { return }
                 let alert = NSAlert()
                 alert.messageText = "Could Not Check for Updates"

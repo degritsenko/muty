@@ -66,7 +66,7 @@ struct PortableSession: Codable, Identifiable {
     var authentication: AuthenticationMode
     var forwards: [PortForward]
     var x11Forwarding: Bool?
-    var tunnelOnly: Bool
+    var tunnelOnly: Bool?
     var jumpHostID: UUID?
     var keyName: String?
     var keyFingerprint: String?
@@ -99,7 +99,7 @@ struct PortableSession: Codable, Identifiable {
         p.folder = folder; p.favorite = favorite; p.color = color; p.connectionType = connectionType
         p.icon = icon
         p.x11Forwarding = x11Forwarding ?? false
-        p.authentication = authentication; p.forwards = forwards; p.tunnelOnly = tunnelOnly
+        p.authentication = authentication; p.forwards = forwards; p.tunnelOnly = tunnelOnly ?? false
         p.credentialID = credentialID
         p.jumpHostID = jumpHostID; p.keyID = keyID; p.savePassword = false
         return try p.validated()

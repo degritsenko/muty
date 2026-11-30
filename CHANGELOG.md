@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.6
+
+### Fixed
+
+- Allow manual update checks while a startup notification is waiting for the application to become available, discarding the pending result and requesting the latest release again.
+
+### Changed
+
+- Show tunnel-only routes, listener states and forwarding errors directly in the session, with Start/Stop controls.
+
 ## 0.9.5
 
 ### Added

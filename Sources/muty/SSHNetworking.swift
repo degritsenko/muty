@@ -26,6 +26,16 @@ struct PortForward: Codable, Identifiable, Equatable {
         } && !host.hasPrefix("-")
     }
     static func address(_ host: String) -> String { host.contains(":") ? "[\(host)]" : host }
+    func route(server: String) -> String {
+        let server = "SSH server (\(server.isEmpty ? "session host" : server))"
+        let listener = "\(Self.address(bindAddress)):\(listenPort)"
+        let destination = "\(Self.address(destinationHost)):\(destinationPort)"
+        switch kind {
+        case .local: return "This Mac \(listener) → \(server) → \(destination)"
+        case .remote: return "\(server) \(listener) → This Mac → \(destination)"
+        case .socks: return "Apps → This Mac \(listener) (SOCKS5) → \(server) → requested destination"
+        }
+    }
     func arguments() throws -> [String] {
         guard enabled != false else { return [] }
         guard Self.validHost(bindAddress), (1...65535).contains(listenPort) else {
