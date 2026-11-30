@@ -6,18 +6,27 @@ import AppKit
         var rule: PortForward
         var state = "Stopped"
         var active = false
+        var reconnectEnabled: Bool?
         var id: UUID { rule.id }
     }
     @Published var entries: [Entry]
     @Published private(set) var busy = false
     @Published private(set) var ended = false
     private weak var transport: SSHSharedTransport?
-    init(transport: SSHSharedTransport, rules: [PortForward]) {
-        self.transport = transport; entries = rules.map { Entry(rule: $0) }
+    init(transport: SSHSharedTransport, rules: [PortForward], reconnectOverrides: [UUID: Bool] = [:]) {
+        self.transport = transport
+        entries = rules.map { Entry(rule: $0, reconnectEnabled: reconnectOverrides[$0.id]) }
+    }
+    func reconnectOverrides(for rules: [PortForward]) -> [UUID: Bool] {
+        let rulesByID = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
+        return Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
+            guard rulesByID[entry.id] == entry.rule, let enabled = entry.reconnectEnabled else { return nil }
+            return (entry.id, enabled)
+        })
     }
     func connectionEnded() { ended = true; for i in entries.indices { entries[i].active = false; entries[i].state = "Disconnected" } }
     func startConfigured() {
-        Task { for id in entries.filter({ $0.rule.enabled != false }).map(\.id) { await change(id, start: true) } }
+        Task { for id in entries.filter({ $0.reconnectEnabled ?? ($0.rule.enabled != false) }).map(\.id) { await change(id, start: true) } }
     }
     func validateListener(_ rule: PortForward) throws {
         if entries.contains(where: { $0.id != rule.id && $0.active && $0.rule.listenerKey == rule.listenerKey }) {
@@ -26,6 +35,7 @@ import AppKit
     }
     func change(_ id: UUID, start: Bool) async {
         guard !busy, !ended, let transport, transport.isReady, let i = entries.firstIndex(where: { $0.id == id }), entries[i].active != start else { return }
+        entries[i].reconnectEnabled = start
         var rule = entries[i].rule; rule.enabled = true
         busy = true; entries[i].state = start ? "Starting…" : "Stopping…"
         defer { busy = false }

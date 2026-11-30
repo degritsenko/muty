@@ -4,6 +4,7 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
+    private var terminationPending = false
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let icon = NSImage(contentsOf: url), icon.isValid {
@@ -28,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminationPending else { return .terminateLater }
         // Finish our nested modal loop before confirmation or asynchronous shutdown.
         if let window = sender.modalWindow as? ModalSettingsWindow {
             window.close()
@@ -39,7 +41,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard model.confirm("Quit muty?", text: "All active sessions will be closed.", action: "Quit") else { return .terminateCancel }
         }
         guard let model else { return .terminateNow }
-        model.shutdown { sender.reply(toApplicationShouldTerminate: true) }
+        terminationPending = true
+        model.shutdown { [self] errors in
+            var shouldQuit = true
+            if !errors.isEmpty {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Some operations could not finish"
+                alert.informativeText = "Sessions have been disconnected. Review these errors before quitting.\n\n" + errors.joined(separator: "\n\n")
+                alert.addButton(withTitle: "Return to App")
+                alert.addButton(withTitle: "Quit Anyway")
+                shouldQuit = alert.runModal() == .alertSecondButtonReturn
+            }
+            terminationPending = false
+            sender.reply(toApplicationShouldTerminate: shouldQuit)
+        }
         return .terminateLater
     }
 }

@@ -8,6 +8,7 @@ final class SSHSharedTransport {
     let profile: SessionProfile
     var tunnelManager: ActiveTunnelManager?
     private var closed = false
+    private let closeCompletion = DispatchGroup()
 
     init(profile: SessionProfile) throws {
         self.profile = profile
@@ -42,17 +43,24 @@ final class SSHSharedTransport {
         return String(decoding: data.prefix(131072), as: UTF8.self)
             .components(separatedBy: "\n").filter { !$0.hasPrefix("debug") && !$0.hasPrefix("Authenticated to ") }.joined(separator: "\r\n")
     }
-    func close() {
-        guard !closed else { return }
+    func close(completion: (@Sendable () -> Void)? = nil) {
+        if closed {
+            if let completion { closeCompletion.notify(queue: .global(qos: .utility), execute: completion) }
+            return
+        }
+        closeCompletion.enter()
+        if let completion { closeCompletion.notify(queue: .global(qos: .utility), execute: completion) }
         closed = true
         tunnelManager?.connectionEnded(); tunnelManager = nil
         let directory = self.directory
+        let closeCompletion = self.closeCompletion
         let args = ["-F", "/dev/null", "-S", socketPath, "-p", String(profile.port), "-l", profile.user, "-O", "exit", "--", profile.host]
         SSHConnection.cleanup.enter()
         DispatchQueue.global(qos: .utility).async {
             defer {
                 try? FileManager.default.removeItem(at: directory)
                 SSHConnection.cleanup.leave()
+                closeCompletion.leave()
             }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh"); process.arguments = args

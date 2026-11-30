@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.5
+
+### Added
+
+- Create files and folders and rename items directly in the SFTP table, with inline errors and selection of the resulting item.
+- Support SFTP sudo on servers requiring a terminal through an automatic PTY fallback.
+- Retain local scrollback in the alternate terminal screen, with mouse-wheel scrolling and a scrollbar.
+
+### Fixed
+
+- Wait for previous SSH and SFTP cleanup before reconnecting and preserve runtime tunnel start/stop choices.
+- Preserve SSH key plus password authentication when remembering a password.
+- Keep remote editor Save dialogs consistent when the connection closes.
+- Report session log finalization errors after a tab closes and collect cleanup failures during application shutdown.
+- Remove stale per-session passwords during bulk forget while retaining shared credentials.
+- Refresh the local file list after partially successful Trash operations and preserve the error.
+- Explain filename conflicts and prevent replacement during local file creation and rename.
+- Keep SFTP controls accessible in narrow panels and preserve keyboard focus during inline editing.
+
+### Changed
+
+- Read local directories outside the main thread and discard stale navigation results.
+- Cache SFTP sorting and filtering results to reduce repeated work.
+
 ## 0.9.4
 
 ### Added

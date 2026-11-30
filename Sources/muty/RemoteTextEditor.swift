@@ -283,10 +283,11 @@ struct RemoteTextConflict: LocalizedError {
         guard dirty else { return true }
         let alert = NSAlert(); alert.messageText = "Save changes before closing?"
         alert.informativeText = "Unsaved changes will be lost."
-        if !disconnected { alert.addButton(withTitle: "Save") }
+        let offersSave = !disconnected
+        if offersSave { alert.addButton(withTitle: "Save") }
         alert.addButton(withTitle: "Discard"); alert.addButton(withTitle: "Cancel")
         let result = alert.runModal()
-        if disconnected { return result == .alertFirstButtonReturn }
+        if !offersSave { return result == .alertFirstButtonReturn }
         if result == .alertFirstButtonReturn { save(closeAfter: true); return false }
         return result == .alertSecondButtonReturn
     }

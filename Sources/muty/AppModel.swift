@@ -225,6 +225,7 @@ final class AppModel: ObservableObject {
     @Published var operationStatus: String? { didSet { scheduleStatusDismissal() } }
     private var statusDismissal: Task<Void, Never>?
     @Published var errorMessage: String?
+    private var shutdownErrors: [String]?
     @Published private(set) var readOnly = false
     private let store: ProfileStore
     let vault: VaultStore
@@ -567,8 +568,8 @@ final class AppModel: ObservableObject {
             selectedIndex: selectedTab.flatMap { indices[$0] }, split: split
         )
         do { try workspaceStore.save(document) }
-        catch let limit as WorkspaceStore.LimitError { errorMessage = "Could not save workspace: " + limit.localizedDescription }
-        catch { workspaceBlocked = true; errorMessage = "Could not save workspace: " + error.localizedDescription }
+        catch let limit as WorkspaceStore.LimitError { reportCleanupError("Could not save workspace: " + limit.localizedDescription) }
+        catch { workspaceBlocked = true; reportCleanupError("Could not save workspace: " + error.localizedDescription) }
     }
 
     func renameTab(_ tab: SSHConnection, to name: String?) {
@@ -1173,7 +1174,7 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func updateTemporaryTab(_ connection: SSHConnection, profile value: SessionProfile) throws -> Bool {
-        guard connection.temporary, tabs.contains(where: { $0.id == connection.id }) else {
+        guard connection.temporary, !reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else {
             throw MutyError("Temporary session is no longer open.")
         }
         var updated = value
@@ -1192,16 +1193,16 @@ final class AppModel: ObservableObject {
             updated.x11Forwarding != original.x11Forwarding
         if transportChanged {
             guard confirmSessionSettings("Apply Temporary Tab Settings?", text: "This tab will restart with the updated connection settings.") else { return false }
-            connection.disconnect()
-            let replacement = SSHConnection(profile: updated, manual: connection.manual, temporary: true,
-                                            credentials: passwordStore, transferQueueID: updated.sameDestination(as: original) ? connection.transferQueueID : UUID())
-            replacement.tabName = connection.tabName
-            if updated.buttonBarSet == original.buttonBarSet {
-                replacement.buttonBarSelection = connection.buttonBarSelection
+            let tunnelOverrides = updated.sameDestination(as: original) && updated.jumpHostID == original.jumpHostID
+                ? connection.tunnelStartOverrides(for: updated.forwards) : [:]
+            afterDisconnect(connection) { [self] in
+                let replacement = SSHConnection(profile: updated, manual: connection.manual, temporary: true,
+                                                credentials: passwordStore, transferQueueID: updated.sameDestination(as: original) ? connection.transferQueueID : UUID())
+                replacement.initialTunnelStartOverrides = tunnelOverrides
+                configurePasswordSaving(replacement)
+                replaceTab(connection, with: replacement)
+                if updated.buttonBarSet != original.buttonBarSet { replacement.buttonBarSelection = nil }
             }
-            configurePasswordSaving(replacement)
-            replaceTab(connection, with: replacement)
-            if updated.buttonBarSet != original.buttonBarSet { replacement.buttonBarSelection = nil }
         } else {
             if updated.buttonBarSet != original.buttonBarSet { connection.buttonBarSelection = nil }
             connection.profile = updated
@@ -1290,7 +1291,7 @@ final class AppModel: ObservableObject {
             credential.password = secret
             try saveSharedCredential(credential, excludingConnection: connectionID)
         } else {
-            current.authentication = .password; current.savePassword = true
+            current.savePassword = true
             try save(current, password: secret, reuse: false, revokeActiveAuthentication: false)
         }
     }
@@ -1306,6 +1307,7 @@ final class AppModel: ObservableObject {
     }
 
     private func configurePasswordSaving(_ connection: SSHConnection) {
+        connection.onLogError = { [weak self] message in self?.reportCleanupError(message) }
         connection.onTerminalOutput = { [weak self, weak connection] in
             guard let self, let connection else { return }
             self.noteTerminalOutput(connection)
@@ -1364,7 +1366,10 @@ final class AppModel: ObservableObject {
         persistWorkspace()
     }
 
+    private var reconnectingTabs: Set<UUID> = []
+
     func reconnect(_ connection: SSHConnection, manual: Bool = false, promptForPassword: Bool = false) {
+        guard !reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else { return }
         guard let saved = connection.temporary ? connection.profile : profiles.first(where: { $0.id == connection.profile.id }) else {
             errorMessage = "The session profile was deleted. Create a new connection."; return
         }
@@ -1391,10 +1396,29 @@ final class AppModel: ObservableObject {
             guard confirm("Reconnect?", text: "The current connection will be closed.") else { return }
         }
         guard tabs.contains(where: { $0.id == connection.id }) else { return }
+        let tunnelOverrides = destinationChanged ? [:] : connection.tunnelStartOverrides(for: latest.forwards)
+        afterDisconnect(connection) { [self] in
+            let replacement = SSHConnection(profile: latest, manual: manual || connection.manual, temporary: connection.temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword || connection.ignoreSavedPassword, transferQueueID: destinationChanged ? UUID() : connection.transferQueueID)
+            replacement.initialTunnelStartOverrides = tunnelOverrides
+            configurePasswordSaving(replacement)
+            replaceTab(connection, with: replacement)
+        }
+    }
+
+    private func afterDisconnect(_ connection: SSHConnection, action: @escaping () -> Void) {
+        reconnectingTabs.insert(connection.id)
         connection.disconnect()
-        let replacement = SSHConnection(profile: latest, manual: manual || connection.manual, temporary: connection.temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword || connection.ignoreSavedPassword, transferQueueID: destinationChanged ? UUID() : connection.transferQueueID)
-        configurePasswordSaving(replacement)
-        replaceTab(connection, with: replacement)
+        if connection.disconnectFinished {
+            reconnectingTabs.remove(connection.id)
+            action()
+            return
+        }
+        Task {
+            defer { reconnectingTabs.remove(connection.id) }
+            await connection.waitForDisconnect()
+            guard reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else { return }
+            action()
+        }
     }
 
     private func replaceTab(_ connection: SSHConnection, with replacement: SSHConnection) {
@@ -1425,13 +1449,10 @@ final class AppModel: ObservableObject {
         let affected = request.profiles.filter { $0.connectionType == .ssh }
         guard !affected.isEmpty else { throw MutyError("No SSH sessions selected.") }
         let ids = Set(affected.map(\.id))
-        let passwordProfiles = affected.filter { $0.savePassword }
         var secrets: [UUID: String] = [:]
-        if !passwordProfiles.isEmpty {
-            try preparePasswordStorage()
-            for profile in passwordProfiles {
-                secrets[profile.id] = try passwordStore.read(id: profile.id)
-            }
+        try preparePasswordStorage()
+        for profile in affected {
+            secrets[profile.id] = try passwordStore.read(id: profile.id)
         }
         var updated = profiles
         for index in updated.indices where ids.contains(updated[index].id) {
@@ -1440,7 +1461,7 @@ final class AppModel: ObservableObject {
         }
         var deleted: [SessionProfile] = []
         do {
-            for profile in passwordProfiles {
+            for profile in affected {
                 try passwordStore.delete(id: profile.id)
                 deleted.append(profile)
             }
@@ -1611,12 +1632,26 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    func shutdown(completion: @escaping () -> Void) {
+    func reportCleanupError(_ message: String) {
+        if shutdownErrors != nil {
+            if shutdownErrors?.contains(message) == false { shutdownErrors?.append(message) }
+        } else {
+            errorMessage = message
+        }
+    }
+
+    func shutdown(completion: @escaping ([String]) -> Void) {
+        shutdownErrors = []
+        reconnectingTabs.removeAll()
         persistWorkspace()
         let connections = tabs
         connections.forEach { $0.disconnect() }
         vault.lock()
-        SSHConnection.cleanup.notify(queue: .main, execute: completion)
+        SSHConnection.cleanup.notify(queue: .main) { [self] in
+            let errors = shutdownErrors ?? []
+            shutdownErrors = nil
+            completion(errors)
+        }
     }
 
     func confirm(_ title: String, text: String, action: String = "Continue", cancel: String = "Cancel") -> Bool {

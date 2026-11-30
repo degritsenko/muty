@@ -60,11 +60,16 @@ struct SFTPBookmark: Codable, Identifiable {
     var canCancelOperation: Bool { channelCleanup == nil }
     private let normalClient: SFTPClient
     private let sudoArguments: [String]?
+    private let sudoPTYArguments: [String]?
+    private let sudoReadyMarker: String
     private let loginIsRoot: Bool
     var rootPrivileges: Bool { loginIsRoot || sudoEnabled }
     @Published private(set) var sudoEnabled = false
     var canSwitchSudo: Bool { !loginIsRoot && sudoArguments != nil && !busy && !disconnected && !removing && !transferQueue.running && !transferQueue.hasPending && editors.isEmpty && pendingMoveCleanup == nil }
     private var job: Task<Void, Never>?
+    @Published private(set) var loadingLocal = false
+    private var localListingJob: Task<Void, Never>?
+    private var localListingRequest = UUID()
     private var removalJob: Task<Void, Never>?
     private var removalClient: SFTPClient?
     private var removalNeedsRefresh = false
@@ -79,12 +84,14 @@ struct SFTPBookmark: Codable, Identifiable {
     private weak var app: AppModel?
     var visibleLocal: [BrowserFile] { localFiles.filter { showHidden || !$0.name.hasPrefix(".") } }
     var visibleRemote: [BrowserFile] { remoteFiles.filter { showHidden || !$0.name.hasPrefix(".") } }
-    init(sudoArguments: [String]? = nil, loginIsRoot: Bool = false, client: SFTPClient, app: AppModel, sessionID: UUID, transferQueue: SFTPTransferQueue, endpoint: String? = nil, jumpEndpoint: String? = nil, temporary: Bool = false) {
+    init(sudoArguments: [String]? = nil, sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", loginIsRoot: Bool = false, client: SFTPClient, app: AppModel, sessionID: UUID, transferQueue: SFTPTransferQueue, endpoint: String? = nil, jumpEndpoint: String? = nil, temporary: Bool = false) {
         self.loginIsRoot = loginIsRoot
         self.endpoint = endpoint
         let bookmarkScope = temporary ? "quick-connect" : sessionID.uuidString
         bookmarkDestination = endpoint.map { bookmarkScope + "|" + String($0.count) + ":" + $0 + (jumpEndpoint ?? "") }
         self.normalClient = client; self.sudoArguments = sudoArguments
+        self.sudoPTYArguments = sudoPTYArguments
+        self.sudoReadyMarker = sudoReadyMarker
         self.client = client; self.app = app; self.sessionID = sessionID
         self.transferQueue = transferQueue
         transferQueue.attach(owner: id, executor: SFTPTransferAdapter(client: client), privilege: loginIsRoot ? .root : .user)
@@ -94,7 +101,7 @@ struct SFTPBookmark: Codable, Identifiable {
     func toggleSudo() {
         guard canSwitchSudo, let sudoArguments else { return }
         let enabling = !sudoEnabled
-        let candidate = enabling ? SFTPClient(arguments: sudoArguments, sudoPassword: { [weak self] rejected in
+        let candidate = enabling ? SFTPClient(arguments: sudoArguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: { [weak self] rejected in
             DispatchQueue.main.sync {
                 guard let self, !self.disconnected else { return nil }
                 if rejected { self.sudoPasswordInMemory = nil }
@@ -188,16 +195,17 @@ struct SFTPBookmark: Codable, Identifiable {
 
     func openBookmark(_ bookmark: SFTPBookmark) {
         guard !busy, !disconnected else { return }
-        do {
-            let local = try readLocalDirectory(bookmark.localPath)
-            run("Opening bookmark…", work: { client in
-                let path = try client.canonical(bookmark.remotePath)
-                return (path, try client.listForBrowser(path))
-            }) { [weak self] remote in
-                self?.applyLocalDirectory(local)
-                self?.applyRemoteDirectory(remote)
-            }
-        } catch { self.error = error.localizedDescription }
+        localListingJob?.cancel()
+        localListingRequest = UUID()
+        loadingLocal = false
+        run("Opening bookmark…", work: { client in
+            let local = try Self.readLocalDirectory(bookmark.localPath)
+            let path = try client.canonical(bookmark.remotePath)
+            return (local, (path, try client.listForBrowser(path)))
+        }) { [weak self] value in
+            self?.applyLocalDirectory(value.0)
+            self?.applyRemoteDirectory(value.1)
+        }
     }
 
     func start() {
@@ -209,6 +217,9 @@ struct SFTPBookmark: Codable, Identifiable {
     func disconnect(preserveCleanupPassword: Bool = false) {
         if preserveCleanupPassword { cleanupPassword = sudoPasswordInMemory }
         disconnected = true
+        localListingJob?.cancel()
+        localListingRequest = UUID()
+        loadingLocal = false
         sudoPasswordInMemory = nil
         if let sudoPrompt { NSApp.stopModal(withCode: .abort); sudoPrompt.window.orderOut(nil) }
         switchingClient?.shutdown()
@@ -223,6 +234,9 @@ struct SFTPBookmark: Codable, Identifiable {
         let password = cleanupPassword ?? sudoPasswordInMemory
         cleanupPassword = nil
         disconnected = true
+        localListingJob?.cancel()
+        localListingRequest = UUID()
+        loadingLocal = false
         sudoPasswordInMemory = nil
         if let sudoPrompt { NSApp.stopModal(withCode: .abort); sudoPrompt.window.orderOut(nil) }
         switchingClient?.shutdown()
@@ -232,7 +246,7 @@ struct SFTPBookmark: Codable, Identifiable {
         removalClient?.shutdown()
         let previous = await channelCleanup?.value ?? []
         let remaining = previous + (await client.closeAndCleanStagedFiles(cleanupPassword: password))
-        if !remaining.isEmpty { app?.errorMessage = Self.incompleteCleanup(remaining) }
+        if !remaining.isEmpty { app?.reportCleanupError(Self.incompleteCleanup(remaining)) }
     }
 
     private static func incompleteCleanup(_ paths: [String]) -> String {
@@ -279,8 +293,7 @@ struct SFTPBookmark: Codable, Identifiable {
         if remote {
             navigateRemote(history.paths[position], historyPosition: position)
         } else {
-            do { applyLocalDirectory(try readLocalDirectory(history.paths[position]), historyPosition: position) }
-            catch { self.error = error.localizedDescription }
+            navigateLocal(history.paths[position], historyPosition: position)
         }
     }
 
@@ -297,23 +310,53 @@ struct SFTPBookmark: Codable, Identifiable {
         if remote {
             navigateRemote(history.paths[target], historyPosition: target)
         } else {
-            do { applyLocalDirectory(try readLocalDirectory(history.paths[target]), historyPosition: target) }
-            catch { self.error = error.localizedDescription }
+            navigateLocal(history.paths[target], historyPosition: target)
         }
     }
 
-    func navigateLocal(_ path: String) {
-        guard !busy else { return }
-        do { applyLocalDirectory(try readLocalDirectory(path)) }
-        catch { self.error = error.localizedDescription }
+    @discardableResult
+    func navigateLocal(_ path: String, historyPosition: Int? = nil, preservingError: Bool = false) -> Task<Void, Never>? {
+        guard !busy else { return nil }
+        if !preservingError { error = nil }
+        localListingJob?.cancel()
+        let request = UUID()
+        localListingRequest = request
+        loadingLocal = true
+        localListingJob = Task { [weak self] in
+            do {
+                let worker = Task.detached(priority: .userInitiated) {
+                    try Self.readLocalDirectory(path)
+                }
+                let directory = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                try Task.checkCancellation()
+                guard let self, self.localListingRequest == request else { return }
+                let previousError = self.error
+                self.applyLocalDirectory(directory, historyPosition: historyPosition)
+                self.error = previousError
+                self.loadingLocal = false
+                self.localListingJob = nil
+            } catch is CancellationError {
+            } catch {
+                guard let self, self.localListingRequest == request else { return }
+                if !preservingError && self.error == nil { self.error = error.localizedDescription }
+                self.loadingLocal = false
+                self.localListingJob = nil
+            }
+        }
+        return localListingJob
     }
 
-    private func readLocalDirectory(_ path: String) throws -> (path: String, files: [BrowserFile]) {
+    nonisolated private static func readLocalDirectory(_ path: String) throws -> (path: String, files: [BrowserFile]) {
         let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true).resolvingSymlinksInPath()
         let urls = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
         let entries = try urls.map { item in
+            try Task.checkCancellation()
             let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-            return BrowserFile(name: item.lastPathComponent, path: item.path,
+            return BrowserFile(name: item.lastPathComponent, path: url.appendingPathComponent(item.lastPathComponent).path,
                                isDirectory: values.isDirectory == true && values.isSymbolicLink != true,
                                isSymlink: values.isSymbolicLink == true,
                                size: values.fileSize.map { UInt64(max(0, $0)) }, modified: values.contentModificationDate)
@@ -380,7 +423,7 @@ struct SFTPBookmark: Codable, Identifiable {
             }
             if refreshAfter && !disconnected {
                 let message = error
-                navigateLocal(localPath)
+                navigateLocal(localPath, preservingError: true)
                 error = message
                 // Refresh after cancelled/failed transfers too; staged files are
                 // cleaned through the next SFTP channel before listing.
@@ -429,7 +472,7 @@ struct SFTPBookmark: Codable, Identifiable {
     }
     @Published private var pendingMoveCleanup: PendingMoveCleanup?
     @Published private var fileClipboard: FileClipboard?
-    var canPasteFiles: Bool { pendingMoveCleanup == nil && fileClipboard != nil && !busy && !disconnected && !removing }
+    var canPasteFiles: Bool { !loadingLocal && pendingMoveCleanup == nil && fileClipboard != nil && !busy && !disconnected && !removing }
     var moveCleanupNotice: String? { pendingMoveCleanup?.notice }
     var canRetryMoveCleanup: Bool { pendingMoveCleanup?.targetSnapshot != nil && !busy && !disconnected && !removing }
 
@@ -468,12 +511,14 @@ struct SFTPBookmark: Codable, Identifiable {
     }
 
     func copyFiles(_ ids: Set<String>, remote: Bool, cut: Bool) {
+        guard remote || !loadingLocal else { return }
         let files = (remote ? remoteFiles : localFiles).filter { ids.contains($0.id) }
         guard !files.isEmpty else { return }
         fileClipboard = FileClipboard(files: files, remote: remote, cut: cut)
     }
 
     func pasteFiles(remote: Bool) {
+        guard !loadingLocal else { return }
         guard canPasteFiles, let clipboard = fileClipboard else { return }
         let destination = remote ? remotePath : localPath
         guard !destination.isEmpty else { return }
@@ -575,7 +620,10 @@ struct SFTPBookmark: Codable, Identifiable {
         throw MutyError("Could not choose a free copy name for " + name)
     }
 
-    func uploadSelection() { upload(localFiles.filter { localSelection.contains($0.id) }.map { URL(fileURLWithPath: $0.path) }) }
+    func uploadSelection() {
+        guard !loadingLocal else { return }
+        upload(localFiles.filter { localSelection.contains($0.id) }.map { URL(fileURLWithPath: $0.path) })
+    }
     func upload(_ files: [URL]) {
         guard !files.isEmpty, !busy, !disconnected, !remotePath.isEmpty else { return }
         let destination = remotePath
@@ -584,6 +632,7 @@ struct SFTPBookmark: Codable, Identifiable {
     }
     func downloadSelection() { download(remoteFiles.filter { remoteSelection.contains($0.id) }) }
     func download(_ files: [BrowserFile]) {
+        guard !loadingLocal else { return }
         guard !files.isEmpty, !busy, !disconnected else { return }
         let destination = localPath
         guard confirm("Copy to Local?", files.map(\.name).joined(separator: "\n") + "\n\nDestination: " + destination, action: "Copy") else { return }
@@ -713,46 +762,153 @@ struct SFTPBookmark: Codable, Identifiable {
             controller.activate()
         }
     }
-    func makeFile(_ name: String, remote: Bool) {
-        guard !busy else { return }
+    func createItem(_ name: String, directory: Bool, remote: Bool) async throws -> String {
+        guard !busy, !removing, remote || !loadingLocal, !remote || !disconnected else {
+            throw MutyError("Wait for the current SFTP operation to finish.")
+        }
+        let parent = remote ? remotePath : localPath
+        guard !parent.isEmpty else { throw MutyError("Open a directory first.") }
+        let target = try BrowserFile.join(parent, name)
+        busy = true; error = nil; progress = nil
+        status = directory ? "Creating folder…" : "Creating file…"
+        defer {
+            busy = false
+            refreshAfterRemovalIfNeeded()
+            processTransfers()
+        }
         do {
-            let path = try BrowserFile.join(remote ? remotePath : localPath, name)
             if remote {
-                run("Creating file…", refreshAfter: true, work: { try $0.createFile(path) })
-            } else {
-                let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-                guard fd >= 0, close(fd) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                try await client.perform { channel in
+                    try Self.performRemoteNameChange(channel, target: target, name: name) {
+                        if directory { try channel.mkdir(target) }
+                        else { try channel.createFile(target) }
+                    }
                 }
-                navigateLocal(localPath)
+                do {
+                    let listing = try await client.perform { try $0.listForBrowser(parent) }
+                    if !disconnected, remotePath == parent {
+                        applyRemoteListing(listing)
+                        remoteSelection = [target]
+                    }
+                } catch {
+                    if !disconnected, remotePath == parent {
+                        self.error = "Created " + name + ", but could not refresh the directory: " + error.localizedDescription
+                    }
+                }
+            } else {
+                let listing = try await Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    if directory {
+                        guard Darwin.mkdir(target, 0o700) == 0 else {
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                    } else {
+                        let fd = open(target, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+                        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                        guard close(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                    }
+                    return Result { try Self.readLocalDirectory(parent) }
+                }.value
+                if localPath == parent {
+                    switch listing {
+                    case .success(let contents):
+                        localFiles = contents.files
+                        localSelection = [target]
+                    case .failure(let failure):
+                        error = "Created " + name + ", but could not refresh the directory: " + failure.localizedDescription
+                    }
+                }
             }
-        } catch { self.error = error.localizedDescription }
+            status = "Created " + name
+            return target
+        } catch {
+            status = "Failed"
+            throw Self.itemNameError(error, name: name)
+        }
     }
-    func makeFolder(_ name: String, remote: Bool) {
+    func renameItem(_ file: BrowserFile, to name: String, remote: Bool) async throws -> String {
+        guard !busy, !removing, remote || !loadingLocal, !remote || !disconnected else {
+            throw MutyError("Wait for the current SFTP operation to finish.")
+        }
+        let parent = remote ? remotePath : localPath
+        let target = try BrowserFile.join(parent, name)
+        guard target != file.path else { return target }
+        guard (file.path as NSString).deletingLastPathComponent == parent else {
+            throw MutyError("The directory changed. Select the item again.")
+        }
+        busy = true; error = nil; progress = nil; status = "Renaming…"
+        defer {
+            busy = false
+            refreshAfterRemovalIfNeeded()
+            processTransfers()
+        }
         do {
-            let path = try BrowserFile.join(remote ? remotePath : localPath, name)
-            if remote { run("Creating folder…", refreshAfter: true, work: { try $0.mkdir(path) }) }
-            else {
-                guard !busy else { return }
-                guard !FileManager.default.fileExists(atPath: path) else { throw MutyError("An item with this name already exists.") }
-                try FileManager.default.createDirectory(at: URL(fileURLWithPath: path), withIntermediateDirectories: false)
-                navigateLocal(localPath)
+            if remote {
+                try await client.perform { channel in
+                    try Self.performRemoteNameChange(channel, target: target, name: name) {
+                        try channel.rename(file.path, target)
+                    }
+                }
+                do {
+                    let listing = try await client.perform { try $0.listForBrowser(parent) }
+                    if !disconnected, remotePath == parent {
+                        applyRemoteListing(listing)
+                        remoteSelection = [target]
+                    }
+                } catch {
+                    if !disconnected, remotePath == parent {
+                        self.error = "Renamed to " + name + ", but could not refresh the directory: " + error.localizedDescription
+                    }
+                }
+            } else {
+                let listing = try await Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    guard renamex_np(file.path, target, UInt32(RENAME_EXCL)) == 0 else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    return Result { try Self.readLocalDirectory(parent) }
+                }.value
+                if localPath == parent {
+                    switch listing {
+                    case .success(let contents):
+                        localFiles = contents.files
+                        localSelection = [target]
+                    case .failure(let failure):
+                        error = "Renamed to " + name + ", but could not refresh the directory: " + failure.localizedDescription
+                    }
+                }
             }
-        } catch { self.error = error.localizedDescription }
+            status = "Renamed to " + name
+            return target
+        } catch {
+            status = "Failed"
+            throw Self.itemNameError(error, name: name)
+        }
     }
-    func rename(_ file: BrowserFile, to name: String, remote: Bool) {
-        do {
-            let path = try BrowserFile.join(remote ? remotePath : localPath, name)
-            guard path != file.path else { return }
-            if remote { run("Renaming…", refreshAfter: true, work: { try $0.rename(file.path, path) }) }
-            else {
-                guard !busy else { return }
-                guard !FileManager.default.fileExists(atPath: path) else { throw MutyError("An item with this name already exists.") }
-                try FileManager.default.moveItem(atPath: file.path, toPath: path); navigateLocal(localPath)
+
+    nonisolated private static func itemNameError(_ error: Error, name: String) -> Error {
+        let failure = error as NSError
+        if (failure.domain == NSPOSIXErrorDomain && failure.code == Int(EEXIST)) ||
+            (failure.domain == NSCocoaErrorDomain && failure.code == NSFileWriteFileExistsError) {
+            return MutyError("An item named “" + name + "” already exists. Choose a different name.")
+        }
+        return error
+    }
+
+    nonisolated private static func performRemoteNameChange(_ client: SFTPClient, target: String, name: String,
+                                                          operation: () throws -> Void) throws {
+        let conflict = MutyError("An item named “" + name + "” already exists. Choose a different name.")
+        guard try client.attributes(target) == nil else { throw conflict }
+        do { try operation() }
+        catch let failure as SFTPStatus {
+            if failure.code == 11 || (failure.code == 4 && (try? client.attributes(target)) != nil) {
+                throw conflict
             }
-        } catch { self.error = error.localizedDescription }
+            throw failure
+        }
     }
     func removeSelection(remote: Bool) {
+        guard remote || !loadingLocal else { return }
         guard !busy, !remote || (!removing && !disconnected) else { return }
         let files = remote ? remoteFiles.filter { remoteSelection.contains($0.id) } : localFiles.filter { localSelection.contains($0.id) }
         guard !files.isEmpty else { return }
@@ -793,10 +949,11 @@ struct SFTPBookmark: Codable, Identifiable {
                 refreshAfterRemovalIfNeeded()
             }
         } else {
+            error = nil
             do {
                 for file in files { try FileManager.default.trashItem(at: URL(fileURLWithPath: file.path), resultingItemURL: nil) }
-                navigateLocal(localPath)
             } catch { self.error = error.localizedDescription }
+            navigateLocal(localPath, preservingError: true)
         }
     }
     private func refreshAfterRemovalIfNeeded() {

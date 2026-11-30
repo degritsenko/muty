@@ -110,6 +110,38 @@ final class RegressionTests {
                                     characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
         editor.window!.sendEvent(event)
         assert(closed)
+
+        let disconnectingEditor = RemoteTextEditor(path: "/disconnect.txt", snapshot: snapshot, readOnly: false, tabGroupID: UUID()) { _, _ in
+            fatalError("A disconnected editor must retain its draft instead of saving")
+        }
+        let dirtyWindow = disconnectingEditor.window!
+        defer { dirtyWindow.close() }
+        func textView(in view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView { return text }
+            return view.subviews.lazy.compactMap { textView(in: $0) }.first
+        }
+        guard let draft = textView(in: dirtyWindow.contentView!) else {
+            throw MutyError("Remote editor text view is missing")
+        }
+        draft.string = "unsaved draft\n"
+        var draftClosed = false
+        var selectedSaveAfterDisconnect = false
+        disconnectingEditor.onClose = { draftClosed = true }
+        let application = NSApplication.shared
+        let disconnectDuringPrompt = Timer(timeInterval: 0.02, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard !selectedSaveAfterDisconnect, let prompt = application.modalWindow else { return }
+                disconnectingEditor.connectionEnded()
+                selectedSaveAfterDisconnect = true
+                application.stopModal(withCode: .alertFirstButtonReturn)
+                prompt.orderOut(nil)
+            }
+        }
+        RunLoop.main.add(disconnectDuringPrompt, forMode: .modalPanel)
+        defer { disconnectDuringPrompt.invalidate() }
+        dirtyWindow.performClose(nil)
+        assert(selectedSaveAfterDisconnect && !draftClosed)
+        assert(draft.string == "unsaved draft\n")
     }
     @MainActor func testIndependentKnownHosts() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("muty host keys " + UUID().uuidString)
@@ -850,7 +882,7 @@ final class RegressionTests {
         var first = SessionProfile()
         first.host = "example.invalid"; first.user = "tester"; first.savePassword = true
         first = try first.validated()
-        var second = first; second.id = UUID()
+        var second = first; second.id = UUID(); second.savePassword = false
         var shared = first; shared.id = UUID(); shared.savePassword = false; shared.credentialID = UUID()
         var outside = shared; outside.id = UUID()
         var local = SessionProfile(); local.connectionType = .localShell
@@ -858,7 +890,7 @@ final class RegressionTests {
         let original = [first, second, shared, outside, local]
         try store.save(original)
         let credentials = BulkForgetCredentials()
-        credentials.secrets = [first.id: "first", second.id: "second", shared.credentialID!: "shared"]
+        credentials.secrets = [first.id: "first", second.id: "second", shared.id: "old-session", shared.credentialID!: "shared"]
         let model = AppModel(store: store, keychain: credentials)
         let connection = SSHConnection(profile: first, manual: true, credentials: credentials, deferredStart: true)
         model.tabs = [connection]
@@ -883,6 +915,7 @@ final class RegressionTests {
         credentials.failDelete = nil
         try model.forgetBulkSavedPasswords(request)
         assert(credentials.secrets[first.id] == nil && credentials.secrets[second.id] == nil)
+        assert(credentials.secrets[shared.id] == nil)
         assert(credentials.secrets[shared.credentialID!] == "shared")
         assert(model.profiles.first { $0.id == shared.id }?.credentialID == nil)
         assert(model.profiles.first { $0.id == outside.id } == outside)
@@ -1098,7 +1131,7 @@ final class RegressionTests {
     }
 
     @MainActor func testSFTPCutConflicts() throws {
-        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("muty-cut-" + UUID().uuidString)
+        let root = URL(fileURLWithPath: "/private/tmp").resolvingSymlinksInPath().appendingPathComponent("muty-cut-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("source")
         let destination = root.appendingPathComponent("destination")
@@ -1114,9 +1147,11 @@ final class RegressionTests {
         try runSFTPTest {
             while browser.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         }
-        browser.navigateLocal(source.path)
+        let localNavigationSource = browser.navigateLocal(source.path)
+        try runSFTPTest { await localNavigationSource?.value }
         browser.copyFiles([source.appendingPathComponent("file").path], remote: false, cut: true)
-        browser.navigateLocal(destination.path)
+        let localNavigationDestination = browser.navigateLocal(destination.path)
+        try runSFTPTest { await localNavigationDestination?.value }
         browser.pasteFiles(remote: false)
         try runSFTPTest {
             while browser.busy { try await Task.sleep(nanoseconds: 5_000_000) }
@@ -1143,14 +1178,15 @@ final class RegressionTests {
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         }
-        moving.navigateLocal(destination.path)
-        moving.copyFiles([remoteFolder.path], remote: true, cut: true)
+        let localNavigationMove = moving.navigateLocal(destination.path)
+        try runSFTPTest { await localNavigationMove?.value }
+        moving.copyFiles(Set(moving.remoteFiles.filter { $0.name == "folder" }.map(\.id)), remote: true, cut: true)
         moving.pasteFiles(remote: false)
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         }
         assert(moving.error?.contains("Copy saved at") == true)
-        assert(moving.error?.contains(remoteFolder.path) == true)
+        assert(moving.error?.contains("folder") == true)
         assert(!moving.canPasteFiles)
         let committed = destination.appendingPathComponent("folder/data")
         let copied = try Data(contentsOf: committed)
@@ -1179,7 +1215,7 @@ final class RegressionTests {
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         }
-        moving.copyFiles([remoteFolder.path], remote: true, cut: true)
+        moving.copyFiles(Set(moving.remoteFiles.filter { $0.name == "folder" }.map(\.id)), remote: true, cut: true)
         moving.pasteFiles(remote: false)
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
@@ -1317,6 +1353,14 @@ final class RegressionTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = AppModel(store: ProfileStore(directory: directory), keychain: LockedCredentials())
+        func waitForReplacement(_ connection: SSHConnection) throws {
+            try runSFTPTest {
+                while model.tabs.contains(where: { $0 === connection }) {
+                    try Task.checkCancellation()
+                    await Task.yield()
+                }
+            }
+        }
         var profile = SessionProfile()
         profile.connectionType = .localShell; profile.name = "Local Shell"
         let connection = SSHConnection(profile: profile, manual: true, temporary: true, deferredStart: true)
@@ -1339,6 +1383,7 @@ final class RegressionTests {
         model.split("right", secondary: sibling.id)
         model.confirmSessionSettingsChange = { _, _ in true }
         try model.updateTemporaryTab(connection, profile: changedTransport)
+        try waitForReplacement(connection)
         assert(model.tabs.first !== connection)
         assert(model.tabs.first?.profile.host == "example.invalid")
         assert(model.tabs.first?.tabName == "slowhands.local")
@@ -1346,12 +1391,14 @@ final class RegressionTests {
         assert(model.selectedTab == model.tabs.first!.id)
         assert(model.tabs[1] === sibling)
         model.reconnect(sibling)
+        try waitForReplacement(sibling)
         assert(model.tabs[1] !== sibling)
         assert(model.splitSlots == model.tabs.map { Optional($0.id) })
         assert(model.selectedTab == model.tabs[1].id)
         model.split("none")
         let current = model.tabs[1]
         model.reconnect(current)
+        try waitForReplacement(current)
         assert(model.splitSlots.isEmpty && model.splitMode == "none")
         assert(model.selectedTab == model.tabs[1].id)
 
@@ -1372,12 +1419,14 @@ final class RegressionTests {
 
         var changedCredential = cosmetic; changedCredential.credentialID = secondCredential.id
         try model.updateTemporaryTab(shared, profile: changedCredential)
+        try waitForReplacement(shared)
         let reassigned = model.tabs[0]
         assert(reassigned !== shared && reassigned.profile.credentialID == secondCredential.id)
         assert(reassigned.resolveJumpProfile != nil && reassigned.onTerminalOutput != nil)
         secondCredential.username = "another-user"
         try model.vault.saveCredential(secondCredential)
         try model.updateTemporaryTab(reassigned, profile: reassigned.profile)
+        try waitForReplacement(reassigned)
         let renamedUser = model.tabs[0]
         assert(renamedUser !== reassigned && renamedUser.profile.user == "another-user")
 
@@ -1387,11 +1436,45 @@ final class RegressionTests {
         assert(model.tabs.first === renamedUser && renamedUser.profile.forwards.isEmpty)
         model.confirmSessionSettingsChange = { _, _ in true }
         try model.updateTemporaryTab(renamedUser, profile: forwarding)
+        try waitForReplacement(renamedUser)
         let forwarded = model.tabs[0]
         assert(forwarded !== renamedUser && forwarded.profile.forwards == forwarding.forwards)
         forwarding.tunnelOnly = true
         try model.updateTemporaryTab(forwarded, profile: forwarding)
+        try waitForReplacement(forwarded)
         assert(model.tabs.first !== forwarded && model.tabs.first?.profile.tunnelOnly == true)
+
+        var manuallyStarted = PortForward(); manuallyStarted.enabled = false
+        var manuallyStopped = PortForward(); manuallyStopped.enabled = true; manuallyStopped.listenPort = 8081
+        var tunnelProfile = SessionProfile()
+        tunnelProfile.host = "tunnel-test.invalid"; tunnelProfile.user = "tester"
+        tunnelProfile.forwards = [manuallyStarted, manuallyStopped]
+        let transport = try SSHSharedTransport(profile: tunnelProfile)
+        defer { try? FileManager.default.removeItem(at: transport.directory) }
+        let manager = ActiveTunnelManager(transport: transport, rules: tunnelProfile.forwards)
+        // Model successful manual Start/Stop without opening any network listeners.
+        manager.entries[0].active = true
+        manager.entries[0].reconnectEnabled = true
+        manager.entries[1].active = false
+        manager.entries[1].reconnectEnabled = false
+        let overrides = [manuallyStarted.id: true, manuallyStopped.id: false]
+        assert(manager.reconnectOverrides(for: tunnelProfile.forwards) == overrides)
+        manager.connectionEnded()
+        assert(manager.entries.allSatisfy { !$0.active })
+        assert(manager.reconnectOverrides(for: tunnelProfile.forwards) == overrides)
+        var editedRule = manuallyStarted; editedRule.destinationPort = 443
+        assert(manager.reconnectOverrides(for: [editedRule, manuallyStopped]) == [manuallyStopped.id: false])
+        assert(manager.reconnectOverrides(for: []) == [:])
+
+        model.profiles = [tunnelProfile]
+        let tunnelConnection = SSHConnection(profile: tunnelProfile, manual: false, deferredStart: true)
+        tunnelConnection.initialTunnelStartOverrides = manager.reconnectOverrides(for: tunnelProfile.forwards)
+        model.tabs = [tunnelConnection]; model.selectedTab = tunnelConnection.id
+        model.reconnect(tunnelConnection)
+        try waitForReplacement(tunnelConnection)
+        assert(model.tabs[0].initialTunnelStartOverrides == overrides)
+        assert(model.tabs[0].profile.forwards == tunnelProfile.forwards)
+        assert(model.profiles[0].forwards == tunnelProfile.forwards)
     }
 
     @MainActor func testCurrentFolderAndAtomicProfileSave() throws {

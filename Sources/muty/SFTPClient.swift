@@ -88,6 +88,9 @@ final class SFTPClient: @unchecked Sendable {
     private let executable: URL
     private let arguments: [String]
     private let sudoPassword: ((Bool) -> String?)?
+    private let sudoReadyMarker: String
+    private let sudoPTYArguments: [String]?
+    private var usingSudoPTY = false
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
@@ -101,12 +104,14 @@ final class SFTPClient: @unchecked Sendable {
     private var posixRename = false
     private var copyData = false
     private var pendingCleanup: [(String, Bool)] = []
-    init(executable: URL = URL(fileURLWithPath: "/usr/bin/ssh"), arguments: [String], sudoPassword: ((Bool) -> String?)? = nil) {
+    init(executable: URL = URL(fileURLWithPath: "/usr/bin/ssh"), arguments: [String], sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", sudoPassword: ((Bool) -> String?)? = nil) {
+        self.sudoPTYArguments = sudoPTYArguments
         self.sudoPassword = sudoPassword
+        self.sudoReadyMarker = sudoReadyMarker
         self.executable = executable; self.arguments = arguments
     }
     func independentChannel() -> SFTPClient {
-        SFTPClient(executable: executable, arguments: arguments, sudoPassword: sudoPassword)
+        SFTPClient(executable: executable, arguments: arguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: sudoPassword)
     }
 
     func perform<T>(_ action: @escaping (SFTPClient) throws -> T) async throws -> T {
@@ -157,7 +162,7 @@ final class SFTPClient: @unchecked Sendable {
         let cleaner: SFTPClient
         if sudoPassword != nil {
             let password = cleanupPassword
-            cleaner = SFTPClient(executable: executable, arguments: arguments, sudoPassword: { rejected in rejected ? nil : password })
+            cleaner = SFTPClient(executable: executable, arguments: arguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: { rejected in rejected ? nil : password })
         } else { cleaner = independentChannel() }
         let timeout = DispatchWorkItem { cleaner.shutdown() }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: timeout)
@@ -195,9 +200,21 @@ final class SFTPClient: @unchecked Sendable {
     }
     private func connect() throws {
         if initiated { return }
+        do { try connectProcess() }
+        catch {
+            let message = error.localizedDescription
+            guard !usingSudoPTY, sudoPTYArguments != nil,
+                  message.contains("must have a tty") || message.contains("must have a terminal") else { throw error }
+            disconnectProcess()
+            try checkCancellation()
+            usingSudoPTY = true
+            try connectProcess()
+        }
+    }
+    private func connectProcess() throws {
         try checkCancellation()
         let process = Process(), incoming = Pipe(), outgoing = Pipe(), diagnostics = Pipe()
-        process.executableURL = executable; process.arguments = arguments
+        process.executableURL = executable; process.arguments = usingSudoPTY ? sudoPTYArguments : arguments
         process.standardInput = incoming; process.standardOutput = outgoing; process.standardError = sudoPassword == nil ? FileHandle.nullDevice : diagnostics.fileHandleForWriting
         process.terminationHandler = { _ in }
         var environment = ProcessInfo.processInfo.environment
@@ -219,43 +236,59 @@ final class SFTPClient: @unchecked Sendable {
         }
         initiated = true
     }
-    // A privileged wrapper emits one ready byte before execing the binary server.
-    // Do not send SFTP packets until sudo has finished reading its password.
+    // The PTY carries both sudo prompts and the ready marker. SFTP starts only
+    // after the privileged wrapper has put the terminal back into raw mode.
     private func authorizeSudo(diagnostics: FileHandle, password: (Bool) -> String?) throws {
         guard let output, let input else { throw MutyError("SFTP channel is closed.") }
-        var text = ""
+        let prompt = Data("MUTY_SUDO_PASSWORD:".utf8)
+        let marker = Data(sudoReadyMarker.utf8)
+        var terminalText = Data()
+        var diagnosticText = Data()
+        var diagnosticsOpen = true
         var attempts = 0
         var deadline = ProcessInfo.processInfo.systemUptime + 30
+
+        func answerPrompt(in text: inout Data) throws {
+            guard text.range(of: prompt) != nil else { return }
+            attempts += 1
+            guard attempts <= 3 else { throw MutyError("sudo authentication failed.") }
+            guard let secret = password(attempts > 1) else { throw CancellationError() }
+            try checkCancellation()
+            guard !secret.contains("\n"), !secret.contains("\r") else { throw MutyError("The sudo password cannot contain a newline.") }
+            try input.write(contentsOf: Data((secret + "\n").utf8))
+            text.removeAll(keepingCapacity: true)
+            deadline = ProcessInfo.processInfo.systemUptime + 30
+        }
+
         while true {
             try checkCancellation()
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw MutyError("Timed out starting SFTP through sudo.") }
             var descriptors = [pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0),
-                               pollfd(fd: diagnostics.fileDescriptor, events: Int16(POLLIN), revents: 0)]
+                               pollfd(fd: diagnosticsOpen ? diagnostics.fileDescriptor : -1, events: Int16(POLLIN), revents: 0)]
             let ready = poll(&descriptors, 2, 250)
             if ready < 0 { if errno == EINTR { continue }; throw MutyError("Could not read sudo response.") }
             if descriptors[1].revents != 0 {
                 var bytes = [UInt8](repeating: 0, count: 4096)
                 let count = Darwin.read(diagnostics.fileDescriptor, &bytes, bytes.count)
                 if count < 0 { if errno == EINTR { continue }; throw MutyError("Could not read sudo diagnostics.") }
-                let data = Data(bytes.prefix(max(0, count)))
-                text += String(decoding: data, as: UTF8.self)
-                if text.contains("MUTY_SUDO_PASSWORD:") {
-                    attempts += 1
-                    guard attempts <= 3 else { throw MutyError("sudo authentication failed.") }
-                    guard let secret = password(attempts > 1) else { throw CancellationError() }
-                    try checkCancellation()
-                    guard !secret.contains("\n"), !secret.contains("\r") else { throw MutyError("The sudo password cannot contain a newline.") }
-                    try input.write(contentsOf: Data((secret + "\n").utf8))
-                    text = ""
-                    deadline = ProcessInfo.processInfo.systemUptime + 30
+                if count == 0 { diagnosticsOpen = false }
+                else {
+                    diagnosticText.append(contentsOf: bytes.prefix(count))
+                    try answerPrompt(in: &diagnosticText)
                 }
-                if text.utf8.count > 8192 { throw MutyError("Unexpected response while starting sudo.") }
             }
             if descriptors[0].revents != 0 {
-                guard let data = try output.read(upToCount: 1), data == Data([82]) else {
-                    throw MutyError("Could not start SFTP as root. Check sudo permissions, the external sftp-server, and whether sudo requires a terminal. " + String(text.suffix(1000)))
+                // Read through exactly the marker so no protocol bytes can be consumed.
+                guard let byte = try output.read(upToCount: 1), !byte.isEmpty else {
+                    let message = String(decoding: terminalText + diagnosticText, as: UTF8.self)
+                    throw MutyError("Could not start SFTP as root. Check sudo permissions and the external sftp-server. " + String(message.suffix(1000)))
                 }
-                return
+                terminalText.append(byte)
+                if terminalText.suffix(marker.count) == marker { return }
+                try answerPrompt(in: &terminalText)
+            }
+            guard terminalText.count + diagnosticText.count <= 8192 else {
+                throw MutyError("Unexpected response while starting sudo.")
             }
         }
     }

@@ -16,6 +16,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private var jumpBroker: AskpassBroker?
     private var proxyDirectory: URL?
     var onSavePassword: ((String) throws -> Void)?
+    var onLogError: ((String) -> Void)?
     @Published var tabName: String?
     @Published var buttonBarSelection: ButtonBarSelection?
     let manual: Bool
@@ -32,6 +33,14 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     @Published private(set) var activeTunnels: ActiveTunnelManager? {
         didSet { tunnelObservation = activeTunnels?.objectWillChange.sink { [weak self] in self?.objectWillChange.send() } }
     }
+    var initialTunnelStartOverrides: [UUID: Bool] = [:]
+
+    func tunnelStartOverrides(for rules: [PortForward]) -> [UUID: Bool] {
+        if let activeTunnels { return activeTunnels.reconnectOverrides(for: rules) }
+        let unchangedIDs = Set(rules.filter { rule in profile.forwards.contains(rule) }.map(\.id))
+        return initialTunnelStartOverrides.filter { unchangedIDs.contains($0.key) }
+    }
+
     @Published private(set) var canOpenSFTP = false { didSet { if canOpenSFTP { onSFTPReady?() } } }
     var transportReady: Bool { sharedTransport?.isReady == true }
     private var sharedTransport: SSHSharedTransport?
@@ -56,6 +65,8 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private var started = false
     private var stopping = false
     private var disconnectCleanupPending = false
+    private var disconnectTask: Task<Void, Never>?
+    private let disconnectCompletion = DispatchGroup()
     private var authenticationGeneration = UUID()
     private var childPID: pid_t = 0
     private var statusTimer: Timer?
@@ -204,9 +215,21 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         if fileBrowser == nil {
             let args = transport.clientArguments() + ["-T", "-p", String(profile.port), "-l", profile.user, "-s", "--", profile.host, "sftp"]
             let queue = app.transferQueue(for: transferQueueID, profileID: temporary ? nil : profile.id, endpoint: profile.endpoint, jump: connectedJumpProfile)
-            let sudoScript = "for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/lib/sftp-server; do if test -x \"$p\"; then exec sudo -S -p 'MUTY_SUDO_PASSWORD:' -- sh -c 'printf R; exec \"$1\"' muty-sftp \"$p\"; fi; done; printf 'External sftp-server not found' >&2; exit 1"
-            let sudoArgs = transport.clientArguments() + ["-T", "-p", String(profile.port), "-l", profile.user, "--", profile.host, sudoScript]
-            fileBrowser = SFTPBrowserModel(sudoArguments: profile.user == "root" ? nil : sudoArgs, loginIsRoot: profile.user == "root", client: SFTPClient(arguments: args), app: app, sessionID: profile.id, transferQueue: queue, endpoint: profile.endpoint, jumpEndpoint: connectedJumpProfile?.endpoint, temporary: temporary)
+            let sudoReadyMarker = "MUTY_SFTP_READY_" + UUID().uuidString
+            func sudoScript(pty: Bool) -> String {
+                let raw = pty ? "stty raw -echo || exit 1; " : ""
+                let server = raw + "printf '%s' " + SSHNetworking.quote(sudoReadyMarker) + "; exec \"$1\" 2>/dev/null"
+                return raw + "for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/lib/sftp-server; do if test -x \"$p\"; then exec env LC_ALL=C sudo -S -p 'MUTY_SUDO_PASSWORD:' -- sh -c " + SSHNetworking.quote(server) + " muty-sftp \"$p\"; fi; done; printf 'External sftp-server not found' >&2; exit 1"
+            }
+            let destination = ["-p", String(profile.port), "-l", profile.user, "--", profile.host]
+            let sudoArgs = transport.clientArguments() + ["-T"] + destination + [sudoScript(pty: false)]
+            let sudoPTYArgs = transport.clientArguments() + ["-tt", "-e", "none"] + destination + [sudoScript(pty: true)]
+            fileBrowser = SFTPBrowserModel(sudoArguments: profile.user == "root" ? nil : sudoArgs,
+                                          sudoPTYArguments: profile.user == "root" ? nil : sudoPTYArgs,
+                                          sudoReadyMarker: sudoReadyMarker, loginIsRoot: profile.user == "root",
+                                          client: SFTPClient(arguments: args), app: app, sessionID: profile.id,
+                                          transferQueue: queue, endpoint: profile.endpoint,
+                                          jumpEndpoint: connectedJumpProfile?.endpoint, temporary: temporary)
         }
         showingSFTP = true
         terminal.cancelPendingPaste()
@@ -216,8 +239,12 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
 
     private func releaseTransport() {
         canOpenSFTP = false
-        sharedTransport?.close()
-        sharedTransport = nil
+        if let transport = sharedTransport {
+            let completion = disconnectCompletion
+            completion.enter()
+            transport.close { completion.leave() }
+            sharedTransport = nil
+        }
     }
 
     private func askpassEnvironment(for node: SessionProfile, jump: Bool) throws -> [String: String] {
@@ -345,14 +372,26 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             running = false
             status = "Disconnecting"
             Self.cleanup.enter()
-            Task { [self] in
+            disconnectTask = Task { [self] in
                 await browser.finishForQuit()
                 disconnectCleanupPending = false
                 finishDisconnect()
+                disconnectTask = nil
                 Self.cleanup.leave()
             }
         } else {
             finishDisconnect()
+        }
+    }
+
+    var disconnectFinished: Bool {
+        !disconnectCleanupPending && disconnectCompletion.wait(timeout: .now()) == .success
+    }
+
+    func waitForDisconnect() async {
+        await disconnectTask?.value
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            disconnectCompletion.notify(queue: .global(qos: .utility)) { continuation.resume() }
         }
     }
 
@@ -377,8 +416,10 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         // Do not reap the leader before killing remaining group members: its PID
         // reserves the group ID while cleanup runs. terminate cancels SwiftTerm's monitor.
         Self.cleanup.enter()
+        let completion = disconnectCompletion
+        completion.enter()
         DispatchQueue.global(qos: .utility).async {
-            defer { Self.cleanup.leave() }
+            defer { Self.cleanup.leave(); completion.leave() }
             usleep(250_000)
             if ownsGroup { _ = kill(-pid, SIGKILL) }
             else { _ = kill(pid, SIGKILL) }
@@ -413,6 +454,8 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     }
     func stopLogging() {
         guard let log = outputLog else { return }
+        let reportError = onLogError
+        let path = log.url.path
         outputLog = nil
         isLogging = false
         finishingLog = true
@@ -420,7 +463,11 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         log.finish { [weak self] error in
             DispatchQueue.main.async {
                 self?.finishingLog = false
-                if let error { self?.error = "Cannot finish logging: " + error.localizedDescription }
+                if let error {
+                    let message = "Cannot finish logging to " + path + ": " + error.localizedDescription
+                    self?.error = message
+                    reportError?(message)
+                }
                 Self.cleanup.leave()
             }
         }
@@ -468,7 +515,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         // by scanning shell prompts or remote-controlled terminal output.
         if activeTunnels == nil, let transport = sharedTransport, transport.isReady {
             if transport.tunnelManager == nil {
-                transport.tunnelManager = ActiveTunnelManager(transport: transport, rules: profile.forwards)
+                transport.tunnelManager = ActiveTunnelManager(transport: transport, rules: profile.forwards, reconnectOverrides: initialTunnelStartOverrides)
                 transport.tunnelManager?.startConfigured()
             }
             activeTunnels = transport.tunnelManager
@@ -518,6 +565,108 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
 }
 
 final class ReconnectTerminalView: LocalProcessTerminalView {
+    private var alternateScrollRemainder: CGFloat = 0
+
+    override func bufferActivated(source: Terminal) {
+        alternateScrollRemainder = 0
+        if source.isCurrentBufferAlternate {
+            source.buffer.changeHistorySize(source.options.scrollback)
+        }
+        // Recompute the follow-output state for the newly active viewport.
+        scrollTo(row: source.buffer.yDisp)
+        super.bufferActivated(source: source)
+        updateAlternateScroller()
+    }
+
+    // Return true when the wheel was handled locally rather than sent as input.
+    func scrollAlternateBuffer(with event: NSEvent) -> Bool {
+        let terminal = getTerminal()
+        let shiftBypassesMouse = event.modifierFlags.contains(.shift) && !terminal.mouseShiftCapture
+        let reportsMouse = allowMouseReporting && !shiftBypassesMouse && terminal.mouseMode != .off
+        guard terminal.isCurrentBufferAlternate, !reportsMouse else {
+            alternateScrollRemainder = 0
+            return false
+        }
+        let delta = event.scrollingDeltaY * scrollSensitivity
+        guard delta != 0 else { return true }
+        let lines: Int
+        if event.hasPreciseScrollingDeltas {
+            let cellHeight = getOptimalFrameSize().height / CGFloat(max(1, terminal.rows))
+            guard cellHeight > 0 else { return true }
+            alternateScrollRemainder += delta / cellHeight
+            lines = Int(alternateScrollRemainder)
+            alternateScrollRemainder -= CGFloat(lines)
+        } else {
+            lines = delta > 0 ? max(1, Int(delta)) : min(-1, Int(delta))
+        }
+        if lines > 0 { scrollUp(lines: lines) }
+        if lines < 0 { scrollDown(lines: -lines) }
+        updateAlternateScroller()
+        return true
+    }
+
+    private var alternateScroller: NSScroller?
+
+    // Locate the end of the populated buffer without copying its text.
+    private func alternateHistoryLength(_ terminal: Terminal) -> Int {
+        let buffer = terminal.buffer
+        let first = buffer.totalLinesTrimmed
+        var low = 0
+        var high = buffer.getCorrectBufferLength(terminal.rows)
+        while low < high {
+            let middle = low + (high - low) / 2
+            if terminal.getScrollInvariantLine(row: first + middle) != nil {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+        return max(0, low - terminal.rows)
+    }
+
+    private func updateAlternateScroller() {
+        guard let scroller = alternateScroller else { return }
+        let terminal = getTerminal()
+        let history = terminal.isCurrentBufferAlternate ? alternateHistoryLength(terminal) : 0
+        scroller.isHidden = history == 0
+        guard history > 0 else { return }
+        let position = Double(min(history, terminal.buffer.yDisp)) / Double(history)
+        let proportion = CGFloat(terminal.rows) / CGFloat(terminal.rows + history)
+        if scroller.doubleValue != position { scroller.doubleValue = position }
+        if scroller.knobProportion != proportion { scroller.knobProportion = proportion }
+    }
+
+    override func viewWillDraw() {
+        updateAlternateScroller()
+        super.viewWillDraw()
+    }
+
+    override func scrolled(source terminal: Terminal, yDisp: Int) {
+        super.scrolled(source: terminal, yDisp: yDisp)
+        updateAlternateScroller()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateAlternateScroller()
+    }
+
+    @objc private func alternateScrollerActivated(_ scroller: NSScroller) {
+        let terminal = getTerminal()
+        guard terminal.isCurrentBufferAlternate else { return }
+        switch scroller.hitPart {
+        case .knob, .knobSlot:
+            scroll(toPosition: scroller.doubleValue)
+        case .decrementPage:
+            scrollUp(lines: terminal.rows)
+        case .incrementPage:
+            scrollDown(lines: terminal.rows)
+        default:
+            return
+        }
+        updateAlternateScroller()
+    }
+
     func configureScrollBar() {
         scrollerStyle = .legacy
         guard let scroller = subviews.compactMap({ $0 as? NSScroller }).first else { return }
@@ -527,6 +676,27 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
         if let width = scroller.constraints.first(where: { $0.firstAttribute == .width && $0.secondItem == nil }) {
             width.constant = NSScroller.scrollerWidth(for: .small, scrollerStyle: .legacy)
         }
+        guard alternateScroller == nil else { return }
+        // SwiftTerm disables its own scroller in the alternate buffer.
+        let alternate = NSScroller()
+        alternate.scrollerStyle = .legacy
+        alternate.controlSize = .small
+        alternate.appearance = scroller.appearance
+        alternate.knobStyle = scroller.knobStyle
+        alternate.isEnabled = true
+        alternate.isHidden = true
+        alternate.target = self
+        alternate.action = #selector(alternateScrollerActivated(_:))
+        alternate.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(alternate, positioned: .above, relativeTo: scroller)
+        NSLayoutConstraint.activate([
+            alternate.leadingAnchor.constraint(equalTo: scroller.leadingAnchor),
+            alternate.trailingAnchor.constraint(equalTo: scroller.trailingAnchor),
+            alternate.topAnchor.constraint(equalTo: scroller.topAnchor),
+            alternate.bottomAnchor.constraint(equalTo: scroller.bottomAnchor)
+        ])
+        alternateScroller = alternate
+        updateAlternateScroller()
     }
 
     private var highlightTransformer = OutputHighlightTransformer()
@@ -601,6 +771,7 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
     }
     var reconnectOnReturn: (() -> Bool)?
     private var keyMonitor: Any?
+    private var scrollMonitor: Any?
     private var pasteTask: Task<Void, Never>?
     private var pasteGeneration = UUID()
     private var pasteBracketPID: pid_t?
@@ -684,7 +855,18 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
         super.viewDidMoveToWindow()
         if window == nil { cancelPendingPaste() }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor); self.scrollMonitor = nil }
         guard window != nil else { return }
+        // SwiftTerm does not expose an overridable scrollWheel method.
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, event.window === self.window,
+                  let content = self.window?.contentView,
+                  let hit = content.hitTest(content.superview?.convert(event.locationInWindow, from: nil)
+                                            ?? event.locationInWindow),
+                  hit === self || hit.isDescendant(of: self),
+                  self.scrollAlternateBuffer(with: event) else { return event }
+            return nil
+        }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.window === self.window,
                   self.window?.firstResponder === self else { return event }
@@ -699,5 +881,9 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
             return nil
         }
     }
-    deinit { pasteTask?.cancel(); if let keyMonitor { NSEvent.removeMonitor(keyMonitor) } }
+    deinit {
+        pasteTask?.cancel()
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+    }
 }
