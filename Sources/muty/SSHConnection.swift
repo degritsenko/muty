@@ -365,7 +365,27 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         terminal.cancelPendingPaste()
         statusTimer?.invalidate(); statusTimer = nil
         canOpenSFTP = false
-        if let browser = fileBrowser {
+        let foreground = profile.connectionType == .localShell && running
+            ? tcgetpgrp(terminal.process.childfd) : -1
+        if foreground > 0, foreground != childPID {
+            // Let the terminal deliver Ctrl+C to the foreground job, including
+            // sudo's signal forwarding, before tearing down the shell's PTY.
+            disconnectCleanupPending = true
+            terminal.send(txt: "\u{3}")
+            running = false; status = "Disconnecting"
+            Self.cleanup.enter()
+            disconnectTask = Task { [self] in
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while terminal.process.running, terminal.process.childfd >= 0,
+                      tcgetpgrp(terminal.process.childfd) != childPID, ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                disconnectCleanupPending = false
+                finishDisconnect()
+                disconnectTask = nil
+                Self.cleanup.leave()
+            }
+        } else if let browser = fileBrowser {
             // Retain the connection and its master until staged uploads are removed.
             disconnectCleanupPending = true
             browser.disconnect(preserveCleanupPassword: true)

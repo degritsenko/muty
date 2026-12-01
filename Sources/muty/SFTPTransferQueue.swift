@@ -244,6 +244,11 @@ final class SFTPTransferQueue: ObservableObject {
     saveItems(removing: finished)
   }
 
+  func clearSuccessful() {
+    guard !items.isEmpty, items.allSatisfy({ $0.state == .done || $0.state == .skipped }) else { return }
+    clearFinished()
+  }
+
   // A run retains its adapter, but only its current owner may publish results.
   // Reconnect can replace the owner while an old asynchronous call is returning.
   func run(
@@ -274,8 +279,11 @@ final class SFTPTransferQueue: ObservableObject {
         return item
       }
       try check(token)
+      let history = items.filter { $0.state == .done || $0.state == .cancelled || $0.state == .skipped }.map(\.id)
+      let historyIDs = Set(history)
+      items.removeAll { historyIDs.contains($0.id) }
       items.append(contentsOf: planned)
-      saveItems(planned)
+      saveItems(planned, removing: history)
     }
     guard !paused, !awaitingStart || transferID != nil else { return }
     running = true

@@ -1298,12 +1298,12 @@ final class AppModel: ObservableObject {
 
     func noteTerminalOutput(_ connection: SSHConnection) {
         let visible = splitGroups.isEmpty ? selectedTab == connection.id : splitGroups.contains { $0.selected == connection.id }
-        if !connection.hasUnreadOutput && (!visible || connection.showingSFTP) && tabs.contains(where: { $0.id == connection.id }) { connection.hasUnreadOutput = true }
+        if !connection.hasUnreadOutput && !visible && tabs.contains(where: { $0.id == connection.id }) { connection.hasUnreadOutput = true }
     }
 
     private func clearVisibleOutputIndicators() {
         let visible = splitGroups.isEmpty ? Set([selectedTab].compactMap { $0 }) : Set(splitGroups.compactMap(\.selected))
-        for tab in tabs where tab.hasUnreadOutput && visible.contains(tab.id) && !tab.showingSFTP { tab.hasUnreadOutput = false }
+        for tab in tabs where tab.hasUnreadOutput && visible.contains(tab.id) { tab.hasUnreadOutput = false }
     }
 
     private func configurePasswordSaving(_ connection: SSHConnection) {

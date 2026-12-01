@@ -115,6 +115,11 @@ struct MutyApp: App {
                 Button("Import SecureCRT XML…") { model.chooseSecureCRTImport() }.disabled(model.readOnly)
                 Button("Import MobaXterm Sessions…") { model.chooseMobaXtermImport() }.disabled(model.readOnly)
             }
+            CommandMenu("SFTP") {
+                if let connection = model.selectedConnection {
+                    SFTPCopyCommand(connection: connection, mainWindowIsKey: { mainWindowIsKey })
+                }
+            }
             CommandGroup(replacing: .textEditing) {
                 Button(model.selectedConnection?.showingSFTP == true ? "Filter Files…" : "Find in Terminal…") {
                     if mainWindowIsKey { model.requestFind() }
@@ -222,4 +227,32 @@ private struct WindowTitleHider: NSViewRepresentable {
     }
     func makeNSView(context: Context) -> TitleView { TitleView() }
     func updateNSView(_ view: TitleView, context: Context) { view.window?.titleVisibility = .hidden }
+}
+
+private struct SFTPCopyCommand: View {
+    @ObservedObject var connection: SSHConnection
+    let mainWindowIsKey: () -> Bool
+
+    var body: some View {
+        if let browser = connection.fileBrowser {
+            SFTPCopyCommandButton(browser: browser, available: connection.showingSFTP, mainWindowIsKey: mainWindowIsKey)
+        }
+    }
+}
+
+private struct SFTPCopyCommandButton: View {
+    @ObservedObject var browser: SFTPBrowserModel
+    let available: Bool
+    let mainWindowIsKey: () -> Bool
+
+    var body: some View {
+        Button(browser.activePaneRemote ? "Copy to Local…" : "Copy to Remote…") {
+            guard mainWindowIsKey(), available else { return }
+            if browser.activePaneRemote { browser.downloadSelection() }
+            else { browser.uploadSelection() }
+        }
+        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF5FunctionKey)!)), modifiers: [])
+        .disabled(!available || browser.busy || browser.disconnected || browser.loadingLocal || browser.remotePath.isEmpty ||
+                  (browser.activePaneRemote ? browser.remoteSelection.isEmpty : browser.localSelection.isEmpty))
+    }
 }

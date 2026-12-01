@@ -11,7 +11,8 @@ struct SFTPTransfersView: View {
     private var done: Int { queue.items.filter { $0.state == .done }.count }
     private var actionsDisabled: Bool { browser.busy || browser.disconnected }
     private var summary: String {
-        var counts = ["\(queue.completedFileCount) of \(queue.fileCount) files"]
+        let directions = Set(queue.items.map { $0.isUpload ? "Local → Remote" : "Remote → Local" })
+        var counts = [directions.count == 1 ? directions.first! : "Transfers", "\(queue.completedFileCount)/\(queue.fileCount) files"]
         if waiting > 0 { counts.append("\(waiting) waiting") }
         if !interrupted.isEmpty { counts.append("\(interrupted.count) interrupted") }
         if let total = queue.totalFileBytes {
@@ -21,7 +22,7 @@ struct SFTPTransfersView: View {
             counts.append(Self.bytes(rate) + "/s")
         }
         if let seconds = queue.remainingSeconds, seconds.isFinite, seconds < Double(Int.max) {
-            counts.append("~" + String(max(1, Int(seconds / 60))) + " min left")
+            counts.append(seconds < 60 ? "~\(max(1, Int(seconds))) s left" : "~\(Int(seconds / 60)) min left")
         }
         return counts.joined(separator: " · ")
     }
@@ -48,6 +49,9 @@ struct SFTPTransfersView: View {
                         } else if queue.awaitingStart && waiting > 0 {
                             Button("Start Queue") { browser.startTransfers() }.disabled(actionsDisabled)
                         }
+                        if queue.running {
+                            Button("Cancel") { browser.cancel() }
+                        }
                         if !failures.isEmpty {
                             Button(queue.awaitingStart ? "Queue Failed" : "Retry Failed") { browser.retryTransfers() }
                                 .disabled(actionsDisabled)
@@ -55,7 +59,14 @@ struct SFTPTransfersView: View {
                                       "Retry failed transfers now")
                         }
                         Button(expanded ? "Hide" : "Show") { expanded.toggle() }
-                        Button("Clear") { queue.clearFinished() }.disabled(browser.busy || !queue.items.contains(where: \.isFinished))
+                        if expanded {
+                            Button("Clear") { queue.clearFinished() }.disabled(browser.busy || !queue.items.contains(where: \.isFinished))
+                        }
+                    }
+                    if !failures.isEmpty || !interrupted.isEmpty {
+                        Text(queue.items.first(where: { $0.error != nil })?.error ?? "Some transfers need attention.")
+                            .font(.caption).foregroundStyle(.orange).lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if expanded {
                         List(queue.items) { item in
@@ -82,11 +93,9 @@ struct SFTPTransfersView: View {
             }.controlSize(.small)
                 .padding(.horizontal, 6).padding(.vertical, expanded ? 6 : 2)
                 .onChange(of: queue.running) { _, running in
-                    expanded = running || !failures.isEmpty || !interrupted.isEmpty || queue.awaitingStart
+                    if running { expanded = false }
                 }
-                .onChange(of: failures) { _, value in if !value.isEmpty { expanded = true } }
-                .onChange(of: interrupted) { _, value in if !value.isEmpty { expanded = true } }
-                .onAppear { expanded = queue.running || !failures.isEmpty || !interrupted.isEmpty || queue.awaitingStart }
+                .onAppear { expanded = false }
         }
     }
 }

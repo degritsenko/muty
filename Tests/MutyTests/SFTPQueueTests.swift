@@ -134,6 +134,8 @@ enum SFTPQueueTests {
       try await queue.run(
         owner: owner, request: request(["bad", "good"]), resolveConflict: replace)
       assert(queue.items.suffix(2).map(\.state) == [.failed, .done])
+      queue.clearSuccessful()
+      assert(queue.items.count == 2)
       let failed = queue.items[queue.items.count - 2].id
       executor.failure = nil
       queue.retry(owner: owner, id: failed)
@@ -141,7 +143,7 @@ enum SFTPQueueTests {
       try await queue.run(owner: owner, resolveConflict: replace)
       assert(queue.items.allSatisfy { $0.state == .done || $0.state == .skipped })
       assert(executor.copied.filter { $0 == "/source/good" }.count == 1)
-      queue.clearFinished()
+      queue.clearSuccessful()
       assert(queue.items.isEmpty)
       executor.planFailure = true
       do {
@@ -190,6 +192,8 @@ enum SFTPQueueTests {
       )
       assert(queue.items.suffix(2).map(\.state) == [.cancelled, .cancelled])
       assert(executor.copied.count == 2)
+      try await queue.run(owner: owner, request: request(["new"]), resolveConflict: replace)
+      assert(queue.items.map(\.source) == ["/source/new"] && queue.items[0].state == .done)
     }
   }
 

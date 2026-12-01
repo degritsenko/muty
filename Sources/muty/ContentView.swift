@@ -466,17 +466,17 @@ struct ContentView: View {
 
     private var connectionToolbar: some View {
         HStack(spacing: 14) {
-                Button {
-                    if let connection = model.selectedConnection { model.reconnect(connection) }
-                } label: {
+            if let connection = model.selectedConnection {
+                ConnectionToolbarButtons(connection: connection) { model.reconnect(connection) }
+            } else {
+                Button {} label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
-                        .frame(width: 28, height: 28).contentShape(Rectangle())
-                }
-                    .disabled(model.selectedConnection == nil).help("Reconnect / Restart Shell")
-                Button { model.selectedConnection?.disconnect() } label: {
-                    Image(systemName: "xmark")
-                        .frame(width: 28, height: 28).contentShape(Rectangle())
-                }.disabled(model.selectedConnection?.running != true).help("Disconnect / Stop Shell")
+                        .frame(width: 28, height: 28)
+                }.disabled(true).help("Reconnect / Restart Shell")
+                Button {} label: {
+                    Image(systemName: "xmark").frame(width: 28, height: 28)
+                }.disabled(true).help("Disconnect / Stop Shell")
+            }
         }
         .buttonStyle(.plain)
         .font(.system(size: 17, weight: .medium))
@@ -665,7 +665,7 @@ private struct SessionPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let tunnels = connection.activeTunnels, !tunnels.entries.isEmpty {
+            if let tunnels = connection.activeTunnels, tunnels.entries.contains(where: { $0.active }) {
                 HStack {
                     Button("Tunnels (\(tunnels.entries.filter { $0.active }.count)/\(tunnels.entries.count) listening)…") { tunnelsVisible = true }
                     Spacer()
@@ -742,10 +742,17 @@ private struct SessionPane: View {
         .onChange(of: model.terminalFindRequest) { _, _ in
             if selected && !connection.showingSFTP { openSearch() }
         }
-        .onChange(of: selected) { _, selected in
+        .onChange(of: selected && connection.showingSFTP) { _, selected in
             if selected, connection.showingSFTP, let window = connection.terminal.window,
                window.firstResponder is ReconnectTerminalView {
                 window.makeFirstResponder(nil)
+            }
+            if selected, connection.showingSFTP {
+                DispatchQueue.main.async {
+                    guard model.selectedTab == connection.id, connection.showingSFTP,
+                          NSApp.modalWindow == nil, connection.terminal.window?.attachedSheet == nil else { return }
+                    connection.fileBrowser?.activateEditorIfOpen()
+                }
             }
         }.sheet(isPresented: $tunnelsVisible) {
             if let tunnels = connection.activeTunnels { ActiveTunnelsView(manager: tunnels, model: model, connection: connection) }
@@ -977,11 +984,11 @@ private struct SFTPConnectionPlaceholder: View {
             if let error = connection.error {
                 Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            Button("Show SSH") {
+            Button("Reconnect SSH") {
                 model.selectTab(connection.id)
                 connection.showingSFTP = false
-                connection.terminal.window?.makeFirstResponder(connection.terminal)
-            }.buttonStyle(.link)
+                model.reconnect(connection)
+            }.disabled(connection.running || !connection.profile.sshEnabled)
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -996,5 +1003,21 @@ private struct SFTPConnectionPlaceholder: View {
             reconnect()
             return .handled
         }
+    }
+}
+
+private struct ConnectionToolbarButtons: View {
+    @ObservedObject var connection: SSHConnection
+    let reconnect: () -> Void
+
+    var body: some View {
+        Button(action: reconnect) {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .frame(width: 28, height: 28).contentShape(Rectangle())
+        }.help("Reconnect / Restart Shell")
+        Button { connection.disconnect() } label: {
+            Image(systemName: "xmark")
+                .frame(width: 28, height: 28).contentShape(Rectangle())
+        }.disabled(!connection.running).help("Disconnect / Stop Shell")
     }
 }

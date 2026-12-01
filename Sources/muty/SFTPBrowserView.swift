@@ -9,6 +9,12 @@ struct SFTPBrowserView: View {
     @ViewState private var statusShownAt: ContinuousClock.Instant?
     var body: some View {
         VStack(spacing: 0) {
+            if browser.openEditorCount > 0 {
+                HStack {
+                    Button("Open Editors (\(browser.openEditorCount))") { browser.activateEditorIfOpen() }
+                    Spacer()
+                }.font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
+            }
             GeometryReader { geometry in
                 ScrollView(.horizontal) {
                     HSplitView {
@@ -20,7 +26,7 @@ struct SFTPBrowserView: View {
                 }
             }
             SFTPTransfersView(queue: browser.transferQueue, browser: browser)
-            if browser.disconnected || (visibleOperationID == browser.operationID && browser.silentOperationID != browser.operationID) {
+            if browser.disconnected || (!browser.transferQueue.running && visibleOperationID == browser.operationID && browser.silentOperationID != browser.operationID) {
             Divider()
             HStack(spacing: 10) {
                 if browser.disconnected { Text("SSH connection ended").foregroundStyle(.secondary) }
@@ -46,7 +52,11 @@ struct SFTPBrowserView: View {
                 HStack {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                     Text(error).font(.caption).textSelection(.enabled)
+                        .help(browser.blockedEditorPath ?? error)
                     Spacer()
+                    if browser.blockedEditorPath != nil {
+                        Button("Open Editor") { browser.activateBlockedEditor() }
+                    }
                     if browser.moveCleanupNotice != nil {
                         Button("Retry Cleanup") { browser.retryMoveCleanup() }.disabled(!browser.canRetryMoveCleanup)
                         Button("Keep Copy") { browser.keepMoveCopy() }.disabled(browser.busy)
@@ -189,6 +199,7 @@ private struct SFTPFilePane: View {
     private var selection: Binding<Set<String>> { remote ? $browser.remoteSelection : $browser.localSelection }
     private var directory: String { remote ? browser.remotePath : browser.localPath }
     private var unavailable: Bool { browser.busy || (!remote && browser.loadingLocal) || (remote && (browser.disconnected || browser.remotePath.isEmpty)) }
+    private var navigationUnavailable: Bool { !browser.canBrowse || (!remote && browser.loadingLocal) || (remote && (browser.disconnected || browser.remotePath.isEmpty)) }
 
     private var propertiesSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -266,9 +277,10 @@ private struct SFTPFilePane: View {
             HStack {
                 Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                 Spacer()
-                Button("Copy", systemImage: remote ? "arrow.left" : "arrow.right") {
+                Button("Copy · F5", systemImage: remote ? "arrow.left" : "arrow.right") {
                     transfer(selection.wrappedValue)
-                }.disabled(creationID != nil || browser.busy || browser.disconnected || browser.remotePath.isEmpty || selectedFiles.isEmpty)
+                }.help("Copy selected items to the other pane (F5, or Fn+F5)")
+                .disabled(creationID != nil || browser.busy || browser.disconnected || browser.remotePath.isEmpty || selectedFiles.isEmpty)
                 if remote && browser.bookmarkDestination != nil {
                     SFTPBookmarksMenu(browser: browser)
                 }
@@ -302,7 +314,7 @@ private struct SFTPFilePane: View {
                 }
                 Button { newItem(file: true) } label: { Image(systemName: "doc.badge.plus") }.help("New file").disabled(unavailable)
                 Button { newItem(file: false) } label: { Image(systemName: "folder.badge.plus") }.help("New folder").disabled(unavailable)
-            }.disabled(browser.busy || (remote && browser.disconnected))
+            }.disabled(!browser.canBrowse || (remote && browser.disconnected))
             HStack(spacing: 6) {
                 Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
                 TextField("Filter names", text: $nameFilter)
@@ -397,9 +409,9 @@ private struct SFTPFilePane: View {
                     }.disabled(ids.isEmpty || unavailable || browser.removing)
                 }
             } primaryAction: { ids in
-                guard creationID == nil, !unavailable, ids.count == 1, let file = rows.first(where: { ids.contains($0.id) }) else { return }
+                guard creationID == nil, !navigationUnavailable, ids.count == 1, let file = rows.first(where: { ids.contains($0.id) }) else { return }
                 if file.isDirectory || file.isSymlink { navigate(file.path) }
-                else if remote { browser.openEditor(file, readOnly: false) }
+                else if remote, !unavailable { browser.openEditor(file, readOnly: false) }
             }
             if let creationError {
                 Text(creationError).font(.caption).foregroundStyle(.red)

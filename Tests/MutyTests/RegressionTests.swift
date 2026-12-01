@@ -1130,6 +1130,144 @@ final class RegressionTests {
         }
     }
 
+    @MainActor func testSFTPBrowseWhileCopying() throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("muty-live-copy-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var local = root.appendingPathComponent("local")
+        let remote = root.appendingPathComponent("remote")
+        for path in [local, remote] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), keychain: DisposableCredentials())
+        let client = SFTPClient(executable: URL(fileURLWithPath: "/usr/libexec/sftp-server"), arguments: ["-d", remote.path])
+        let queue = SFTPTransferQueue(); queue.localPath = local.path
+        let sessionID = UUID()
+        let browser = SFTPBrowserModel(client: client, app: app, sessionID: sessionID, transferQueue: queue)
+        var releaseCopy = false
+        defer {
+            releaseCopy = true
+            browser.disconnect(); client.shutdown()
+            for side in ["local", "remote"] { UserDefaults.standard.removeObject(forKey: "sftp-" + side + "-" + sessionID.uuidString) }
+        }
+        var waitIndex = 0
+        func wait(_ condition: @escaping @MainActor () -> Bool) throws {
+            waitIndex += 1
+            do { try runSFTPTest { while !condition() { try await Task.sleep(for: .milliseconds(5)) } } }
+            catch { throw MutyError("Wait \(waitIndex): busy=\(browser.busy), copying=\(browser.copyingFiles), running=\(queue.running), states=\(queue.items.map(\.state)), local=\(browser.localPath), remote=\(browser.remotePath), error=\(browser.error ?? "none")") }
+        }
+        browser.start(); try wait { !browser.busy && !browser.loadingLocal }
+        local = URL(fileURLWithPath: browser.localPath)
+        // Hold one copy in progress after its destination folder becomes visible.
+        let executor = MemoryTransferExecutor()
+        executor.failure = "/source/held"
+        queue.attach(owner: browser.id, executor: executor, privilege: .user)
+        try runSFTPTest { try await queue.run(owner: browser.id, request: SFTPQueueTests.request(["held"]), resolveConflict: SFTPQueueTests.replace) }
+        executor.failure = nil
+        executor.copyHook = {
+            for path in [local, remote] {
+                try! FileManager.default.createDirectory(at: path.appendingPathComponent("arriving"), withIntermediateDirectories: true)
+                try! Data("ready".utf8).write(to: path.appendingPathComponent("arriving/first.txt"))
+            }
+            while !releaseCopy { try? await Task.sleep(for: .milliseconds(5)) }
+        }
+        browser.retryTransfers()
+        try wait { browser.busy && queue.running && FileManager.default.fileExists(atPath: local.appendingPathComponent("arriving").path) }
+        try wait { browser.localFiles.contains { $0.name == "arriving" } && browser.remoteFiles.contains { $0.name == "arriving" } }
+        assert(browser.copyingFiles && browser.canBrowse)
+        let status = browser.status
+        browser.navigateLocal(local.appendingPathComponent("arriving").path)
+        browser.navigateRemote(remote.appendingPathComponent("arriving").path)
+        try wait { browser.localPath == local.appendingPathComponent("arriving").path && browser.remotePath == remote.appendingPathComponent("arriving").path }
+        assert(browser.busy && queue.running && browser.status == status)
+        assert(browser.localFiles.contains { $0.name == "first.txt" } && browser.remoteFiles.contains { $0.name == "first.txt" })
+        for path in [local, remote] { try Data("next".utf8).write(to: path.appendingPathComponent("arriving/next.txt")) }
+        browser.localSelection = [local.appendingPathComponent("arriving/first.txt").path]
+        browser.remoteSelection = [remote.appendingPathComponent("arriving/first.txt").path]
+        try wait { browser.localFiles.contains { $0.name == "next.txt" } && browser.remoteFiles.contains { $0.name == "next.txt" } }
+        assert(browser.localSelection.count == 1 && browser.remoteSelection.count == 1)
+        // A superseded remote request must not jump back after the next one.
+        browser.navigateRemote(remote.path)
+        browser.navigateRemote(remote.appendingPathComponent("arriving").path)
+        try wait { !browser.loadingCopyDirectory }
+        assert(browser.remotePath == remote.appendingPathComponent("arriving").path)
+        browser.navigateLocal(local.path)
+        releaseCopy = true
+        try wait { !browser.busy && !browser.copyingFiles && !browser.loadingCopyDirectory && !browser.loadingLocal }
+        assert(browser.localPath == local.path && browser.remotePath == remote.appendingPathComponent("arriving").path)
+        assert(queue.items.isEmpty)
+    }
+
+    @MainActor func testSFTPCopyNamesAndEditorProtection() throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("muty-editor-protection-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = root.appendingPathComponent("local")
+        let remote = root.appendingPathComponent("remote")
+        for directory in [local, remote] {
+            try FileManager.default.createDirectory(at: directory.appendingPathComponent("folder.ext"), withIntermediateDirectories: true)
+            for name in ["config.cfg", ".env", "archive.tar.gz"] {
+                try Data(name.utf8).write(to: directory.appendingPathComponent(name))
+            }
+        }
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), keychain: DisposableCredentials())
+        let client = SFTPClient(executable: URL(fileURLWithPath: "/usr/libexec/sftp-server"), arguments: ["-d", remote.path])
+        let queue = SFTPTransferQueue(); queue.localPath = local.path
+        let sessionID = UUID()
+        let browser = SFTPBrowserModel(client: client, app: app, sessionID: sessionID, transferQueue: queue)
+        defer {
+            for window in NSApplication.shared.windows where window.tabbingIdentifier == "muty.sftp.editor." + browser.id.uuidString {
+                window.close()
+            }
+            browser.disconnect(); client.shutdown()
+            for side in ["local", "remote"] { UserDefaults.standard.removeObject(forKey: "sftp-" + side + "-" + sessionID.uuidString) }
+        }
+        func waitForBrowser() throws {
+            try runSFTPTest {
+                while browser.busy || browser.loadingLocal { try await Task.sleep(nanoseconds: 5_000_000) }
+            }
+        }
+        browser.start(); try waitForBrowser()
+        for isRemote in [false, true] {
+            let directory = isRemote ? remote : local
+            let files = isRemote ? browser.remoteFiles : browser.localFiles
+            browser.copyFiles(Set(files.map(\.id)), remote: isRemote, cut: false)
+            for suffix in ["_copy", "_copy_2"] {
+                browser.pasteFiles(remote: isRemote); try waitForBrowser()
+                assert(browser.error == nil)
+                for name in ["config.cfg", ".env", "archive.tar.gz"] {
+                    let original = try Data(contentsOf: directory.appendingPathComponent(name))
+                    let copied = try Data(contentsOf: directory.appendingPathComponent(name + suffix))
+                    assert(original == copied)
+                }
+                assert(FileManager.default.fileExists(atPath: directory.appendingPathComponent("folder.ext" + suffix).path))
+            }
+        }
+        let file = browser.remoteFiles.first { $0.name == "config.cfg" }!
+        browser.copyFiles([file.id], remote: true, cut: true)
+        browser.openEditor(file, readOnly: false); try waitForBrowser()
+        assert(browser.openEditorCount == 1)
+        browser.remoteSelection = [file.id]
+        browser.removeSelection(remote: true)
+        assert(browser.error?.contains("Close the remote editor") == true && !browser.removing)
+        browser.error = nil
+        browser.pasteFiles(remote: false)
+        assert(browser.error?.contains("Close the remote editor") == true && !browser.busy)
+        try runSFTPTest {
+            do { _ = try await browser.renameItem(file, to: "renamed.cfg", remote: true); assertionFailure("Renamed an open document") }
+            catch { assert(error.localizedDescription.contains("Close the remote editor")) }
+        }
+        browser.navigateRemote(root.path); try waitForBrowser()
+        browser.remoteSelection = [remote.path]
+        browser.removeSelection(remote: true)
+        assert(browser.error?.contains("Close the remote editor") == true && !browser.removing)
+        assert(FileManager.default.fileExists(atPath: file.path))
+        let window = NSApplication.shared.windows.first { $0.tabbingIdentifier == "muty.sftp.editor." + browser.id.uuidString }!
+        window.orderOut(nil)
+        browser.activateEditorIfOpen()
+        assert(window.isVisible && window.firstResponder is NSTextView)
+        window.close()
+        assert(browser.openEditorCount == 0)
+        try runSFTPTest { _ = try await browser.renameItem(browser.remoteFiles.first { $0.path == remote.path }!, to: "renamed", remote: true) }
+        assert(FileManager.default.fileExists(atPath: root.appendingPathComponent("renamed/config.cfg").path))
+    }
+
     @MainActor func testSFTPCutConflicts() throws {
         let root = URL(fileURLWithPath: "/private/tmp").resolvingSymlinksInPath().appendingPathComponent("muty-cut-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1160,7 +1298,7 @@ final class RegressionTests {
         assert(browser.error == nil)
         let existingFilePreserved = try Data(contentsOf: destination.appendingPathComponent("file")) == Data("keep".utf8)
         assert(existingFilePreserved)
-        let movedFileMatches = try Data(contentsOf: destination.appendingPathComponent("file copy")) == Data("move".utf8)
+        let movedFileMatches = try Data(contentsOf: destination.appendingPathComponent("file_copy")) == Data("move".utf8)
         assert(movedFileMatches)
         assert(!FileManager.default.fileExists(atPath: source.appendingPathComponent("file").path))
         assert(!browser.canPasteFiles)
@@ -1207,7 +1345,7 @@ final class RegressionTests {
         moving.keepMoveCopy()
         assert(moving.moveCleanupNotice == nil)
         assert(!moving.canPasteFiles)
-        assert(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("folder copy").path))
+        assert(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("folder_copy").path))
 
         // A second move can finish cleanup once the blocked child is gone.
         try Data("retry".utf8).write(to: remoteFolder.appendingPathComponent("data"))
@@ -1230,7 +1368,7 @@ final class RegressionTests {
         assert(moving.moveCleanupNotice == nil)
         assert(!moving.canPasteFiles)
         assert(!FileManager.default.fileExists(atPath: remoteFolder.path))
-        let retriedCopy = try Data(contentsOf: destination.appendingPathComponent("folder copy/data"))
+        let retriedCopy = try Data(contentsOf: destination.appendingPathComponent("folder_copy/data"))
         assert(retriedCopy == Data("retry".utf8))
         let destinationEntries = try FileManager.default.contentsOfDirectory(atPath: destination.path)
         assert(destinationEntries.count == 4)
@@ -1244,7 +1382,7 @@ final class RegressionTests {
         let b = SSHConnection(profile: SessionProfile(), manual: true, deferredStart: true)
         model.tabs = [a, b]; model.selectedTab = a.id
         model.noteTerminalOutput(a); assert(!a.hasUnreadOutput)
-        a.showingSFTP = true; model.noteTerminalOutput(a); assert(a.hasUnreadOutput)
+        a.showingSFTP = true; model.noteTerminalOutput(a); assert(!a.hasUnreadOutput)
         a.showingSFTP = false; a.hasUnreadOutput = false
         var parser = OutputHighlightTransformer()
         parser.consume(Array("\u{1b}[3".utf8)[...]); assert(!parser.containsVisibleText)
@@ -2081,6 +2219,8 @@ final class RegressionTests {
             ("sftp.pipelinedTransfers", tests.testSFTPPipelinedTransfers),
             ("sftp.removalRevalidatesParents", tests.testSFTPRemovalRevalidatesParents),
             ("sftp.cutConflicts", tests.testSFTPCutConflicts),
+            ("sftp.copyNamesAndEditorProtection", tests.testSFTPCopyNamesAndEditorProtection),
+            ("sftp.browseWhileCopying", tests.testSFTPBrowseWhileCopying),
             ("terminal.unreadOutput", tests.testUnreadTerminalOutput),
             ("profiles.sessionAppearancePersistence", tests.testSessionAppearancePersistence),
             ("profiles.folderIconCopy", tests.testFolderIconCopy),

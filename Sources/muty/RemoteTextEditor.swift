@@ -173,8 +173,10 @@ struct RemoteTextConflict: LocalizedError {
     override func showWindow(_ sender: Any?) { Self.openEditors[editorID] = self; super.showWindow(sender) }
     func activate() {
         guard let window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.tabGroup?.selectedWindow = window
         window.makeKeyAndOrderFront(nil)
+        if window.attachedSheet == nil { window.makeFirstResponder(editor) }
     }
     func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         guard usesYAMLIndentation, textView.isEditable, commandSelector == #selector(NSResponder.insertTab(_:)) else { return false }

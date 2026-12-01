@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.7
+
+### Added
+
+- Add F5 to copy selected items from the active SFTP pane to the opposite pane, with destination confirmation and the shortcut shown on the Copy buttons.
+
+### Fixed
+
+- Allow directory navigation during copying and refresh Local/Remote listings while files arrive, without interrupting the transfer.
+- Append `_copy` after the complete file or folder name when pasting into an occupied destination, using `_copy_2` for subsequent copies.
+- Protect open remote documents and their parent folders from deletion, moves and renames until the editor is closed.
+- Restore the remote editor window and text focus when returning to its SFTP tab or switching from SSH to SFTP, and provide an Open Editors button.
+- Update the Disconnect toolbar button immediately when the selected connection starts, stops or reconnects.
+- Keep visible SFTP sessions green after reconnect; mark new terminal output only for background sessions.
+- Send Ctrl+C through the Local Shell terminal and allow up to five seconds for foreground command cleanup before closing the shell.
+
+### Changed
+
+- Keep transfers compact with direction, progress, Pause/Cancel and expandable details; link open-document warnings directly to the affected editor.
+- Offer a matching Reconnect SSH button in the closed SFTP connection view.
+- Show the tunnel indicator only while at least one forwarding listener is active.
+- Automatically clear a successful transfer queue and remove completed/cancelled history when starting a new copy batch; keep unsuccessful jobs available for retry.
+
 ## 0.9.6
 
 ### Fixed
