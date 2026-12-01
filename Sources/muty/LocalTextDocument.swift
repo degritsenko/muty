@@ -1,0 +1,40 @@
+import Foundation
+import Darwin
+
+enum LocalTextDocument {
+    static func read(_ path: String) throws -> RemoteTextSnapshot {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw POSIXError(.EIO) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw MutyError("Only regular files can be opened in the editor.") }
+        guard info.st_size <= Int64(RemoteTextSnapshot.maximumBytes) else { throw MutyError("The editor supports files up to 1 MiB.") }
+        let bytes = try handle.read(upToCount: Int(RemoteTextSnapshot.maximumBytes) + 1) ?? Data()
+        return try RemoteTextSnapshot(bytes: bytes, attributes: SFTPAttributes(size: UInt64(bytes.count), permissions: UInt32(info.st_mode), owner: info.st_uid, group: info.st_gid, modified: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)))
+    }
+
+    static func save(_ path: String, bytes: Data, expected: RemoteTextSnapshot) throws -> RemoteTextSnapshot {
+        let latest = try read(path)
+        guard latest == expected else { throw RemoteTextConflict(latest: latest) }
+        _ = try RemoteTextSnapshot(bytes: bytes, attributes: latest.attributes)
+        let parent = (path as NSString).deletingLastPathComponent
+        var template = Array((parent + "/.muty-editor-XXXXXX").utf8CString)
+        let fd = mkstemp(&template)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let temporary = String(cString: template)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close(); unlink(temporary) }
+        try handle.write(contentsOf: bytes)
+        if let owner = latest.attributes.owner, let group = latest.attributes.group {
+            guard fchown(fd, owner, group) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM) }
+        }
+        guard fchmod(fd, mode_t((latest.attributes.permissions ?? 0o600) & 0o7777)) == 0 else { throw POSIXError(.EACCES) }
+        try handle.synchronize()
+        let current = try read(path)
+        guard current == expected else { throw RemoteTextConflict(latest: current) }
+        guard rename(temporary, path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return try read(path)
+    }
+}

@@ -4,6 +4,7 @@
 
 ### Added
 
+- View and edit Local-panel text files in the built-in editor, with atomic saves, external-change checks and protection for open documents.
 - Add F5 to copy selected items from the active SFTP pane to the opposite pane, with destination confirmation and the shortcut shown on the Copy buttons.
 
 ### Fixed

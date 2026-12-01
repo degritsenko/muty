@@ -80,7 +80,7 @@ struct SFTPBookmark: Codable, Identifiable {
     private let loginIsRoot: Bool
     var rootPrivileges: Bool { loginIsRoot || sudoEnabled }
     @Published private(set) var sudoEnabled = false
-    var canSwitchSudo: Bool { !loginIsRoot && sudoArguments != nil && !busy && !loadingCopyDirectory && !disconnected && !removing && !transferQueue.running && !transferQueue.hasPending && editors.isEmpty && pendingMoveCleanup == nil }
+    var canSwitchSudo: Bool { !loginIsRoot && sudoArguments != nil && !busy && !loadingCopyDirectory && !disconnected && !removing && !transferQueue.running && !transferQueue.hasPending && editors.keys.allSatisfy({ !$0.remote }) && pendingMoveCleanup == nil }
     private var job: Task<Void, Never>?
     @Published private(set) var loadingLocal = false
     private var localListingJob: Task<Void, Never>?
@@ -94,6 +94,7 @@ struct SFTPBookmark: Codable, Identifiable {
     private struct EditorKey: Hashable {
         let path: String
         let readOnly: Bool
+        var remote = true
     }
     @Published private var editors: [EditorKey: RemoteTextEditor] = [:]
     var openEditorCount: Int { editors.count }
@@ -106,25 +107,24 @@ struct SFTPBookmark: Codable, Identifiable {
         selected?.activate()
     }
 
-    private var editorWarningPath: String?
+    private var editorWarningKey: EditorKey?
     private var editorWarningMessage: String?
     var blockedEditorPath: String? {
-        guard error == editorWarningMessage, let path = editorWarningPath,
-              editors.keys.contains(where: { $0.path == path }) else { return nil }
-        return path
+        guard error == editorWarningMessage, let key = editorWarningKey, editors[key] != nil else { return nil }
+        return key.path
     }
     func activateBlockedEditor() {
-        guard let path = blockedEditorPath else { return }
-        editors.first(where: { $0.key.path == path })?.value.activate()
+        guard blockedEditorPath != nil, let key = editorWarningKey else { return }
+        editors[key]?.activate()
     }
 
-    private func requireClosedEditors(for paths: [String], action: String = "moving") throws {
+    private func requireClosedEditors(for paths: [String], remote: Bool = true, action: String = "moving") throws {
         if let key = editors.keys.first(where: { key in
-            paths.contains { key.path == $0 || key.path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }
+            key.remote == remote && paths.contains { key.path == $0 || key.path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }
         }) {
             let name = (key.path as NSString).lastPathComponent
-            let message = "Close the remote editor for “\(name)” before \(action) this item."
-            editorWarningPath = key.path
+            let message = "Close the \(remote ? "remote" : "local") editor for “\(name)” before \(action) this item."
+            editorWarningKey = key
             editorWarningMessage = message
             throw MutyError(message)
         }
@@ -277,7 +277,7 @@ struct SFTPBookmark: Codable, Identifiable {
         removalJob?.cancel()
         removalClient?.shutdown()
         client.shutdown()
-        editors.values.forEach { $0.connectionEnded() }
+        editors.filter { $0.key.remote }.values.forEach { $0.connectionEnded() }
     }
     func finishForQuit() async {
         let password = cleanupPassword ?? sudoPasswordInMemory
@@ -659,8 +659,8 @@ struct SFTPBookmark: Codable, Identifiable {
         guard remote || !loadingLocal else { return }
         let files = (remote ? remoteFiles : localFiles).filter { ids.contains($0.id) }
         guard !files.isEmpty else { return }
-        if remote && cut {
-            do { try requireClosedEditors(for: files.map(\.path)) }
+        if cut {
+            do { try requireClosedEditors(for: files.map(\.path), remote: remote) }
             catch { self.error = error.localizedDescription; return }
         }
         fileClipboard = FileClipboard(files: files, remote: remote, cut: cut)
@@ -669,8 +669,8 @@ struct SFTPBookmark: Codable, Identifiable {
     func pasteFiles(remote: Bool) {
         guard !loadingLocal else { return }
         guard canPasteFiles, let clipboard = fileClipboard else { return }
-        if clipboard.remote && clipboard.cut {
-            do { try requireClosedEditors(for: clipboard.files.map(\.path)) }
+        if clipboard.cut {
+            do { try requireClosedEditors(for: clipboard.files.map(\.path), remote: clipboard.remote) }
             catch { self.error = error.localizedDescription; return }
         }
         let destination = remote ? remotePath : localPath
@@ -878,6 +878,31 @@ struct SFTPBookmark: Codable, Identifiable {
         guard let permissions = UInt32(mode, radix: 8), permissions <= 0o7777 else { error = "Enter Unix permissions in octal, for example 0644."; return }
         run("Changing permissions…", refreshAfter: true, work: { try $0.setPermissions(file.path, permissions) })
     }
+    func openLocalEditor(_ file: BrowserFile, readOnly: Bool) {
+        guard !file.isDirectory, !file.isSymlink, !loadingLocal else { return }
+        let key = EditorKey(path: file.path, readOnly: readOnly, remote: false)
+        if let existing = editors[key] { existing.activate(); return }
+        Task { [self] in
+            do {
+                let snapshot = try await Task.detached { try LocalTextDocument.read(file.path) }.value
+                if let existing = editors[key] { existing.activate(); return }
+                let controller = RemoteTextEditor(path: file.path, endpoint: "Local", snapshot: snapshot, readOnly: readOnly, tabGroupID: id, local: true, reload: {
+                    try await Task.detached { try LocalTextDocument.read(file.path) }.value
+                }) { [weak self] bytes, expected in
+                    let result = try await Task.detached { try LocalTextDocument.save(file.path, bytes: bytes, expected: expected) }.value
+                    self?.navigateLocal(self?.localPath ?? "", preservingError: true, preservingSelection: true)
+                    return result
+                }
+                if let anchor = editors.values.compactMap(\.window).first, let window = controller.window {
+                    (anchor.tabGroup?.selectedWindow ?? anchor).addTabbedWindow(window, ordered: .above)
+                }
+                controller.onClose = { [weak self] in self?.editors[key] = nil }
+                editors[key] = controller
+                controller.showWindow(nil); controller.activate()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     func openEditor(_ file: BrowserFile, readOnly: Bool) {
         guard !file.isDirectory, !file.isSymlink, !removing else { return }
         let key = EditorKey(path: file.path, readOnly: readOnly)
@@ -985,7 +1010,7 @@ struct SFTPBookmark: Codable, Identifiable {
         let parent = remote ? remotePath : localPath
         let target = try BrowserFile.join(parent, name)
         guard target != file.path else { return target }
-        if remote { try requireClosedEditors(for: [file.path], action: "renaming") }
+        try requireClosedEditors(for: [file.path], remote: remote, action: "renaming")
         guard (file.path as NSString).deletingLastPathComponent == parent else {
             throw MutyError("The directory changed. Select the item again.")
         }
@@ -1065,10 +1090,8 @@ struct SFTPBookmark: Codable, Identifiable {
         guard !busy, !remote || (!removing && !disconnected) else { return }
         let files = remote ? remoteFiles.filter { remoteSelection.contains($0.id) } : localFiles.filter { localSelection.contains($0.id) }
         guard !files.isEmpty else { return }
-        if remote {
-            do { try requireClosedEditors(for: files.map(\.path), action: "deleting") }
-            catch { self.error = error.localizedDescription; return }
-        }
+        do { try requireClosedEditors(for: files.map(\.path), remote: remote, action: "deleting") }
+        catch { self.error = error.localizedDescription; return }
         let detail = files.map(\.name).joined(separator: "\n") + (remote ? "\n\nSelected folders and all their contents will be permanently removed. Symbolic links are removed without following them." : "\n\nItems will be moved to Trash.")
         guard confirm(remote ? "Remove Remote Items?" : "Move to Trash?", detail, action: remote ? "Remove" : "Move to Trash") else { return }
         if remote {

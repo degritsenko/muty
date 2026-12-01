@@ -370,13 +370,14 @@ private struct SFTPFilePane: View {
             .contextMenu(forSelectionType: String.self) { selected in
                 if creationID == nil {
                     let ids = selected.intersection(Set(files.map(\.id)))
-                    if remote {
+                    Group {
                         Button("View…") {
-                            if let file = files.first(where: { ids.contains($0.id) }) { browser.openEditor(file, readOnly: true) }
+                            if let file = files.first(where: { ids.contains($0.id) }) { if remote { browser.openEditor(file, readOnly: true) } else { browser.openLocalEditor(file, readOnly: true) } }
                         }.disabled(ids.count != 1 || unavailable || files.contains { ids.contains($0.id) && ($0.isDirectory || $0.isSymlink) })
                         Button("Edit…") {
-                            if let file = files.first(where: { ids.contains($0.id) }) { browser.openEditor(file, readOnly: false) }
+                            if let file = files.first(where: { ids.contains($0.id) }) { if remote { browser.openEditor(file, readOnly: false) } else { browser.openLocalEditor(file, readOnly: false) } }
                         }.disabled(ids.count != 1 || unavailable || files.contains { ids.contains($0.id) && ($0.isDirectory || $0.isSymlink) })
+                        if remote {
                         Button("Properties…") {
                             if let file = files.first(where: { ids.contains($0.id) }) {
                                 Task {
@@ -391,6 +392,7 @@ private struct SFTPFilePane: View {
                                 }
                             }
                         }.disabled(ids.count != 1 || unavailable)
+                        }
                         Divider()
                     }
                     Button("Copy") { browser.copyFiles(ids, remote: remote, cut: false) }.disabled(ids.isEmpty || unavailable)
@@ -411,7 +413,7 @@ private struct SFTPFilePane: View {
             } primaryAction: { ids in
                 guard creationID == nil, !navigationUnavailable, ids.count == 1, let file = rows.first(where: { ids.contains($0.id) }) else { return }
                 if file.isDirectory || file.isSymlink { navigate(file.path) }
-                else if remote, !unavailable { browser.openEditor(file, readOnly: false) }
+                else if !unavailable { if remote { browser.openEditor(file, readOnly: false) } else { browser.openLocalEditor(file, readOnly: false) } }
             }
             if let creationError {
                 Text(creationError).font(.caption).foregroundStyle(.red)

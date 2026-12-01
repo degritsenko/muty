@@ -1195,6 +1195,28 @@ final class RegressionTests {
         assert(queue.items.isEmpty)
     }
 
+    func testLocalTextDocument() throws {
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("muty-local-editor-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("config.txt")
+        try Data("old\r\n".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: file.path)
+        let snapshot = try LocalTextDocument.read(file.path)
+        let saved = try LocalTextDocument.save(file.path, bytes: snapshot.encode("new\n"), expected: snapshot)
+        assert(saved.bytes == Data("new\r\n".utf8) && saved.attributes.permissions! & 0o777 == 0o640)
+        try Data("external".utf8).write(to: file)
+        do { _ = try LocalTextDocument.save(file.path, bytes: Data("draft".utf8), expected: saved); assertionFailure("Overwrote external changes") }
+        catch is RemoteTextConflict { }
+        let external = try Data(contentsOf: file)
+        assert(external == Data("external".utf8))
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        do { _ = try LocalTextDocument.read(link.path); assertionFailure("Opened symlink") } catch { }
+        let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        assert(!entries.contains { $0.hasPrefix(".muty-editor-") })
+    }
+
     @MainActor func testSFTPCopyNamesAndEditorProtection() throws {
         let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("muty-editor-protection-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2220,6 +2242,7 @@ final class RegressionTests {
             ("sftp.removalRevalidatesParents", tests.testSFTPRemovalRevalidatesParents),
             ("sftp.cutConflicts", tests.testSFTPCutConflicts),
             ("sftp.copyNamesAndEditorProtection", tests.testSFTPCopyNamesAndEditorProtection),
+            ("editor.localDocument", tests.testLocalTextDocument),
             ("sftp.browseWhileCopying", tests.testSFTPBrowseWhileCopying),
             ("terminal.unreadOutput", tests.testUnreadTerminalOutput),
             ("profiles.sessionAppearancePersistence", tests.testSessionAppearancePersistence),

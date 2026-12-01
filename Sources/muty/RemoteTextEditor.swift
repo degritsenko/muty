@@ -27,7 +27,7 @@ struct RemoteTextSnapshot: Equatable {
 struct RemoteTextConflict: LocalizedError {
     let latest: RemoteTextSnapshot
     var errorDescription: String? {
-        "The file changed on the server. Your draft is still available."
+        "The file changed. Your draft is still available."
     }
 }
 
@@ -67,6 +67,7 @@ struct RemoteTextConflict: LocalizedError {
     private var draftButton: NSButton?
     private let path: String
     private let endpoint: String?
+    private let local: Bool
     private var conflictingSnapshot: RemoteTextSnapshot?
     private var snapshot: RemoteTextSnapshot
     private let readOnly: Bool
@@ -77,9 +78,10 @@ struct RemoteTextConflict: LocalizedError {
     var onClose: (() -> Void)?
     private var dirty: Bool { editor.string != snapshot.text }
 
-    init(path: String, endpoint: String? = nil, snapshot: RemoteTextSnapshot, readOnly: Bool, tabGroupID: UUID,
+    init(path: String, endpoint: String? = nil, snapshot: RemoteTextSnapshot, readOnly: Bool, tabGroupID: UUID, local: Bool = false,
          reload: (() async throws -> RemoteTextSnapshot)? = nil,
          save: @escaping (Data, RemoteTextSnapshot) async throws -> RemoteTextSnapshot) {
+        self.local = local
         self.reloadDocument = reload
         self.snapshot = snapshot; self.readOnly = readOnly; self.saveDocument = save
         self.path = path; self.endpoint = endpoint
@@ -98,6 +100,7 @@ struct RemoteTextConflict: LocalizedError {
         pathLabel.isSelectable = true; pathLabel.font = .systemFont(ofSize: 12); pathLabel.lineBreakMode = .byTruncatingMiddle
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
+        if local { reloadButton.title = "Reload from Disk…" }
         editor.isRichText = false; editor.isEditable = !readOnly; editor.isSelectable = true
         editor.allowsUndo = true; editor.usesFindBar = true
         editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
@@ -130,7 +133,7 @@ struct RemoteTextConflict: LocalizedError {
         let conflictActions = RemoteConflictActions(views: [compareButton, reloadButton, conflictDraft])
         conflictActions.spacing = 8
         conflictPanel.orientation = .vertical; conflictPanel.alignment = .leading; conflictPanel.spacing = 6
-        conflictPanel.addArrangedSubview(NSTextField(labelWithString: "File changed on server"))
+        conflictPanel.addArrangedSubview(NSTextField(labelWithString: local ? "File changed on disk" : "File changed on server"))
         conflictPanel.addArrangedSubview(conflictActions)
         conflictPanel.isHidden = true
         let buttons = NSStackView(views: [message, find, saveDraft, saveButton, close]); buttons.orientation = .horizontal; buttons.spacing = 8
@@ -227,7 +230,7 @@ struct RemoteTextConflict: LocalizedError {
     @objc private func reloadClicked() {
         guard !saving, !disconnected, let reloadDocument else { return }
         let alert = NSAlert()
-        alert.messageText = "Discard your draft and reload from server?"
+        alert.messageText = local ? "Discard your draft and reload from disk?" : "Discard your draft and reload from server?"
         alert.informativeText = "Your unsaved changes will be lost. Save a local draft first if you want to keep them."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Discard and Reload")
@@ -239,7 +242,7 @@ struct RemoteTextConflict: LocalizedError {
                 snapshot = latest; editor.string = latest.text
                 editor.undoManager?.removeAllActions()
                 conflictingSnapshot = nil; compareButton.isHidden = true; reloadButton.isHidden = true
-                message.stringValue = "Reloaded from server"
+                message.stringValue = local ? "Reloaded from disk" : "Reloaded from server"
             } catch { message.stringValue = error.localizedDescription }
             saving = false; update()
         }
@@ -247,10 +250,10 @@ struct RemoteTextConflict: LocalizedError {
     @objc private func compareClicked() {
         guard let latest = conflictingSnapshot else { return }
         let server = RemoteTextEditor(path: path, endpoint: endpoint, snapshot: latest, readOnly: true,
-                                      tabGroupID: UUID()) { _, _ in
-            throw MutyError("The server comparison is read-only.")
+                                      tabGroupID: UUID(), local: local) { _, _ in
+            throw MutyError("The comparison is read-only.")
         }
-        server.window?.title = "Server Version — " + (path as NSString).lastPathComponent
+        server.window?.title = (local ? "Disk Version — " : "Server Version — ") + (path as NSString).lastPathComponent
         server.window?.tabbingMode = .disallowed
         server.showWindow(nil)
         if let original = window, let comparison = server.window, let visible = original.screen?.visibleFrame {
