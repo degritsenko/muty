@@ -62,6 +62,8 @@ struct PortableSession: Codable, Identifiable {
     var icon: String?
     var terminalTheme: String?
     var buttonBarSet: String?
+    var filesLeftPath: String?
+    var filesRightPath: String?
     var connectionType: ConnectionType
     var authentication: AuthenticationMode
     var forwards: [PortForward]
@@ -79,6 +81,7 @@ struct PortableSession: Codable, Identifiable {
         description = p.description.isEmpty ? nil : p.description
         sshEnabled = p.sshEnabled; sftpEnabled = p.sftpEnabled
         id = p.id; name = p.name; host = p.host; port = p.port; user = p.user
+        filesLeftPath = p.filesLeftPath; filesRightPath = p.filesRightPath
         folder = p.folder; favorite = p.favorite; color = p.color; connectionType = p.connectionType
         icon = p.icon
         x11Forwarding = p.x11Forwarding
@@ -96,6 +99,7 @@ struct PortableSession: Codable, Identifiable {
         p.description = description ?? ""
         p.sshEnabled = sshEnabled ?? true; p.sftpEnabled = sftpEnabled ?? true
         p.id = id; p.name = name; p.host = host; p.port = port; p.user = user
+        p.filesLeftPath = filesLeftPath; p.filesRightPath = filesRightPath
         p.folder = folder; p.favorite = favorite; p.color = color; p.connectionType = connectionType
         p.icon = icon
         p.x11Forwarding = x11Forwarding ?? false

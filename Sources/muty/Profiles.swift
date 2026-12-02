@@ -30,13 +30,15 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     var icon: String?
     var buttonBarSet: String?
     var terminalTheme: String?
+    var filesLeftPath: String?
+    var filesRightPath: String?
     var connectionType: ConnectionType = .ssh
     var forwards: [PortForward] = []
     var x11Forwarding = false
     var tunnelOnly = false
     var jumpHostID: UUID?
     var authentication: AuthenticationMode = .password
-    var endpoint: String { connectionType == .localShell ? "Local Shell" : "\(user)@\(host):\(port)" }
+    var endpoint: String { connectionType == .files ? "Files" : connectionType == .localShell ? "Local Shell" : "\(user)@\(host):\(port)" }
     var iconSymbol: String {
         if let icon, SessionIcon(rawValue: icon) != nil { return icon }
         return connectionType.icon
@@ -45,7 +47,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case x11Forwarding, buttonBarSet, terminalTheme, id, credentialID, name, description, sshEnabled, sftpEnabled, host, port, user, savePassword, folder, favorite, identityFile, keyID, color, icon, authentication, connectionType, forwards, tunnelOnly, jumpHostID
+        case filesLeftPath, filesRightPath, x11Forwarding, buttonBarSet, terminalTheme, id, credentialID, name, description, sshEnabled, sftpEnabled, host, port, user, savePassword, folder, favorite, identityFile, keyID, color, icon, authentication, connectionType, forwards, tunnelOnly, jumpHostID
     }
 
     init(from decoder: Decoder) throws {
@@ -72,6 +74,8 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         x11Forwarding = try c.decodeIfPresent(Bool.self, forKey: .x11Forwarding) ?? false
         tunnelOnly = try c.decodeIfPresent(Bool.self, forKey: .tunnelOnly) ?? false
         jumpHostID = try c.decodeIfPresent(UUID.self, forKey: .jumpHostID)
+        filesLeftPath = try c.decodeIfPresent(String.self, forKey: .filesLeftPath)
+        filesRightPath = try c.decodeIfPresent(String.self, forKey: .filesRightPath)
         connectionType = try c.decodeIfPresent(ConnectionType.self, forKey: .connectionType) ?? .ssh
         authentication = try c.decodeIfPresent(AuthenticationMode.self, forKey: .authentication)
             ?? .password
@@ -89,11 +93,11 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         if p.authentication == .automatic || p.authentication == .agent {
             p.authentication = (p.keyID != nil || !(p.identityFile ?? "").isEmpty) ? .identityFile : .password
         }
-        if p.connectionType == .localShell {
+        if p.connectionType != .ssh {
             p.forwards = []; p.x11Forwarding = false; p.tunnelOnly = false; p.jumpHostID = nil
             p.savePassword = false; p.identityFile = nil; p.keyID = nil; p.credentialID = nil
             p.authentication = .password
-            if p.name.isEmpty { p.name = "Local Shell" }
+            if p.name.isEmpty { p.name = p.connectionType.title }
             return p
         }
         guard p.sshEnabled || p.sftpEnabled else { throw MutyError("Enable SSH or SFTP for this session.") }
@@ -136,15 +140,15 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     }
 
     func sameDestination(as other: SessionProfile) -> Bool {
-        connectionType == other.connectionType && (connectionType == .localShell || (host == other.host && port == other.port && user == other.user && jumpHostID == other.jumpHostID))
+        connectionType == other.connectionType && (connectionType != .ssh || (host == other.host && port == other.port && user == other.user && jumpHostID == other.jumpHostID))
     }
 }
 
 enum ConnectionType: String, Codable, CaseIterable, Identifiable {
-    case ssh, localShell
+    case ssh, localShell, files
     var id: String { rawValue }
-    var title: String { self == .ssh ? "SSH" : "Local Shell" }
-    var icon: String { self == .ssh ? "desktopcomputer" : "terminal" }
+    var title: String { self == .files ? "Files" : self == .ssh ? "SSH" : "Local Shell" }
+    var icon: String { self == .files ? "folder" : self == .ssh ? "desktopcomputer" : "terminal" }
 }
 
 enum SessionIcon: String, CaseIterable, Identifiable {

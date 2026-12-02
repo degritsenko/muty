@@ -38,7 +38,7 @@ struct QuickConnectView: View {
                     GridRow {
                         Text("Protocol").foregroundStyle(.secondary)
                         Picker("Protocol", selection: $connectionType) {
-                            ForEach(ConnectionType.allCases) { Text($0.title).tag($0) }
+                            ForEach(ConnectionType.allCases.filter { $0 != .files }) { Text($0.title).tag($0) }
                         }.labelsHidden()
                     }
                     if connectionType == .ssh {

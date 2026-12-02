@@ -467,7 +467,9 @@ struct ContentView: View {
     private var connectionToolbar: some View {
         HStack(spacing: 14) {
             if let connection = model.selectedConnection {
-                ConnectionToolbarButtons(connection: connection) { model.reconnect(connection) }
+                if connection.profile.connectionType != .files {
+                    ConnectionToolbarButtons(connection: connection) { model.reconnect(connection) }
+                }
             } else {
                 Button {} label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
@@ -550,7 +552,9 @@ struct SessionTab: View {
     @ViewState private var nameDraft = ""
 
     @ViewBuilder private var connectionIndicator: some View {
-        if !connection.running && connection.status != "Not Started" {
+        if connection.profile.connectionType == .files {
+            Image(systemName: "folder.fill").foregroundStyle(Color.accentColor).help("Files")
+        } else if !connection.running && connection.status != "Not Started" {
             Circle().fill(.red).help("Disconnected").accessibilityLabel("Disconnected")
         } else if connection.running && (connection.profile.connectionType == .localShell || connection.transportReady) {
             Circle().fill(connection.hasUnreadOutput ? Color.blue : Color.green)
@@ -583,14 +587,16 @@ struct SessionTab: View {
         .background(selected ? Color.accentColor.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
         .contentShape(Rectangle())
         .contextMenu {
+            if connection.profile.connectionType != .files {
             Button(connection.profile.connectionType == .localShell ? "Restart Shell" : "Reconnect") { model.reconnect(connection) }
-            Button(connection.profile.connectionType == .localShell ? "Stop Shell" : "Disconnect") { connection.disconnect() }.disabled(!connection.running)
+            Button(connection.profile.connectionType == .localShell ? "Stop Shell" : "Disconnect") { connection.disconnect(preservingLocalBrowser: true) }.disabled(!connection.running)
             if !connection.running && connection.profile.connectionType == .ssh && connection.profile.authentication.supportsPassword {
                 Button("Enter Password Again…") { model.reconnect(connection, promptForPassword: true) }
             }
             Divider()
             SessionLoggingMenu(connection: connection)
             Divider()
+            }
             if connection.activeTunnels != nil {
                 Button("Manage Tunnels…") { tunnelsVisible = true }
             }
@@ -599,6 +605,7 @@ struct SessionTab: View {
                 renaming = true
             }
             Button("Duplicate Tab") { model.duplicateTab(connection) }
+            if connection.profile.connectionType != .files {
             Button(connection.temporary ? "Temporary Tab Settings…" : "Saved Session Settings…") {
                 if connection.temporary { model.editingTab = connection.id }
                 else if let profile = model.profiles.first(where: { $0.id == connection.profile.id }) {
@@ -609,6 +616,7 @@ struct SessionTab: View {
                 Button("Save as Session…") { model.saveTemporaryProfile(connection) }
             } else if let profile = model.profiles.first(where: { $0.id == connection.profile.id }) {
                 SessionPasswordAction(profile: profile, model: model)
+            }
             }
             Divider()
             Button("Close Tab") { model.close(connection) }
@@ -683,6 +691,11 @@ private struct SessionPane: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }
+            if connection.profile.connectionType == .files {
+                if let browser = connection.fileBrowser {
+                    SFTPBrowserView(browser: browser, endpoint: "Files", visible: selected)
+                }
+            } else {
             TerminalPane(connection: connection, fontSize: fontSize,
                          visible: !connection.showingSFTP && !(connection.profile.tunnelOnly && connection.transportReady) && (model.splitGroups.isEmpty
                              ? model.selectedTab == connection.id
@@ -700,7 +713,7 @@ private struct SessionPane: View {
                     }
                 }
                 .overlay {
-                    if connection.showingSFTP && (connection.fileBrowser == nil || !connection.running) {
+                    if connection.showingSFTP && (connection.fileBrowser == nil || (connection.profile.connectionType == .ssh && !connection.running)) {
                         SFTPConnectionPlaceholder(connection: connection, model: model, selected: selected)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Color(nsColor: .windowBackgroundColor))
@@ -714,7 +727,8 @@ private struct SessionPane: View {
                             .clipped()
                     }
                 }
-            if showStatusBar && (connection.profile.connectionType == .ssh || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
+            }
+            if showStatusBar && connection.profile.connectionType != .files && (connection.profile.connectionType == .ssh || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
                 Divider()
                 ConnectionStatusBar(connection: connection)
             }
@@ -778,6 +792,11 @@ private struct SessionPane: View {
     }
 
     private func openSFTPIfNeeded() {
+        if connection.profile.connectionType == .files, connection.fileBrowser == nil {
+            connection.restoreSFTPOnReady = false
+            connection.openFileBrowser(app: model)
+            return
+        }
         guard connection.profile.connectionType == .ssh,
               !connection.profile.sshEnabled, connection.profile.sftpEnabled,
               !connection.profile.tunnelOnly, connection.canOpenSFTP, connection.fileBrowser == nil else { return }
@@ -1015,7 +1034,7 @@ private struct ConnectionToolbarButtons: View {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .frame(width: 28, height: 28).contentShape(Rectangle())
         }.help("Reconnect / Restart Shell")
-        Button { connection.disconnect() } label: {
+        Button { connection.disconnect(preservingLocalBrowser: true) } label: {
             Image(systemName: "xmark")
                 .frame(width: 28, height: 28).contentShape(Rectangle())
         }.disabled(!connection.running).help("Disconnect / Stop Shell")

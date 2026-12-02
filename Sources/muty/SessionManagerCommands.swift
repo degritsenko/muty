@@ -1,9 +1,10 @@
 import SwiftUI
 import AppKit
+import Carbon.HIToolbox
 
 struct SessionManagerCommands: NSViewRepresentable {
     var active: Bool
-    var scopedToSuperview = false
+    var fileTableIdentifier: NSUserInterfaceItemIdentifier?
     var copy: () -> Void
     var cut: () -> Void
     var paste: () -> Void
@@ -20,20 +21,17 @@ struct SessionManagerCommands: NSViewRepresentable {
         context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak coordinator = context.coordinator] event in
             guard let coordinator, coordinator.parent.active, event.window === coordinator.view?.window,
                   event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command else { return event }
-            if coordinator.parent.scopedToSuperview {
-                guard let table = event.window?.firstResponder as? NSTableView,
-                      let scope = coordinator.view?.superview,
-                      table.enclosingScrollView != nil else { return event }
-                let tableFrame = table.convert(table.bounds, to: nil)
-                let scopeFrame = scope.convert(scope.bounds, to: nil)
-                guard scopeFrame.contains(NSPoint(x: tableFrame.midX, y: tableFrame.midY)) else { return event }
+            guard let table = event.window?.firstResponder as? NSTableView else { return event }
+            if let expectedIdentifier = coordinator.parent.fileTableIdentifier {
+                guard table.identifier == expectedIdentifier else { return event }
             } else {
-                guard event.window?.firstResponder is NSTableView else { return event }
+                guard table.autosaveName != SFTPFileTableIdentity.name(remote: false),
+                      table.autosaveName != SFTPFileTableIdentity.name(remote: true) else { return event }
             }
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "c": coordinator.parent.copy()
-            case "x": coordinator.parent.cut()
-            case "v": coordinator.parent.paste()
+            switch Int(event.keyCode) {
+            case kVK_ANSI_C: coordinator.parent.copy()
+            case kVK_ANSI_X: coordinator.parent.cut()
+            case kVK_ANSI_V: coordinator.parent.paste()
             default: return event
             }
             return nil

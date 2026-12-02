@@ -11,8 +11,8 @@ struct SFTPTransfersView: View {
     private var done: Int { queue.items.filter { $0.state == .done }.count }
     private var actionsDisabled: Bool { browser.busy || browser.disconnected }
     private var summary: String {
-        let directions = Set(queue.items.map { $0.isUpload ? "Local → Remote" : "Remote → Local" })
-        var counts = [directions.count == 1 ? directions.first! : "Transfers", "\(queue.completedFileCount)/\(queue.fileCount) files"]
+        let directions = Set(queue.items.map { browser.localOnly ? ($0.isUpload ? "Copy → Right" : "Copy → Left") : ($0.isUpload ? "Local → Remote" : "Remote → Local") })
+        var counts = [directions.count == 1 ? directions.first! : "Transfers", "\(queue.completedFileCount)/\(queue.fileCount) " + (browser.localOnly ? "items" : "files")]
         if waiting > 0 { counts.append("\(waiting) waiting") }
         if !interrupted.isEmpty { counts.append("\(interrupted.count) interrupted") }
         if let total = queue.totalFileBytes {
@@ -71,7 +71,7 @@ struct SFTPTransfersView: View {
                     if expanded {
                         List(queue.items) { item in
                             HStack {
-                                Image(systemName: item.isUpload ? "arrow.up" : "arrow.down")
+                                Image(systemName: browser.localOnly ? (item.isUpload ? "arrow.right" : "arrow.left") : (item.isUpload ? "arrow.up" : "arrow.down"))
                                 Text((item.source as NSString).lastPathComponent).lineLimit(1).help(item.source + " → " + item.destination)
                                 Spacer()
                                 Text(item.state.rawValue + " · " + (item.privilege?.rawValue ?? "unknown privileges")).font(.caption)
@@ -108,7 +108,7 @@ private struct SFTPQueueRecoveryView: View {
     var body: some View {
         if store.hasRecoverableTransfers && !browser.disconnected {
             HStack {
-                Text("Saved SFTP queue available").font(.caption)
+                Text(browser.localOnly ? "Saved file queue available" : "Saved SFTP queue available").font(.caption)
                 Spacer()
                 Button("Restore Queue") { queue.restore(owner: browser.id) }
                     .disabled(browser.busy)

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.8
+
+### Added
+
+- **Files**, a new built-in two-pane local file manager. Open it with Command-Shift-L or save a Files profile with starting folders and select it as the startup session. Files tabs restore their names and folders on restart. Duplicated tabs have independent navigation history and transfer queues.
+- Copy between local panes with F5 or Copy/Paste. Both use the same transfer queue with progress, Pause/Resume, cancellation, and conflict choices. Local copies preserve macOS metadata, including creation dates, and stage directories before they appear at the destination.
+- Move between panes with F6 or Cut/Paste. F6 can replace an existing file or merge folders, apply a choice to all matching conflicts, and report items already moved if the operation stops partway through.
+- Open files with their default macOS app or Open With, view and edit text in muty's built-in editor, inspect Properties in either pane, find a file by typing its name prefix, and move items to Trash. Files copies symbolic links as links and can open or edit their targets.
+- Warn before closing a Files tab or quitting during an active operation. Protect documents open in the built-in editor across tabs, including after the originating tab closes, and recheck before replacement.
+
+### Fixed
+
+- Refresh both Files panes after moving items to Trash and return to the nearest existing parent when a displayed directory is removed.
+- Route Copy, Cut, and Paste to the focused file or session table regardless of keyboard layout.
+- Clean up staging files after interrupted SFTP transfers and handle broken SFTP pipes without terminating muty.
+
+### Changed
+
+- Restore temporary Local Shell and Quick Connect tabs on restart. Local shells start fresh and SSH tabs wait for an explicit reconnect.
+
 ## 0.9.7
 
 ### Added

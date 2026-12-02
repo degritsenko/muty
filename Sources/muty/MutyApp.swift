@@ -37,8 +37,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
         guard RemoteTextEditor.allowTermination() else { return .terminateCancel }
-        if let model, model.tabs.contains(where: \.running) {
-            guard model.confirm("Quit muty?", text: "All active sessions will be closed.", action: "Quit") else { return .terminateCancel }
+        if let model {
+            let activeSessions = model.tabs.contains(where: \.running)
+            let activeFiles = model.tabs.contains(where: \.hasActiveFilesOperation)
+            var notices: [String] = []
+            if activeSessions { notices.append("All active sessions will be closed.") }
+            if activeFiles { notices.append("Active file operations will be cancelled.") }
+            if !notices.isEmpty {
+                guard model.confirm("Quit muty?", text: notices.joined(separator: " "), action: "Quit") else { return .terminateCancel }
+            }
         }
         guard let model else { return .terminateNow }
         terminationPending = true
@@ -96,6 +103,8 @@ struct MutyApp: App {
                     profile.connectionType = .localShell; profile.name = "Local Shell"
                     model.connect(profile, temporary: true)
                 }.keyboardShortcut("l", modifiers: .command)
+                Button("New Files Tab") { model.openLocalFiles() }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
                 Divider()
                 Button("Settings…") { openSettings() }
                     .keyboardShortcut(",", modifiers: .command)
@@ -246,7 +255,7 @@ private struct SFTPCopyCommandButton: View {
     let mainWindowIsKey: () -> Bool
 
     var body: some View {
-        Button(browser.activePaneRemote ? "Copy to Local…" : "Copy to Remote…") {
+        Button("Copy to " + browser.copyDestinationTitle(remote: !browser.activePaneRemote) + "…") {
             guard mainWindowIsKey(), available else { return }
             if browser.activePaneRemote { browser.downloadSelection() }
             else { browser.uploadSelection() }
@@ -254,5 +263,14 @@ private struct SFTPCopyCommandButton: View {
         .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF5FunctionKey)!)), modifiers: [])
         .disabled(!available || browser.busy || browser.disconnected || browser.loadingLocal || browser.remotePath.isEmpty ||
                   (browser.activePaneRemote ? browser.remoteSelection.isEmpty : browser.localSelection.isEmpty))
+        if browser.localOnly {
+            Button("Move to " + browser.copyDestinationTitle(remote: !browser.activePaneRemote) + "…") {
+                guard mainWindowIsKey(), available else { return }
+                browser.moveSelection(remote: browser.activePaneRemote)
+            }
+            .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [])
+            .disabled(!available || browser.busy || browser.removing || browser.disconnected || browser.loadingLocal || browser.remotePath.isEmpty ||
+                      (browser.activePaneRemote ? browser.remoteSelection.isEmpty : browser.localSelection.isEmpty))
+        }
     }
 }

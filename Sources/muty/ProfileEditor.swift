@@ -117,6 +117,11 @@ struct ProfileEditor: View {
                         Spacer()
                     }.toggleStyle(.checkbox).controlSize(.regular)
                 }
+                if profile.connectionType == .files {
+                    TextField("Left starting folder", text: Binding(get: { profile.filesLeftPath ?? "" }, set: { profile.filesLeftPath = $0.isEmpty ? nil : $0 }))
+                    TextField("Right starting folder", text: Binding(get: { profile.filesRightPath ?? "" }, set: { profile.filesRightPath = $0.isEmpty ? nil : $0 }))
+                    Text("Leave blank to start in Home.").font(.caption).foregroundStyle(.secondary)
+                }
                 if profile.connectionType == .localShell {
                     Text("Starts your default login shell in your home directory.").font(.caption).foregroundStyle(.secondary)
                 }
@@ -155,7 +160,7 @@ struct ProfileEditor: View {
                 if page == "Port Forwarding" && profile.connectionType == .ssh {
                     ForwardingSettingsView(profile: $profile)
                 } else {
-                    if page == "General" || profile.connectionType == .localShell {
+                    if page == "General" || profile.connectionType != .ssh {
                         generalSettings
                     } else {
                         ScrollView {

@@ -44,6 +44,205 @@ private final class PTYObserver: NSObject, LocalProcessTerminalViewDelegate {
 }
 
 final class RegressionTests {
+    @MainActor func testFilesBrowserCopyEntryPoint() throws {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/private/tmp/muty-copy-entry-" + UUID().uuidString)
+        let left = root.appendingPathComponent("left")
+        let right = root.appendingPathComponent("right")
+        for directory in [left, right] { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = Data(repeating: 42, count: 16 * 1024 * 1024)
+        try bytes.write(to: left.appendingPathComponent("file"))
+        let folder = left.appendingPathComponent("demo")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try bytes.write(to: folder.appendingPathComponent("data"))
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), keychain: LockedCredentials())
+        let queue = app.transferQueue(for: UUID(), profileID: nil, endpoint: "Local Files", jump: nil)
+        queue.localPath = left.path; queue.remotePath = right.path
+        let session = UUID()
+        let browser = SFTPBrowserModel(localOnly: true, client: SFTPClient(localFilesystem: true, arguments: []), app: app, sessionID: session, transferQueue: queue)
+        defer {
+            browser.disconnect()
+            for side in ["local", "remote"] { UserDefaults.standard.removeObject(forKey: "sftp-" + side + "-" + session.uuidString) }
+        }
+        browser.start()
+        try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
+        browser.localSelection = [browser.localFiles.first { $0.name == "demo" }!.id]
+        var started = false
+        let observation = queue.$running.sink { if $0 { started = true } }
+        defer { observation.cancel() }
+        DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
+        browser.uploadSelection()
+        try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
+        assert(browser.error == nil, browser.error ?? "")
+        assert(started, "Queue never started")
+        let copied = try Data(contentsOf: right.appendingPathComponent("demo/data"))
+        assert(copied == bytes)
+        let link = left.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "missing-target")
+        let navigation = browser.navigateLocal(left.path)
+        try runSFTPTest { await navigation?.value }
+        browser.localSelection = [browser.localFiles.first { $0.name == "link" }!.id]
+        DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
+        browser.uploadSelection()
+        try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
+        let copiedLink = try FileManager.default.destinationOfSymbolicLink(atPath: right.appendingPathComponent("link").path)
+        assert(copiedLink == "missing-target")
+        let pipe = left.appendingPathComponent("unsupported")
+        guard mkfifo(pipe.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+        let reload = browser.navigateLocal(left.path)
+        try runSFTPTest { await reload?.value }
+        browser.localSelection = [browser.localFiles.first { $0.name == "unsupported" }!.id]
+        DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
+        browser.uploadSelection()
+        try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
+        assert(browser.error?.contains("Only regular") == true, "Planning error disappeared")
+        let cancellable = left.appendingPathComponent("cancellable")
+        try Data(repeating: 42, count: 64 * 1024 * 1024).write(to: cancellable)
+        let refresh = browser.navigateLocal(left.path)
+        try runSFTPTest { await refresh?.value }
+        browser.localSelection = [browser.localFiles.first { $0.name == "cancellable" }!.id]
+        var paused = false
+        let progressObservation = browser.$progress.sink { value in
+            guard let value, value.bytes > 0, !paused else { return }
+            paused = true
+            browser.pauseTransfers()
+            assert(queue.running && queue.paused)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { browser.cancel() }
+        }
+        defer { progressObservation.cancel() }
+        browser.copyFiles(browser.localSelection, remote: false, cut: false)
+        browser.pasteFiles(remote: true)
+        try runSFTPTest { while browser.busy || browser.loadingLocal || queue.paused { try await Task.sleep(for: .milliseconds(5)) } }
+        assert(paused, "Copy did not publish progress")
+        assert(!FileManager.default.fileExists(atPath: right.appendingPathComponent("cancellable").path))
+
+    }
+
+    @MainActor func testLocalCopyMetadataAndCancellation() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/muty-metadata-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let destination = root.appendingPathComponent("destination")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: source.path)
+        let file = source.appendingPathComponent("data")
+        try Data(repeating: 42, count: 1048576).write(to: file)
+        let marker = Data("metadata".utf8)
+        let quarantine = Data("0081;5f5e1000;muty;12345678-1234-1234-1234-123456789abc".utf8)
+        for name in ["com.apple.metadata:muty-test", "com.apple.ResourceFork", "com.apple.quarantine"] {
+            let marker = name == "com.apple.quarantine" ? quarantine : marker
+            let result = marker.withUnsafeBytes { setxattr(file.path, name, $0.baseAddress, $0.count, 0, 0) }
+            assert(result == 0)
+        }
+        let date = Date(timeIntervalSince1970: 1600000000)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let client = SFTPClient(localFilesystem: true, arguments: [])
+        defer { client.shutdown() }
+        let adapter = SFTPTransferAdapter(client: client, localOnly: true)
+        try runSFTPTest {
+            let jobs = try await adapter.plan(.upload([source], to: destination.path))
+            assert(jobs.count == 1 && jobs[0].atomicDirectory == true)
+            try await adapter.copy(jobs[0], to: jobs[0].destination, replace: false, progress: { _ in })
+            let copied = destination.appendingPathComponent("source/data")
+            for name in ["com.apple.metadata:muty-test", "com.apple.ResourceFork", "com.apple.quarantine"] {
+                let marker = name == "com.apple.quarantine" ? quarantine : marker
+                var buffer = [UInt8](repeating: 0, count: marker.count)
+                let size = getxattr(copied.path, name, &buffer, buffer.count, 0, 0)
+                if name == "com.apple.quarantine" {
+                    let value = String(decoding: buffer.prefix(max(0, size)), as: UTF8.self)
+                    assert(size > 0 && value.hasPrefix("0081;") && value.contains("12345678-1234-1234-1234-123456789abc"))
+                } else {
+                    assert(size == marker.count && Data(buffer) == marker)
+                }
+            }
+            let attrs = try FileManager.default.attributesOfItem(atPath: copied.path)
+            assert(attrs[.modificationDate] as? Date == date)
+            let mode = try FileManager.default.attributesOfItem(atPath: destination.appendingPathComponent("source").path)[.posixPermissions] as! NSNumber
+            assert(mode.intValue & 0o777 == 0o755)
+            let cancelled = root.appendingPathComponent("cancelled")
+            do {
+                try await client.perform { channel in
+                    try channel.upload(source, to: cancelled.path, replace: false) { _, _, _ in channel.cancel() }
+                }
+                assertionFailure("Copy did not cancel")
+            } catch is CancellationError { }
+            assert(!FileManager.default.fileExists(atPath: cancelled.path))
+            let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            assert(!leftovers.contains { $0.hasPrefix(".muty-copy-") })
+            let broken = root.appendingPathComponent("broken")
+            try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: false)
+            guard mkfifo(broken.appendingPathComponent("pipe").path, 0o600) == 0 else { throw POSIXError(.EIO) }
+            let failedTarget = root.appendingPathComponent("failed")
+            do {
+                try await client.perform { channel in
+                    try channel.upload(broken, to: failedTarget.path, replace: false, progress: { _, _, _ in })
+                }
+                assertionFailure("Unsupported child accepted")
+            } catch is MutyError { }
+            assert(!FileManager.default.fileExists(atPath: failedTarget.path))
+            let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            assert(!remaining.contains { $0.hasPrefix(".muty-copy-") })
+            let text = root.appendingPathComponent("text")
+            try Data("before".utf8).write(to: text)
+            let result = marker.withUnsafeBytes { setxattr(text.path, "com.apple.ResourceFork", $0.baseAddress, $0.count, 0, 0) }
+            assert(result == 0)
+            let snapshot = try LocalTextDocument.read(text.path)
+            _ = try LocalTextDocument.save(text.path, bytes: Data("after".utf8), expected: snapshot)
+            var buffer = [UInt8](repeating: 0, count: marker.count)
+            let size = getxattr(text.path, "com.apple.ResourceFork", &buffer, buffer.count, 0, 0)
+            assert(size == marker.count && Data(buffer) == marker)
+        }
+    }
+
+    @MainActor func testLocalPaneTransferSafety() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("muty-local-" + UUID().uuidString).resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let target = root.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let file = source.appendingPathComponent("config")
+        let bytes = Data("original\n".utf8)
+        try bytes.write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        let client = SFTPClient(localFilesystem: true, arguments: [])
+        defer { client.shutdown() }
+        let adapter = SFTPTransferAdapter(client: client, localOnly: true)
+        try runSFTPTest {
+            let jobs = try await adapter.plan(.upload([file], to: target.path))
+            assert(jobs.count == 1)
+            try await adapter.copy(jobs[0], to: jobs[0].destination, replace: false, progress: { _ in })
+            let uploaded = try Data(contentsOf: target.appendingPathComponent("config")); assert(uploaded == bytes)
+            let same = SFTPTransfer(kind: .upload, source: file.path, destination: file.path)
+            do { try await adapter.copy(same, to: file.path, replace: true, progress: { _ in }); assertionFailure("Self overwrite accepted") }
+            catch { assert(error.localizedDescription.contains("itself")) }
+            let hardlink = target.appendingPathComponent("alias")
+            try FileManager.default.linkItem(at: file, to: hardlink)
+            do { try await adapter.copy(same, to: hardlink.path, replace: true, progress: { _ in }); assertionFailure("Hardlink overwrite accepted") }
+            catch { assert(error.localizedDescription.contains("itself")) }
+            do { _ = try await adapter.plan(.upload([source], to: source.path)); assertionFailure("Descendant copy accepted") }
+            catch { assert(error.localizedDescription.contains("subfolders")) }
+            let volumeAlias = "/System/Volumes/Data" + source.path
+            if FileManager.default.fileExists(atPath: volumeAlias) {
+                do { _ = try await adapter.plan(.upload([source], to: volumeAlias)); assertionFailure("APFS descendant copy accepted") }
+                catch { assert(error.localizedDescription.contains("subfolders")) }
+            }
+            let listing = try await client.perform { try $0.list($0.canonical(source.path)) }
+            let remoteFile = listing.first { $0.name == "config" }!
+            let downloads = try await adapter.plan(.download([remoteFile], to: target.path))
+            let copied = target.appendingPathComponent("downloaded")
+            try await adapter.copy(downloads[0], to: copied.path, replace: false, progress: { _ in })
+            let downloaded = try Data(contentsOf: copied); assert(downloaded == bytes)
+            let mode = try FileManager.default.attributesOfItem(atPath: copied.path)[.posixPermissions] as! NSNumber
+            assert(mode.intValue & 0o777 == 0o755)
+            let original = try Data(contentsOf: file); assert(original == bytes)
+        }
+    }
+
     @MainActor func testLocalShellTabHostName() {
         let host = SSHConnection.localShellHostName()
         assert(!host.isEmpty && !host.contains(" ") && !host.contains("\n"))
@@ -1783,6 +1982,43 @@ final class RegressionTests {
         let persistedCatalog = try store.loadCatalog()
         assert(persistedCatalog.folderIcons["Imported/Only"] == FolderIcon.database.rawValue)
     }
+    @MainActor func testFilesTabPersistence() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "restoreTabsOnLaunch")
+        defaults.set(true, forKey: "restoreTabsOnLaunch")
+        defer {
+            defaults.set(previous, forKey: "restoreTabsOnLaunch")
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let store = ProfileStore(directory: directory)
+        let model = AppModel(store: store, keychain: LockedCredentials())
+        var profile = SessionProfile()
+        profile.connectionType = .files; profile.name = "Files"
+        let tab = SSHConnection(profile: profile, manual: false, temporary: true, deferredStart: true)
+        tab.showingSFTP = true; tab.tabName = "Project files"
+        var shellProfile = SessionProfile()
+        shellProfile.connectionType = .localShell; shellProfile.name = "Local Shell"
+        var sshProfile = SessionProfile()
+        sshProfile.host = "restore.invalid"; sshProfile.user = "test"; sshProfile.savePassword = true
+        let shell = SSHConnection(profile: shellProfile, manual: false, temporary: true, deferredStart: true)
+        let ssh = SSHConnection(profile: sshProfile, manual: false, temporary: true, deferredStart: true)
+        model.tabs = [tab, shell, ssh]; model.selectedTab = tab.id
+        model.persistWorkspace()
+        let restored = AppModel(store: store, keychain: LockedCredentials())
+        assert(restored.tabs.count == 3)
+        assert(restored.tabs[1].temporary && restored.tabs[1].profile.connectionType == .localShell)
+        assert(restored.tabs[2].temporary && restored.tabs[2].profile.host == "restore.invalid")
+        assert(!restored.tabs[2].running && !restored.tabs[2].profile.savePassword)
+        let files = restored.tabs[0]
+        assert(files.profile.connectionType == .files && files.profile.id == profile.id)
+        assert(files.temporary && files.showingSFTP && !files.running)
+        assert(files.tabName == "Project files" && restored.selectedTab == files.id)
+        restored.persistWorkspace()
+        let saved = try WorkspaceStore(directory: directory).load()
+        assert(saved?.tabs.first?.connectionType == .files)
+    }
+
     @MainActor func testWorkspaceSplitPersistence() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let defaults = UserDefaults.standard
@@ -2236,6 +2472,9 @@ final class RegressionTests {
             return
         }
         let cases: [(String, () throws -> Void)] = [
+            ("files.browserCopyEntryPoint", tests.testFilesBrowserCopyEntryPoint),
+            ("files.metadataAndCancellation", tests.testLocalCopyMetadataAndCancellation),
+            ("files.localPaneTransferSafety", tests.testLocalPaneTransferSafety),
             ("credentials.bulkForgetPasswords", tests.testBulkForgetPasswords),
             ("sftp.removeTree", tests.testSFTPRemoveTree),
             ("sftp.pipelinedTransfers", tests.testSFTPPipelinedTransfers),
@@ -2266,6 +2505,7 @@ final class RegressionTests {
             ("backups.importChecksJumpRoute", tests.testConfigurationImportChecksJumpRoute),
             ("backups.restoreFolderColors", tests.testConfigurationRestorePreservesFolderColors),
             ("profiles.currentFolderAndAtomicSave", tests.testCurrentFolderAndAtomicProfileSave),
+            ("workspace.filesPersistence", tests.testFilesTabPersistence),
             ("workspace.splitPersistence", tests.testWorkspaceSplitPersistence),
             ("folders.colorPersistenceAndInheritance", tests.testFolderColorPersistenceAndInheritance),
             ("buttons.setsMigrationAndBackup", tests.testButtonSetsMigrationAndBackup),

@@ -17,6 +17,7 @@ enum LocalTextDocument {
 
     static func save(_ path: String, bytes: Data, expected: RemoteTextSnapshot) throws -> RemoteTextSnapshot {
         let latest = try read(path)
+        let creationDate = try FileManager.default.attributesOfItem(atPath: path)[.creationDate] as? Date
         guard latest == expected else { throw RemoteTextConflict(latest: latest) }
         _ = try RemoteTextSnapshot(bytes: bytes, attributes: latest.attributes)
         let parent = (path as NSString).deletingLastPathComponent
@@ -30,7 +31,14 @@ enum LocalTextDocument {
         if let owner = latest.attributes.owner, let group = latest.attributes.group {
             guard fchown(fd, owner, group) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EPERM) }
         }
+        let sourceFD = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard sourceFD >= 0 else { throw POSIXError(.EIO) }
+        defer { close(sourceFD) }
+        guard fcopyfile(sourceFD, fd, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         guard fchmod(fd, mode_t((latest.attributes.permissions ?? 0o600) & 0o7777)) == 0 else { throw POSIXError(.EACCES) }
+        if let creationDate { try FileManager.default.setAttributes([.creationDate: creationDate], ofItemAtPath: temporary) }
         try handle.synchronize()
         let current = try read(path)
         guard current == expected else { throw RemoteTextConflict(latest: current) }

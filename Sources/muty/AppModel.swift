@@ -310,9 +310,25 @@ final class AppModel: ObservableObject {
                 if let document = try workspaceStore.load() {
                     var restoredTabs: [Int: UUID] = [:]
                     for (index, saved) in document.tabs.enumerated() {
-                        guard let profile = profiles.first(where: { $0.id == saved.profileID }) else { continue }
-                        let tab = SSHConnection(profile: profile, manual: false, credentials: passwordStore, deferredStart: true)
-                        tab.restoreSFTPOnReady = saved.showingSFTP == true && profile.connectionType == .ssh && profile.sftpEnabled && !profile.tunnelOnly
+                        let profile: SessionProfile
+                        if saved.connectionType == .files {
+                            var filesProfile = SessionProfile()
+                            filesProfile.id = saved.profileID
+                            filesProfile.connectionType = .files
+                            filesProfile.name = "Files"
+                            profile = filesProfile
+                        } else if var snapshot = saved.temporaryProfile {
+                            snapshot.savePassword = false
+                            profile = snapshot
+                        } else {
+                            guard let stored = profiles.first(where: { $0.id == saved.profileID }) else { continue }
+                            profile = stored
+                        }
+                        let temporary = saved.temporaryProfile != nil || saved.connectionType == .files
+                        let tab = SSHConnection(profile: profile, manual: false, temporary: temporary,
+                                                credentials: passwordStore, deferredStart: !(temporary && profile.connectionType == .localShell),
+                                                transferQueueID: saved.filesStateID ?? UUID())
+                        tab.restoreSFTPOnReady = saved.showingSFTP == true && (profile.connectionType == .files || (profile.connectionType == .ssh && profile.sftpEnabled && !profile.tunnelOnly))
                         tab.showingSFTP = tab.restoreSFTPOnReady
                         tab.tabName = saved.name
                         tab.buttonBarSelection = saved.buttonBarSelection
@@ -384,7 +400,7 @@ final class AppModel: ObservableObject {
             return
         }
         if let tab = tabs.first(where: { $0.profile.id == id }) {
-            if tab.running { selectTab(tab.id) }
+            if tab.running || profile.connectionType == .files { selectTab(tab.id) }
             else { reconnect(tab) }
         } else { connect(profile) }
     }
@@ -555,8 +571,9 @@ final class AppModel: ObservableObject {
     func persistWorkspace() {
         guard workspaceReady, !workspaceBlocked, !readOnly,
               UserDefaults.standard.bool(forKey: "restoreTabsOnLaunch") else { return }
-        let saved = tabs.filter { !$0.temporary }
-        let valid = saved.filter { tab in profiles.contains { $0.id == tab.profile.id } }
+        let valid = tabs.filter { tab in
+            tab.temporary || tab.profile.connectionType == .files || profiles.contains { $0.id == tab.profile.id }
+        }
         let indices = Dictionary(uniqueKeysWithValues: valid.enumerated().map { ($1.id, $0) })
         let split: WorkspaceDocument.Split? = splitMode == "none" ? nil : .init(
             mode: splitMode, slots: splitSlots.map { $0.flatMap { indices[$0] } }, activeIndex: activeSplitIndex,
@@ -564,7 +581,16 @@ final class AppModel: ObservableObject {
             groups: splitGroups.map { $0.tabs.compactMap { indices[$0] } }
         )
         let document = WorkspaceDocument(
-            tabs: valid.map { .init(profileID: $0.profile.id, name: $0.tabName, showingSFTP: $0.showingSFTP || $0.restoreSFTPOnReady, buttonBarSelection: $0.buttonBarSelection) },
+            tabs: valid.map { tab in
+                var snapshot = tab.profile
+                snapshot.savePassword = false
+                return .init(connectionType: tab.temporary && snapshot.connectionType == .files ? .files : nil,
+                             filesStateID: snapshot.connectionType == .files ? tab.transferQueueID : nil,
+                             temporaryProfile: tab.temporary && snapshot.connectionType != .files ? snapshot : nil,
+                             profileID: snapshot.id, name: tab.tabName,
+                             showingSFTP: tab.showingSFTP || tab.restoreSFTPOnReady,
+                             buttonBarSelection: tab.buttonBarSelection)
+            },
             selectedIndex: selectedTab.flatMap { indices[$0] }, split: split
         )
         do { try workspaceStore.save(document) }
@@ -1142,7 +1168,9 @@ final class AppModel: ObservableObject {
     }
 
     func duplicateTab(_ connection: SSHConnection) {
-        if connection.temporary {
+        if connection.profile.connectionType == .files {
+            openLocalFiles(copying: connection)
+        } else if connection.temporary {
             let previousCount = tabs.count
             connect(connection.profile, manual: connection.manual, temporary: true)
             if tabs.count == previousCount + 1 {
@@ -1347,7 +1375,23 @@ final class AppModel: ObservableObject {
         tabs.append(connection); selectTab(connection.id)
     }
 
+    func openLocalFiles(copying source: SSHConnection? = nil) {
+        var profile = SessionProfile()
+        profile.connectionType = .files
+        profile.name = "Files"
+        let connection = SSHConnection(profile: profile, manual: false, temporary: true,
+                                       credentials: passwordStore)
+        connection.tabName = source?.tabName
+        configurePasswordSaving(connection)
+        tabs.append(connection)
+        connection.openFileBrowser(app: self, initialDirectories: source?.fileBrowser.map { ($0.localPath, $0.remotePath) })
+        selectTab(connection.id)
+    }
+
     func close(_ connection: SSHConnection) {
+        if connection.hasActiveFilesOperation {
+            guard confirm("Close Files Tab?", text: "The active file operation will be cancelled.", action: "Close Tab") else { return }
+        }
         guard !connection.running || confirm("Close Connection?", text: connection.profile.endpoint) else { return }
         connection.disconnect()
         let index = tabs.firstIndex { $0.id == connection.id } ?? 0
@@ -1426,8 +1470,8 @@ final class AppModel: ObservableObject {
         replacement.tabName = connection.tabName
         replacement.buttonBarSelection = connection.buttonBarSelection
         replacement.restoreSFTPOnReady = (connection.restoreSFTPOnReady || connection.showingSFTP)
-            && replacement.profile.connectionType == .ssh && replacement.profile.sftpEnabled
-            && !replacement.profile.tunnelOnly && replacement.profile.sameDestination(as: connection.profile)
+            && (replacement.profile.connectionType == .files || (replacement.profile.connectionType == .ssh && replacement.profile.sftpEnabled && !replacement.profile.tunnelOnly))
+            && replacement.profile.sameDestination(as: connection.profile)
         replacement.showingSFTP = replacement.restoreSFTPOnReady
         if let group = splitGroups.firstIndex(where: { $0.tabs.contains(connection.id) }),
            let position = splitGroups[group].tabs.firstIndex(of: connection.id) {

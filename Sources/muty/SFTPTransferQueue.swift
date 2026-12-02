@@ -27,6 +27,9 @@ struct SFTPTransfer: Codable, Identifiable {
   var error: String?
   var privilege: Privilege?
   var size: UInt64? = nil
+  var replacementAllowed: Bool? = nil
+  var atomicDirectory: Bool? = nil
+  var countsProgress: Bool { !isDirectory || atomicDirectory == true }
   var isUpload: Bool { kind == .upload || kind == .uploadDirectory }
   var isDirectory: Bool { kind == .uploadDirectory || kind == .downloadDirectory }
   var canRetry: Bool { state == .failed || state == .cancelled || state == .interrupted }
@@ -47,14 +50,21 @@ struct SFTPConflictResolution {
 
 @MainActor
 protocol SFTPTransferExecuting: AnyObject {
+  var mergesDirectories: Bool { get }
   func plan(_ request: SFTPTransferRequest) async throws -> [SFTPTransfer]
   func destinationExists(for transfer: SFTPTransfer) async throws -> Bool
+  func canReplace(_ transfer: SFTPTransfer) async throws -> Bool
   func availableDestination(for transfer: SFTPTransfer) async throws -> String
   func copy(
     _ transfer: SFTPTransfer, to destination: String, replace: Bool,
     progress: @escaping @MainActor (SFTPProgress) -> Void) async throws
   func setPaused(_ paused: Bool)
   func cancel()
+}
+
+extension SFTPTransferExecuting {
+  var mergesDirectories: Bool { true }
+  func canReplace(_ transfer: SFTPTransfer) async throws -> Bool { true }
 }
 
 @MainActor
@@ -112,15 +122,15 @@ final class SFTPTransferQueue: ObservableObject {
   @Published private(set) var bytesPerSecond: Double?
   private var speedSamples: [(time: TimeInterval, bytes: UInt64)] = []
 
-  var fileCount: Int { items.filter { !$0.isDirectory }.count }
-  var completedFileCount: Int { items.filter { !$0.isDirectory && $0.state == .done }.count }
+  var fileCount: Int { items.filter { $0.countsProgress }.count }
+  var completedFileCount: Int { items.filter { $0.countsProgress && $0.state == .done }.count }
   var totalFileBytes: Double? {
-    let files = items.filter { !$0.isDirectory && $0.state != .skipped }
+    let files = items.filter { $0.countsProgress && $0.state != .skipped }
     guard !files.isEmpty, files.allSatisfy({ $0.size != nil }) else { return nil }
     return files.reduce(0) { $0 + Double($1.size ?? 0) }
   }
   var copiedFileBytes: Double {
-    items.filter { !$0.isDirectory && $0.state != .skipped }.reduce(0) { total, item in
+    items.filter { $0.countsProgress && $0.state != .skipped }.reduce(0) { total, item in
       total + Double(item.state == .done ? (item.size ?? transferredBytes[item.id] ?? 0) : (transferredBytes[item.id] ?? 0))
     }
   }
@@ -293,7 +303,7 @@ final class SFTPTransferQueue: ObservableObject {
     while operation == token, !cancelled, !Task.isCancelled, !paused,
       let index = items.firstIndex(where: { $0.state == .waiting && $0.privilege == privilege && (transferID == nil || $0.id == transferID) })
     {
-      let transfer = items[index]
+      var transfer = items[index]
       transferredBytes[transfer.id] = 0
       speedSamples = []
       bytesPerSecond = nil
@@ -304,8 +314,11 @@ final class SFTPTransferQueue: ObservableObject {
         let exists = try await executor.destinationExists(for: transfer)
         try check(token)
         var choice = SFTPConflictResolution.Choice.replace
-        if exists && !transfer.isDirectory {
-          if let allChoice {
+        if exists && (!transfer.isDirectory || !executor.mergesDirectories) {
+          let canReplace = try await executor.canReplace(transfer)
+          try check(token)
+          transfer.replacementAllowed = canReplace
+          if let allChoice, canReplace || allChoice != .replace {
             choice = allChoice
           } else {
             let resolution = resolveConflict(transfer)
@@ -313,6 +326,7 @@ final class SFTPTransferQueue: ObservableObject {
             if resolution.applyToAll { allChoice = choice }
           }
         }
+        if transfer.replacementAllowed == false && choice == .replace { choice = .skip }
         // Modal conflict prompts can process disconnect/cancel events.
         try check(token)
         if choice == .cancel {
@@ -344,14 +358,15 @@ final class SFTPTransferQueue: ObservableObject {
         }
         // A completed atomic copy stays done even if cancel arrived just after commit.
         guard operation == token else { break }
-        if let copied = transferredBytes[transfer.id], !transfer.isDirectory {
+        if let copied = transferredBytes[transfer.id], transfer.countsProgress {
           items[index].size = copied
         }
         items[index].state = .done
       } catch {
         guard operation == token else { break }
         items[index].state =
-          error is CancellationError || cancelled || Task.isCancelled ? .cancelled : .failed
+          error is LocalCopyCleanupError ? .failed :
+          (error is CancellationError || cancelled || Task.isCancelled ? .cancelled : .failed)
         items[index].error = error.localizedDescription
       }
       saveItems([items[index]])

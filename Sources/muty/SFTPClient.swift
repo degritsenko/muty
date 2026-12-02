@@ -1,6 +1,12 @@
 import Foundation
 import Darwin
 
+struct LocalCopyCleanupError: LocalizedError {
+    let path: String
+    let cause: Error
+    var errorDescription: String? { "Could not remove temporary copy at " + path + ": " + cause.localizedDescription }
+}
+
 struct SFTPStatus: LocalizedError {
     let code: UInt32
     let message: String
@@ -85,6 +91,7 @@ private struct SFTPReader {
 final class SFTPClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "muty.sftp.channel", qos: .userInitiated)
     private let lock = NSCondition()
+    let localFilesystem: Bool
     private let executable: URL
     private let arguments: [String]
     private let sudoPassword: ((Bool) -> String?)?
@@ -104,14 +111,15 @@ final class SFTPClient: @unchecked Sendable {
     private var posixRename = false
     private var copyData = false
     private var pendingCleanup: [(String, Bool)] = []
-    init(executable: URL = URL(fileURLWithPath: "/usr/bin/ssh"), arguments: [String], sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", sudoPassword: ((Bool) -> String?)? = nil) {
+    init(localFilesystem: Bool = false, executable: URL = URL(fileURLWithPath: "/usr/bin/ssh"), arguments: [String], sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", sudoPassword: ((Bool) -> String?)? = nil) {
+        self.localFilesystem = localFilesystem
         self.sudoPTYArguments = sudoPTYArguments
         self.sudoPassword = sudoPassword
         self.sudoReadyMarker = sudoReadyMarker
         self.executable = executable; self.arguments = arguments
     }
     func independentChannel() -> SFTPClient {
-        SFTPClient(executable: executable, arguments: arguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: sudoPassword)
+        SFTPClient(localFilesystem: localFilesystem, executable: executable, arguments: arguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: sudoPassword)
     }
 
     func perform<T>(_ action: @escaping (SFTPClient) throws -> T) async throws -> T {
@@ -127,7 +135,7 @@ final class SFTPClient: @unchecked Sendable {
                 } catch {
                     disconnectProcess()
                     lock.lock(); let wasCancelled = cancelled || closed; busy = false; lock.unlock()
-                    continuation.resume(throwing: wasCancelled ? CancellationError() : error)
+                    continuation.resume(throwing: wasCancelled && !(error is LocalCopyCleanupError) ? CancellationError() : error)
                 }
             }
         }
@@ -152,6 +160,10 @@ final class SFTPClient: @unchecked Sendable {
     @discardableResult
     func closeAndCleanStagedFiles(cleanupPassword: String? = nil) async -> [String] {
         shutdown()
+        return await cleanStagedFiles(cleanupPassword: cleanupPassword)
+    }
+
+    func cleanStagedFiles(cleanupPassword: String? = nil) async -> [String] {
         let paths = await withCheckedContinuation { continuation in
             queue.async { [self] in continuation.resume(returning: pendingCleanup) }
         }
@@ -162,7 +174,7 @@ final class SFTPClient: @unchecked Sendable {
         let cleaner: SFTPClient
         if sudoPassword != nil {
             let password = cleanupPassword
-            cleaner = SFTPClient(executable: executable, arguments: arguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: { rejected in rejected ? nil : password })
+            cleaner = SFTPClient(localFilesystem: localFilesystem, executable: executable, arguments: arguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: { rejected in rejected ? nil : password })
         } else { cleaner = independentChannel() }
         let timeout = DispatchWorkItem { cleaner.shutdown() }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: timeout)
@@ -182,7 +194,15 @@ final class SFTPClient: @unchecked Sendable {
             }
             return remaining
         }
-        return remaining ?? paths.map { $0.0 }
+        let failures = remaining ?? paths.map { $0.0 }
+        let removed = Set(paths.map { $0.0 }).subtracting(failures)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                pendingCleanup.removeAll { removed.contains($0.0) }
+                continuation.resume()
+            }
+        }
+        return failures
     }
     deinit { if let process, process.isRunning { process.terminate() } }
     func setPaused(_ value: Bool) {
@@ -199,6 +219,7 @@ final class SFTPClient: @unchecked Sendable {
         if stop { throw CancellationError() }
     }
     private func connect() throws {
+        if localFilesystem { return }
         if initiated { return }
         do { try connectProcess() }
         catch {
@@ -214,6 +235,9 @@ final class SFTPClient: @unchecked Sendable {
     private func connectProcess() throws {
         try checkCancellation()
         let process = Process(), incoming = Pipe(), outgoing = Pipe(), diagnostics = Pipe()
+        guard fcntl(incoming.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         process.executableURL = executable; process.arguments = usingSudoPTY ? sudoPTYArguments : arguments
         process.standardInput = incoming; process.standardOutput = outgoing; process.standardError = sudoPassword == nil ? FileHandle.nullDevice : diagnostics.fileHandleForWriting
         process.terminationHandler = { _ in }
@@ -419,6 +443,11 @@ final class SFTPClient: @unchecked Sendable {
     }
     private func close(_ handle: Data) throws { try status(4) { $0.string(handle) } }
     func canonical(_ path: String) throws -> String {
+        if localFilesystem {
+            let expanded = path == "." ? FileManager.default.homeDirectoryForCurrentUser.path : NSString(string: path).expandingTildeInPath
+            guard let resolved = realpath(expanded, nil) else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { free(resolved) }; return String(cString: resolved)
+        }
         try checkCancellation()
         var (kind, response) = try request(16) { $0.string(path) }
         guard kind == 104, try response.u32() == 1 else { throw MutyError("Invalid SFTP path response.") }
@@ -427,6 +456,12 @@ final class SFTPClient: @unchecked Sendable {
         return path == "/" ? path : path.trimmingCharacters(in: CharacterSet(charactersIn: "/" )).withLeadingSlash
     }
     func attributes(_ path: String, followLinks: Bool = false) throws -> SFTPAttributes? {
+        if localFilesystem {
+            var info = stat()
+            let result = followLinks ? stat(path, &info) : lstat(path, &info)
+            if result != 0 { if errno == ENOENT { return nil }; throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            return SFTPAttributes(size: UInt64(max(0, info.st_size)), permissions: UInt32(info.st_mode), owner: info.st_uid, group: info.st_gid, modified: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)))
+        }
         do {
             var (kind, response) = try request(followLinks ? 17 : 7) { $0.string(path) }
             guard kind == 105 else { throw MutyError("Invalid SFTP attributes response.") }
@@ -442,6 +477,15 @@ final class SFTPClient: @unchecked Sendable {
     }
 
     func listForBrowser(_ path: String) throws -> (files: [BrowserFile], skipped: Int) {
+        if localFilesystem {
+            let files = try FileManager.default.contentsOfDirectory(atPath: path).map { name in
+                try checkCancellation()
+                let item = try BrowserFile.join(path, name)
+                guard let a = try attributes(item) else { throw POSIXError(.ENOENT) }
+                return BrowserFile(name: name, path: item, isDirectory: a.isDirectory, isSymlink: a.isSymlink, size: a.size, modified: a.modified)
+            }
+            return (BrowserFile.sorted(files), 0)
+        }
         try checkCancellation()
         let directory = try handle(11) { $0.string(path) }
         defer { try? close(directory) }
@@ -471,8 +515,12 @@ final class SFTPClient: @unchecked Sendable {
         }
         return (BrowserFile.sorted(files), skipped)
     }
-    func mkdir(_ path: String) throws { try checkCancellation(); try status(14) { $0.string(path); $0.u32(4); $0.u32(0o700) } }
+    func mkdir(_ path: String) throws { if localFilesystem { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); return }; try checkCancellation(); try status(14) { $0.string(path); $0.u32(4); $0.u32(0o700) } }
     func createFile(_ path: String) throws {
+        if localFilesystem {
+            let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }; Darwin.close(fd); return
+        }
         try validateDirectoryAncestors(path)
         try close(openNewFile(path))
     }
@@ -571,6 +619,10 @@ final class SFTPClient: @unchecked Sendable {
         return entries
     }
     func rename(_ old: String, _ new: String, replace: Bool = false) throws {
+        if localFilesystem {
+            let result = replace ? Darwin.rename(old, new) : renamex_np(old, new, UInt32(RENAME_EXCL))
+            guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }; return
+        }
         try checkCancellation()
         if replace {
             guard posixRename else { throw MutyError("This server cannot safely replace a file atomically. Rename or remove the existing file first.") }
@@ -588,6 +640,18 @@ final class SFTPClient: @unchecked Sendable {
     }
     private func forgetTemporary(_ path: String) { pendingCleanup.removeAll { $0.0 == path || $0.0.hasPrefix(path + "/") } }
     func upload(_ local: URL, to remote: String, replace: Bool, preserveOwnership: Bool = false, beforeCommit: (() throws -> Void)? = nil, progress: (String, UInt64, UInt64?) -> Void) throws {
+        if localFilesystem {
+            var copied: UInt64 = 0
+            var previous: UInt64 = 0
+            var current = ""
+            try copyLocal(local.path, to: remote, replace: replace, beforeCommit: beforeCommit) { path, bytes, _ in
+                if current != path { current = path; previous = 0 }
+                copied += bytes - min(previous, bytes)
+                previous = bytes
+                progress(path, copied, nil)
+            }
+            return
+        }
         let values = try local.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
         guard values.isSymbolicLink != true else { throw MutyError("Symbolic links are not transferred: " + local.lastPathComponent) }
         let existing = try attributes(remote)
@@ -608,6 +672,100 @@ final class SFTPClient: @unchecked Sendable {
             forgetTemporary(temporary)
         } catch { try? cleanup(); throw error }
     }
+    private func copyLocal(_ source: String, to target: String, replace: Bool, beforeCommit: (() throws -> Void)?, depth: Int = 0, progress: (String, UInt64, UInt64?) -> Void) throws {
+        guard depth < 64 else { throw MutyError("Folder nesting exceeds 64 levels.") }
+        try checkCancellation()
+        guard let a = try attributes(source), a.isRegular || a.isDirectory || a.isSymlink else { throw MutyError("Only regular files, folders and symbolic links can be copied.") }
+        if a.isSymlink {
+            let from = try SFTPTransferAdapter.localSourcePath(source, client: self)
+            let to = try SFTPTransferAdapter.localSourcePath(target, client: self)
+            guard from != to else { throw MutyError("An item cannot be copied onto itself.") }
+        } else {
+            try SFTPTransferAdapter.validateLocalCopy(source, to: target, directory: a.isDirectory)
+        }
+        let creationDate = a.isSymlink ? nil : try FileManager.default.attributesOfItem(atPath: source)[.creationDate] as? Date
+        let temporary = ((target as NSString).deletingLastPathComponent as NSString).appendingPathComponent(".muty-copy-" + UUID().uuidString)
+        var ownsTemporary = false
+        do {
+            if a.isDirectory {
+                try mkdir(temporary)
+                ownsTemporary = true
+                for entry in try list(source) {
+                    try copyLocal(entry.path, to: BrowserFile.join(temporary, entry.name), replace: false, beforeCommit: nil, depth: depth + 1, progress: progress)
+                }
+            } else if a.isSymlink {
+                let link = try FileManager.default.destinationOfSymbolicLink(atPath: source)
+                guard symlink(link, temporary) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                ownsTemporary = true
+            } else {
+                let fd = open(source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+                guard fd >= 0 else { throw POSIXError(.EIO) }
+                let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                defer { try? input.close() }
+                var opened = stat()
+                guard fstat(fd, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG else { throw MutyError("Source changed.") }
+                let outputFD = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+                guard outputFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                ownsTemporary = true
+                let output = FileHandle(fileDescriptor: outputFD, closeOnDealloc: true)
+                defer { try? output.close() }
+                var bytes: UInt64 = 0
+                while true {
+                    try checkCancellation()
+                    guard let data = try input.read(upToCount: 262144), !data.isEmpty else { break }
+                    try output.write(contentsOf: data); bytes += UInt64(data.count)
+                    progress(source, bytes, a.size)
+                }
+                var final = stat()
+                guard fstat(fd, &final) == 0, bytes == UInt64(opened.st_size), final.st_size == opened.st_size,
+                      final.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
+                      final.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec else { throw MutyError("Source changed while copying.") }
+                guard fcopyfile(fd, outputFD, nil, copyfile_flags_t(COPYFILE_METADATA)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                try output.synchronize()
+            }
+            if a.isDirectory {
+                guard copyfile(source, temporary, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            if let creationDate {
+                try FileManager.default.setAttributes([.creationDate: creationDate], ofItemAtPath: temporary)
+            }
+            try checkCancellation(); try beforeCommit?()
+            if !a.isSymlink { try SFTPTransferAdapter.validateLocalCopy(source, to: target, directory: a.isDirectory) }
+            try rename(temporary, target, replace: replace)
+        } catch {
+            if ownsTemporary {
+                do { try removeLocalCopyStaging(temporary) }
+                catch { throw LocalCopyCleanupError(path: temporary, cause: error) }
+            }
+            throw error
+        }
+    }
+
+    private func removeLocalCopyStaging(_ path: String) throws {
+        if (try? FileManager.default.removeItem(atPath: path)) != nil { return }
+        guard let emptyACL = acl_init(0) else { throw POSIXError(.ENOMEM) }
+        defer { acl_free(UnsafeMutableRawPointer(emptyACL)) }
+        func unlock(_ item: String) throws {
+            guard let info = try attributes(item), !info.isSymlink else { return }
+            _ = chflags(item, 0)
+            _ = acl_set_file(item, ACL_TYPE_EXTENDED, emptyACL)
+            if info.isDirectory {
+                guard chmod(item, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                for name in try FileManager.default.contentsOfDirectory(atPath: item) {
+                    try unlock(BrowserFile.join(item, name))
+                }
+            }
+        }
+        try unlock(path)
+        try FileManager.default.removeItem(atPath: path)
+    }
+
     private func uploadDirectory(_ local: URL, to remote: String, depth: Int, progress: (String, UInt64, UInt64?) -> Void) throws {
         guard depth < 64 else { throw MutyError("Folder nesting exceeds 64 levels.") }
         try mkdir(remote); pendingCleanup.append((remote, true))
@@ -792,6 +950,14 @@ final class SFTPClient: @unchecked Sendable {
         }
     }
     func validateDirectoryAncestors(_ path: String) throws {
+        if localFilesystem {
+            var parent = (path as NSString).deletingLastPathComponent
+            while !parent.isEmpty {
+                guard let a = try attributes(parent), a.isDirectory, !a.isSymlink else { throw MutyError("Directory changed or became a symbolic link.") }
+                if parent == "/" { break }; parent = (parent as NSString).deletingLastPathComponent
+            }
+            return
+        }
         var parent = (path as NSString).deletingLastPathComponent
         var ancestors: [String] = []
         while !parent.isEmpty {
@@ -821,6 +987,7 @@ final class SFTPClient: @unchecked Sendable {
         }
     }
     func setPermissions(_ path: String, _ mode: UInt32) throws {
+        if localFilesystem { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path); return }
         try validateDirectoryAncestors(path)
         guard let a = try attributes(path), !a.isSymlink else { throw MutyError("File is missing or is a symbolic link.") }
         try status(9) { $0.string(path); $0.u32(4); $0.u32(mode) }

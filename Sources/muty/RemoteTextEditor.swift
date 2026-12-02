@@ -56,6 +56,15 @@ struct RemoteTextConflict: LocalizedError {
 
 @MainActor final class RemoteTextEditor: NSWindowController, NSWindowDelegate, NSTextViewDelegate {
     private static var openEditors: [UUID: RemoteTextEditor] = [:]
+
+    static func localEditor(blocking paths: [String]) -> RemoteTextEditor? {
+        openEditors.values.first { editor in
+            editor.local && paths.contains { SFTPTransferAdapter.localItemContains($0, editor.path) }
+        }
+    }
+
+    var documentPath: String { path }
+    var isOpen: Bool { Self.openEditors[editorID] === self }
     private let editorID = UUID()
     private let editor = NSTextView()
     private let saveButton = NSButton(title: "Save", target: nil, action: nil)

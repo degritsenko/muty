@@ -29,6 +29,9 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private var pendingJumpPassword: (() throws -> Void)?
     @Published var showingSFTP = false { didSet { if !showingSFTP { restoreSFTPOnReady = false; onTerminalShown?() }; onWorkspaceModeChanged?() } }
     @Published private(set) var fileBrowser: SFTPBrowserModel?
+    var hasActiveFilesOperation: Bool {
+        profile.connectionType == .files && (fileBrowser?.copyingFiles == true || fileBrowser?.removing == true || fileBrowser?.transferQueue.running == true)
+    }
     private var tunnelObservation: AnyCancellable?
     @Published private(set) var activeTunnels: ActiveTunnelManager? {
         didSet { tunnelObservation = activeTunnels?.objectWillChange.sink { [weak self] in self?.objectWillChange.send() } }
@@ -110,7 +113,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     }
 
     func start() {
-        guard !started, !stopping, !deferredStart else { return }
+        guard !started, !stopping, !deferredStart, profile.connectionType != .files else { return }
         started = true
         do {
             var p = try profile.validated()
@@ -205,7 +208,35 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         }
     }
 
-    func openFileBrowser(app: AppModel) {
+    func openFileBrowser(app: AppModel, initialDirectories: (left: String, right: String)? = nil) {
+        guard profile.connectionType != .localShell else { return }
+        if profile.connectionType == .files {
+            if fileBrowser == nil {
+                let stateID = temporary ? profile.id : transferQueueID
+                let queue = app.transferQueue(for: transferQueueID, profileID: stateID, endpoint: "Local Files", jump: nil)
+                func initialPath(_ path: String?, side: String) -> String? {
+                    guard UserDefaults.standard.string(forKey: "sftp-" + side + "-" + stateID.uuidString) == nil,
+                          let path else { return nil }
+                    let expanded = (path.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+                    var directory: ObjCBool = false
+                    return expanded.hasPrefix("/") && FileManager.default.fileExists(atPath: expanded, isDirectory: &directory)
+                        && directory.boolValue ? expanded : nil
+                }
+                queue.localPath = queue.localPath ?? initialPath(profile.filesLeftPath, side: "local")
+                queue.remotePath = queue.remotePath ?? initialPath(profile.filesRightPath, side: "remote")
+                if let initialDirectories {
+                    queue.localPath = initialDirectories.left
+                    if !initialDirectories.right.isEmpty { queue.remotePath = initialDirectories.right }
+                }
+                fileBrowser = SFTPBrowserModel(localOnly: true, client: SFTPClient(localFilesystem: true, arguments: []),
+                                              app: app, sessionID: stateID, transferQueue: queue, endpoint: "Local Files", temporary: temporary)
+            }
+            showingSFTP = true
+            terminal.cancelPendingPaste()
+            if app.selectedTab == id { terminal.window?.makeFirstResponder(nil) }
+            fileBrowser?.start()
+            return
+        }
         guard profile.connectionType == .ssh, profile.sftpEnabled, !profile.tunnelOnly,
               running, let transport = sharedTransport, transport.isReady else {
             showingSFTP = false
@@ -357,7 +388,13 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         if !started { stopping = true; status = "Settings Changed"; releaseTransport() }
     }
 
-    func disconnect() {
+    func disconnect(preservingLocalBrowser: Bool = false) {
+        if profile.connectionType != .ssh, !preservingLocalBrowser, let browser = fileBrowser {
+            browser.disconnect(preserveCleanupPassword: true)
+            fileBrowser = nil
+            Self.cleanup.enter()
+            Task { await browser.finishForQuit(); Self.cleanup.leave() }
+        }
         guard !disconnectCleanupPending else { return }
         stopping = true
         if running { error = nil }
@@ -385,7 +422,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
                 disconnectTask = nil
                 Self.cleanup.leave()
             }
-        } else if let browser = fileBrowser {
+        } else if profile.connectionType == .ssh, let browser = fileBrowser {
             // Retain the connection and its master until staged uploads are removed.
             disconnectCleanupPending = true
             browser.disconnect(preserveCleanupPassword: true)
@@ -570,7 +607,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             if !diagnostics.isEmpty { terminal.feed(byteArray: Array(diagnostics.utf8)[...]) }
         }
         negotiatedCipher = nil
-        fileBrowser?.disconnect()
+        if profile.connectionType == .ssh { fileBrowser?.disconnect() }
         // Keep the writer until Stop/Disconnect/tab close: SwiftTerm may deliver
         // queued PTY output after the child exit notification.
         terminal.cancelPendingPaste()

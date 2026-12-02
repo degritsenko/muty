@@ -2,6 +2,9 @@ import Foundation
 
 struct WorkspaceDocument: Codable {
     struct Tab: Codable {
+        var connectionType: ConnectionType? = nil
+        var filesStateID: UUID? = nil
+        var temporaryProfile: SessionProfile? = nil
         var profileID: UUID
         var name: String?
         var showingSFTP: Bool? = nil
