@@ -1147,6 +1147,38 @@ final class RegressionTests {
         assert(failedSaveConnection.status == statusBeforeFailedSave)
     }
 
+    @MainActor func testFilesConfirmedRemoval() throws {
+        let manager = FileManager.default
+        let root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("muty-files-remove-" + UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: root) }
+        let file = root.appendingPathComponent("file")
+        try Data("delete".utf8).write(to: file)
+        try manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000.625)], ofItemAtPath: file.path)
+        let folder = root.appendingPathComponent("folder")
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        let client = SFTPClient(localFilesystem: true, arguments: [])
+        defer { client.shutdown() }
+        var selected: [BrowserFile] = []
+        try runSFTPTest { selected = try await client.perform { try $0.list(root.path) } }
+        guard let selectedFile = selected.first(where: { $0.path == file.path }),
+              let selectedFolder = selected.first(where: { $0.path == folder.path }) else {
+            throw MutyError("Missing selected test entries")
+        }
+        try runSFTPTest { try await client.perform { try $0.removeTree(file.path, confirmed: selectedFile) } }
+        assert(!manager.fileExists(atPath: file.path))
+        try manager.moveItem(at: folder, to: root.appendingPathComponent("original"))
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        let marker = folder.appendingPathComponent("keep")
+        try Data("keep".utf8).write(to: marker)
+        do {
+            try runSFTPTest { try await client.perform { try $0.removeTree(folder.path, confirmed: selectedFolder) } }
+            assertionFailure("A replacement folder must not be deleted")
+        } catch {
+            assert(manager.fileExists(atPath: marker.path))
+        }
+    }
+
     @MainActor func testSFTPRemoveTree() throws {
         let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent("muty-remove-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2477,6 +2509,7 @@ final class RegressionTests {
             ("files.localPaneTransferSafety", tests.testLocalPaneTransferSafety),
             ("credentials.bulkForgetPasswords", tests.testBulkForgetPasswords),
             ("sftp.removeTree", tests.testSFTPRemoveTree),
+            ("files.confirmedRemoval", tests.testFilesConfirmedRemoval),
             ("sftp.pipelinedTransfers", tests.testSFTPPipelinedTransfers),
             ("sftp.removalRevalidatesParents", tests.testSFTPRemovalRevalidatesParents),
             ("sftp.cutConflicts", tests.testSFTPCutConflicts),

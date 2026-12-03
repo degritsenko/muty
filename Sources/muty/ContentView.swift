@@ -506,10 +506,11 @@ private struct SessionButtonBar: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        if !connection.showingSFTP {
+        if !connection.showingSFTP || model.splitMode != "none" {
             VStack(spacing: 0) {
                 Divider()
                 SendStringButtonBar(model: model, tabSelection: $connection.buttonBarSelection)
+                    .disabled(connection.showingSFTP)
             }
         }
     }
@@ -530,11 +531,15 @@ struct SessionModePicker: View {
             .background(connection.showingSFTP ? Color.clear : Color.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 4))
             Button("SFTP") {
                 model.selectTab(connection.id)
-                connection.openFileBrowser(app: model)
+                if connection.running {
+                    connection.openFileBrowser(app: model)
+                } else {
+                    connection.showingSFTP = true
+                }
             }
                 .padding(.horizontal, 6).padding(.vertical, 2)
                 .background(connection.showingSFTP ? Color.accentColor.opacity(0.18) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
-                .disabled(!connection.canOpenSFTP && connection.fileBrowser == nil)
+                .disabled(connection.running && !connection.canOpenSFTP && connection.fileBrowser == nil)
         }
         .buttonStyle(.plain).font(.system(size: 11))
         .fixedSize()
@@ -605,18 +610,19 @@ struct SessionTab: View {
                 renaming = true
             }
             Button("Duplicate Tab") { model.duplicateTab(connection) }
-            if connection.profile.connectionType != .files {
-            Button(connection.temporary ? "Temporary Tab Settings…" : "Saved Session Settings…") {
-                if connection.temporary { model.editingTab = connection.id }
-                else if let profile = model.profiles.first(where: { $0.id == connection.profile.id }) {
-                    model.editing = ProfileDraft(profile)
-                }
-            }.disabled(!connection.temporary && model.profiles.first(where: { $0.id == connection.profile.id }) == nil)
-            if connection.temporary {
-                Button("Save as Session…") { model.saveTemporaryProfile(connection) }
-            } else if let profile = model.profiles.first(where: { $0.id == connection.profile.id }) {
-                SessionPasswordAction(profile: profile, model: model)
+            let savedProfile = model.profiles.first { $0.id == connection.profile.id }
+            if !connection.temporary || connection.profile.connectionType != .files {
+                Button(connection.temporary ? "Temporary Tab Settings…" : "Saved Session Settings…") {
+                    if connection.temporary { model.editingTab = connection.id }
+                    else if let savedProfile { model.editing = ProfileDraft(savedProfile) }
+                }.disabled(!connection.temporary && savedProfile == nil)
             }
+            if connection.profile.connectionType != .files {
+                if connection.temporary {
+                    Button("Save as Session…") { model.saveTemporaryProfile(connection) }
+                } else if let savedProfile {
+                    SessionPasswordAction(profile: savedProfile, model: model)
+                }
             }
             Divider()
             Button("Close Tab") { model.close(connection) }
@@ -728,9 +734,13 @@ private struct SessionPane: View {
                     }
                 }
             }
-            if showStatusBar && connection.profile.connectionType != .files && (connection.profile.connectionType == .ssh || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
-                Divider()
-                ConnectionStatusBar(connection: connection)
+            if showStatusBar && connection.profile.connectionType != .files && (model.splitMode != "none" || connection.profile.connectionType == .ssh || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
+                VStack(spacing: 0) {
+                    Divider()
+                    ConnectionStatusBar(connection: connection)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
             }
         }
         .overlay(alignment: .topTrailing) {

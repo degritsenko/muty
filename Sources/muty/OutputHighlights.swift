@@ -73,7 +73,20 @@ struct OutputHighlightRule: Codable, Identifiable {
         static let rules = "outputHighlightRules"
     }
 
-    // Keyword-coloured output, similar to MobaXterm's built-in syntax highlighting.
+    private static let ipv4 = OutputHighlightRule(
+        pattern: #"(?<![\w.])(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}(?!\w|\.[0-9])"#,
+        color: "Magenta", isRegex: true
+    )
+    static let defaultRules: [OutputHighlightRule] = {
+        let keywords: Set<String> = [
+            "ERROR", "FATAL", "CRITICAL", "PANIC", "WARNING", "WARN", "OK", "SUCCESS",
+            "INFO", "DEBUG", "TRACE", "PERMISSION DENIED", "CONNECTION REFUSED", "TIMED OUT",
+            "OUT OF MEMORY", "NO SUCH FILE"
+        ]
+        return commonRules.filter { keywords.contains($0.pattern) } + [ipv4]
+    }()
+
+    // Expanded preset for users who want more keywords.
     static let commonRules: [OutputHighlightRule] = [
         .init(pattern: "ERROR", wholeWord: true),
         .init(pattern: "ERR", wholeWord: true),
@@ -140,7 +153,7 @@ struct OutputHighlightRule: Codable, Identifiable {
         .init(pattern: "LOCALHOST", color: "Magenta", wholeWord: true),
         .init(pattern: "NULL", color: "Magenta", wholeWord: true),
         .init(pattern: "NONE", color: "Magenta", wholeWord: true),
-        .init(pattern: "\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b", color: "Magenta", wholeWord: true, isRegex: true)
+        ipv4
     ]
 
     private let defaults: UserDefaults
@@ -170,15 +183,38 @@ struct OutputHighlightRule: Codable, Identifiable {
                 defaults.set(normalized, forKey: Keys.rules)
             }
         } else {
-            rules = Self.commonRules
+            rules = Self.defaultRules
         }
         rebuildRuleSet()
     }
 
-    var missingCommonRules: [OutputHighlightRule] {
+    private var legacyIPv4Index: Int? {
+        rules.firstIndex { $0.isRegex == true && $0.pattern == #"\b\d{1,3}(?:\.\d{1,3}){3}\b"# }
+    }
+
+    private var missingCommonRules: [OutputHighlightRule] {
         Self.commonRules.filter { preset in
             !rules.contains { $0.pattern.caseInsensitiveCompare(preset.pattern) == .orderedSame }
         }
+    }
+
+    var canAddExpandedRules: Bool {
+        legacyIPv4Index != nil || (rules.count < Self.maxRules && !missingCommonRules.isEmpty)
+    }
+
+    func addExpandedRules() {
+        var updated = rules
+        let legacyIndex = legacyIPv4Index
+        if let legacyIndex {
+            if updated.contains(where: { $0.isRegex == true && $0.pattern == Self.ipv4.pattern }) {
+                updated.remove(at: legacyIndex)
+            } else {
+                updated[legacyIndex].pattern = Self.ipv4.pattern
+            }
+        }
+        let additions = missingCommonRules.filter { legacyIndex == nil || $0.pattern != Self.ipv4.pattern }
+        updated.append(contentsOf: additions.prefix(max(0, Self.maxRules - updated.count)))
+        rules = updated
     }
 
     private func rebuildRuleSet() {
@@ -203,6 +239,7 @@ struct OutputHighlightSettings: View {
     @ObservedObject private var store = OutputHighlightStore.shared
     @ViewState private var editing: OutputHighlightRule?
     @ViewState private var deleting: OutputHighlightRule?
+    @ViewState private var restoringDefaults = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -232,9 +269,11 @@ struct OutputHighlightSettings: View {
             .scrollContentBackground(.hidden)
             HStack {
                 Button("Add Rule") { editing = OutputHighlightRule(pattern: "") }.disabled(store.rules.count >= OutputHighlightStore.maxRules)
-                Button("Add Common Rules") {
-                    store.rules.append(contentsOf: store.missingCommonRules.prefix(max(0, OutputHighlightStore.maxRules - store.rules.count)))
-                }.disabled(store.rules.count >= OutputHighlightStore.maxRules || store.missingCommonRules.isEmpty)
+                Button("Add Expanded Rules") {
+                    store.addExpandedRules()
+                }.disabled(!store.canAddExpandedRules)
+                Spacer()
+                Button("Restore Defaults…") { restoringDefaults = true }
             }
         }.padding(14)
         .sheet(item: $editing) { rule in
@@ -250,6 +289,12 @@ struct OutputHighlightSettings: View {
                 deleting = nil
             }
         } message: { Text(deleting?.pattern ?? "") }
+        .alert("Restore Default Highlight Rules?", isPresented: $restoringDefaults) {
+            Button("Cancel", role: .cancel) {}
+            Button("Restore Defaults", role: .destructive) { store.rules = OutputHighlightStore.defaultRules }
+        } message: {
+            Text("This replaces all highlight rules, including custom rules.")
+        }
     }
 }
 

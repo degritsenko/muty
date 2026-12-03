@@ -161,7 +161,7 @@ final class SFTPTransferQueue: ObservableObject {
   private var executor: (any SFTPTransferExecuting)?
   private var operation: UUID?
   private var isolatedTransfer: UUID?
-  private var cancelled = false
+  @Published private(set) var cancelled = false
 
   var hasPending: Bool { items.contains { $0.state == .waiting } }
 
@@ -247,11 +247,15 @@ final class SFTPTransferQueue: ObservableObject {
     resume(owner: owner)
   }
 
-  func clearFinished() {
+  var canClear: Bool {
+    operation == nil && items.contains { $0.isFinished || $0.state == .interrupted }
+  }
+
+  func clearFinished(includingInterrupted: Bool = false) {
     guard operation == nil else { return }
-    let finished = items.filter(\.isFinished).map(\.id)
-    items.removeAll { $0.isFinished }
-    saveItems(removing: finished)
+    let finished = Set(items.filter { $0.isFinished || (includingInterrupted && $0.state == .interrupted) }.map(\.id))
+    items.removeAll { finished.contains($0.id) }
+    saveItems(removing: Array(finished))
   }
 
   func clearSuccessful() {
@@ -367,7 +371,7 @@ final class SFTPTransferQueue: ObservableObject {
         items[index].state =
           error is LocalCopyCleanupError ? .failed :
           (error is CancellationError || cancelled || Task.isCancelled ? .cancelled : .failed)
-        items[index].error = error.localizedDescription
+        items[index].error = items[index].state == .cancelled ? nil : error.localizedDescription
       }
       saveItems([items[index]])
     }

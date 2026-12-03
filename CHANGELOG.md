@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.9.9
+
+### Added
+
+- Browse iCloud Drive and Google Drive for desktop in Files and copy files to and from them. Open either provider from Locations when it is available on the Mac.
+- Open mounted SMB (Samba) shares from Locations and copy files to and from them. Locations refreshes when a share is mounted or unmounted.
+- Files refreshes both panes when files are created, removed, or renamed outside muty, preserving the selection of remaining files.
+- Press Return to enter a selected folder, including the parent directory, in Files or SFTP. Both SFTP panes also support selecting files by typing a name prefix.
+- Show the current file while copying a folder in Files.
+- Show or hide dotfiles in both Files panes with the Show Hidden Files toggle.
+- Configure hidden file visibility in saved Files profiles and remember the last selection for each profile and for temporary Files tabs.
+- Use Command-Delete in Files to move selected items to Trash, or permanently delete them on SMB after confirmation. Use Delete to remove selected remote SFTP items and Command-I to open Properties in Files or remote SFTP.
+- Delete files and folders permanently in Files after confirmation, including on SMB shares without a Trash folder.
+- Choose starting folders in saved Files profiles and open profile settings from a Files tab.
+- Preview terminal fonts and color schemes in Settings and restore terminal settings or output highlight rules to their defaults.
+- Open a split from the tab bar and return all tabs to one pane with a single control. Empty panes offer direct actions for saved sessions, open tabs, and Local Shell.
+
+### Fixed
+
+- Support copying to SMB volumes without exclusive rename, with protection against overwriting existing names.
+- Keep Files responsive while reading the Locations list and bound the wait for blocked file operations on quit.
+- Show cancelled transfers without a Swift cancellation error. Display cancellation and cleanup status, disable unavailable actions, and allow clearing interrupted transfers.
+- Identify the failing step, file, and system error when a local copy fails.
+- Remove the SFTP-specific ownership hint from Files Properties and correct the local editor warning about preserved ACLs and extended attributes.
+- Show the SFTP reconnect screen when returning to a disconnected SFTP pane.
+- Keep split pane heights stable when switching focus between terminal and file browser, and show session status in split panes.
+- Make editor shortcuts independent of keyboard layout and keep search matches highlighted while searching.
+- Enable file commands in the Edit menu when a file pane is focused.
+
+### Changed
+
+- Show owner and group names in Files Properties, falling back to numeric IDs when names are unavailable.
+- Use the short hostname without its domain for the default Local Shell tab name.
+- Wait for iCloud downloads with cancellation and a timeout before reading files.
+- Confirm before closing a Files tab. Use Tab to switch between file panes in Files and SFTP.
+- Use a concise default set of terminal output highlight rules, with valid IPv4 addresses and an optional expanded set.
+
 ## 0.9.8
 
 ### Added

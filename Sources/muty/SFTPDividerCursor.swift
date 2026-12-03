@@ -4,13 +4,20 @@ import SwiftUI
 // Keep SwiftUI's native split layout and dragging; register hover on the actual SFTP divider.
 struct SFTPDividerCursor: NSViewRepresentable {
     var enabled = true
+    var startsCentered = false
 
     func makeNSView(context: Context) -> CursorView { CursorView() }
-    func updateNSView(_ view: CursorView, context: Context) { view.enabled = enabled; view.attach() }
+    func updateNSView(_ view: CursorView, context: Context) {
+        view.enabled = enabled
+        view.startsCentered = startsCentered
+        view.attach()
+    }
     static func dismantleNSView(_ view: CursorView, coordinator: ()) { view.detach() }
 
     final class CursorView: NSView {
         var enabled = true
+        var startsCentered = false
+        private weak var centeredSplit: NSSplitView?
         private weak var split: NSSplitView?
         private var tracking: NSTrackingArea?
         private var resizeObserver: NSObjectProtocol?
@@ -48,6 +55,11 @@ struct SFTPDividerCursor: NSViewRepresentable {
 
         private func refresh() {
             guard let split else { return }
+            if startsCentered, centeredSplit !== split, split.isVertical,
+               split.arrangedSubviews.count == 2, split.bounds.width >= 640 {
+                centeredSplit = split
+                split.setPosition((split.bounds.width - split.dividerThickness) / 2, ofDividerAt: 0)
+            }
             if let tracking { split.removeTrackingArea(tracking) }
             guard split.isVertical, let first = split.arrangedSubviews.first else { tracking = nil; return }
             let rect = NSRect(x: first.frame.maxX - 2, y: split.bounds.minY,

@@ -108,7 +108,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     static func localShellHostName() -> String {
         var buffer = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN))
         guard gethostname(&buffer, buffer.count) == 0 else { return "Local Shell" }
-        let hostname = String(cString: buffer)
+        let hostname = String(cString: buffer).components(separatedBy: ".").first ?? ""
         return hostname.isEmpty ? "Local Shell" : hostname
     }
 
@@ -229,7 +229,8 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
                     if !initialDirectories.right.isEmpty { queue.remotePath = initialDirectories.right }
                 }
                 fileBrowser = SFTPBrowserModel(localOnly: true, client: SFTPClient(localFilesystem: true, arguments: []),
-                                              app: app, sessionID: stateID, transferQueue: queue, endpoint: "Local Files", temporary: temporary)
+                                              app: app, sessionID: stateID, transferQueue: queue, endpoint: "Local Files", temporary: temporary,
+                                              filesProfileID: temporary ? nil : profile.id, filesShowHidden: profile.filesShowHidden)
             }
             showingSFTP = true
             terminal.cancelPendingPaste()

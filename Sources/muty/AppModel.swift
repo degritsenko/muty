@@ -1389,10 +1389,12 @@ final class AppModel: ObservableObject {
     }
 
     func close(_ connection: SSHConnection) {
-        if connection.hasActiveFilesOperation {
-            guard confirm("Close Files Tab?", text: "The active file operation will be cancelled.", action: "Close Tab") else { return }
+        if connection.profile.connectionType == .files {
+            let message = connection.hasActiveFilesOperation ? "The active file operation will be cancelled." : ""
+            guard confirm("Close Files Tab?", text: message, action: "Close Tab") else { return }
+        } else {
+            guard !connection.running || confirm("Close Connection?", text: connection.profile.endpoint) else { return }
         }
-        guard !connection.running || confirm("Close Connection?", text: connection.profile.endpoint) else { return }
         connection.disconnect()
         let index = tabs.firstIndex { $0.id == connection.id } ?? 0
         tabs.removeAll { $0.id == connection.id }

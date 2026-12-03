@@ -271,6 +271,7 @@ private struct TerminalSettingsView: View {
     @AppStorage("terminalScrollback") private var scrollback = 10000.0
     @AppStorage("optionAsMetaKey") private var meta = true
     @AppStorage("confirmMultilinePaste") private var confirmPaste = true
+    @ViewState private var restoringTerminalDefaults = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -316,16 +317,53 @@ private struct TerminalSettingsView: View {
                         }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
+                terminalPreview
                 Toggle("Confirm multi-line paste", isOn: $confirmPaste)
                 Toggle("Option as Meta", isOn: $meta)
                 Text("Sends Alt/Meta shortcuts to the shell. Turn off to type macOS Option characters.")
                     .font(.caption).foregroundStyle(.secondary)
+                Button("Restore Defaults…") { restoringTerminalDefaults = true }
             }.frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
         }
             .onAppear {
                 let resolved = TerminalColorScheme.resolve(theme).rawValue
                 if resolved != theme { theme = resolved }
             }
+            .alert("Restore Terminal Defaults?", isPresented: $restoringTerminalDefaults) {
+                Button("Cancel", role: .cancel) {}
+                Button("Restore Defaults", role: .destructive) {
+                    size = 13
+                    font = ""
+                    theme = TerminalColorScheme.mutyDark.rawValue
+                    scrollback = 10000
+                    meta = true
+                    confirmPaste = true
+                }
+            } message: {
+                Text("This resets the settings on this page.")
+            }
+    }
+
+    private var terminalPreview: some View {
+        let scheme = TerminalColorScheme.resolve(theme)
+        let pointSize = CGFloat(boundedInteger($size, range: 9...30, fallback: 13).wrappedValue)
+        let previewFont = NSFont(name: font, size: pointSize) ?? .monospacedSystemFont(ofSize: pointSize, weight: .regular)
+        let colors = scheme.previewColors
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("$ ls -F")
+            HStack(spacing: 12) {
+                Text("logs/").foregroundStyle(Color(nsColor: colors[2]))
+                Text("deploy*").foregroundStyle(Color(nsColor: colors[1]))
+                Text("README.md")
+            }
+        }
+        .font(Font(previewFont))
+        .foregroundStyle(Color(nsColor: scheme.foreground))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color(nsColor: scheme.background), in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Terminal preview")
     }
 
     private func boundedInteger(_ value: Binding<Double>, range: ClosedRange<Int>, fallback: Int) -> Binding<Int> {

@@ -32,6 +32,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     var terminalTheme: String?
     var filesLeftPath: String?
     var filesRightPath: String?
+    var filesShowHidden: Bool?
     var connectionType: ConnectionType = .ssh
     var forwards: [PortForward] = []
     var x11Forwarding = false
@@ -47,7 +48,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case filesLeftPath, filesRightPath, x11Forwarding, buttonBarSet, terminalTheme, id, credentialID, name, description, sshEnabled, sftpEnabled, host, port, user, savePassword, folder, favorite, identityFile, keyID, color, icon, authentication, connectionType, forwards, tunnelOnly, jumpHostID
+        case filesLeftPath, filesRightPath, filesShowHidden, x11Forwarding, buttonBarSet, terminalTheme, id, credentialID, name, description, sshEnabled, sftpEnabled, host, port, user, savePassword, folder, favorite, identityFile, keyID, color, icon, authentication, connectionType, forwards, tunnelOnly, jumpHostID
     }
 
     init(from decoder: Decoder) throws {
@@ -76,6 +77,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         jumpHostID = try c.decodeIfPresent(UUID.self, forKey: .jumpHostID)
         filesLeftPath = try c.decodeIfPresent(String.self, forKey: .filesLeftPath)
         filesRightPath = try c.decodeIfPresent(String.self, forKey: .filesRightPath)
+        filesShowHidden = try c.decodeIfPresent(Bool.self, forKey: .filesShowHidden)
         connectionType = try c.decodeIfPresent(ConnectionType.self, forKey: .connectionType) ?? .ssh
         authentication = try c.decodeIfPresent(AuthenticationMode.self, forKey: .authentication)
             ?? .password

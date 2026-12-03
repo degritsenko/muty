@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 struct RemoteTextSnapshot: Equatable {
     static let maximumBytes: UInt64 = 1_048_576
@@ -34,11 +35,12 @@ struct RemoteTextConflict: LocalizedError {
 @MainActor private final class RemoteEditorWindow: NSWindow {
     var saveAction: (() -> Void)?
     var findAction: (() -> Void)?
+    var closeSearchAction: (() -> Bool)?
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, event.keyCode == 53,
            event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
            attachedSheet == nil, NSApp.modalWindow == nil {
-            performClose(nil)
+            if closeSearchAction?() != true { performClose(nil) }
             return
         }
         super.sendEvent(event)
@@ -46,15 +48,18 @@ struct RemoteTextConflict: LocalizedError {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
-            if event.charactersIgnoringModifiers == "s" { saveAction?(); return true }
-            if event.charactersIgnoringModifiers == "f" { findAction?(); return true }
-            if event.charactersIgnoringModifiers == "w" { performClose(nil); return true }
+            switch Int(event.keyCode) {
+            case kVK_ANSI_S: saveAction?(); return true
+            case kVK_ANSI_F: findAction?(); return true
+            case kVK_ANSI_W: performClose(nil); return true
+            default: break
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
 }
 
-@MainActor final class RemoteTextEditor: NSWindowController, NSWindowDelegate, NSTextViewDelegate {
+@MainActor final class RemoteTextEditor: NSWindowController, NSWindowDelegate, NSTextViewDelegate, NSSearchFieldDelegate {
     private static var openEditors: [UUID: RemoteTextEditor] = [:]
 
     static func localEditor(blocking paths: [String]) -> RemoteTextEditor? {
@@ -67,6 +72,10 @@ struct RemoteTextConflict: LocalizedError {
     var isOpen: Bool { Self.openEditors[editorID] === self }
     private let editorID = UUID()
     private let editor = NSTextView()
+    private let searchField = NSSearchField()
+    private let searchBar = NSStackView()
+    private var searchMatches: [NSRange] = []
+    private var searchIndex: Int?
     private let saveButton = NSButton(title: "Save", target: nil, action: nil)
     private let message = NSTextField(wrappingLabelWithString: "")
     private let compareButton = NSButton(title: "Compare Versions…", target: nil, action: nil)
@@ -105,13 +114,18 @@ struct RemoteTextConflict: LocalizedError {
         window.isReleasedWhenClosed = false
         window.saveAction = { [weak self] in self?.save() }
         window.findAction = { [weak self] in self?.findText() }
+        window.closeSearchAction = { [weak self] in
+            guard let self, !self.searchBar.isHidden else { return false }
+            self.closeSearch()
+            return true
+        }
         let pathLabel = NSTextField(wrappingLabelWithString: (endpoint.map { $0 + " · " } ?? "") + path)
         pathLabel.isSelectable = true; pathLabel.font = .systemFont(ofSize: 12); pathLabel.lineBreakMode = .byTruncatingMiddle
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         if local { reloadButton.title = "Reload from Disk…" }
         editor.isRichText = false; editor.isEditable = !readOnly; editor.isSelectable = true
-        editor.allowsUndo = true; editor.usesFindBar = true
+        editor.allowsUndo = true
         editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
         editor.isAutomaticTextReplacementEnabled = false; editor.isAutomaticSpellingCorrectionEnabled = false
         editor.isAutomaticTextCompletionEnabled = false
@@ -147,10 +161,22 @@ struct RemoteTextConflict: LocalizedError {
         conflictPanel.isHidden = true
         let buttons = NSStackView(views: [message, find, saveDraft, saveButton, close]); buttons.orientation = .horizontal; buttons.spacing = 8
         message.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let metadata = NSTextField(wrappingLabelWithString: "Saving replaces the file. ACLs, extended attributes, and hard links are not preserved.")
+        let metadata = NSTextField(wrappingLabelWithString: local
+            ? "Saving replaces the file. Other hard links still point to the original file."
+            : "Saving replaces the file. ACLs, extended attributes, and hard links are not preserved.")
         metadata.font = .systemFont(ofSize: 11)
         metadata.textColor = .secondaryLabelColor
-        let stack = NSStackView(views: readOnly ? [pathLabel, scroll, buttons] : [pathLabel, metadata, conflictPanel, scroll, buttons]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
+        searchField.placeholderString = "Find in file"
+        searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(nextSearchMatch)
+        searchBar.spacing = 6
+        searchBar.addArrangedSubview(searchField)
+        searchBar.addArrangedSubview(NSButton(title: "Previous", target: self, action: #selector(previousSearchMatch)))
+        searchBar.addArrangedSubview(NSButton(title: "Next", target: self, action: #selector(nextSearchMatch)))
+        searchBar.addArrangedSubview(NSButton(title: "Done", target: self, action: #selector(closeSearch)))
+        searchBar.isHidden = true
+        let stack = NSStackView(views: readOnly ? [pathLabel, searchBar, scroll, buttons] : [pathLabel, metadata, conflictPanel, searchBar, scroll, buttons]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
         guard let content = window.contentView else { return }
         content.addSubview(stack); stack.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -158,6 +184,7 @@ struct RemoteTextConflict: LocalizedError {
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            searchBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
             scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
             buttons.widthAnchor.constraint(equalTo: stack.widthAnchor),
             pathLabel.widthAnchor.constraint(equalTo: stack.widthAnchor)
@@ -203,6 +230,7 @@ struct RemoteTextConflict: LocalizedError {
         return true
     }
     func textDidChange(_ notification: Notification) {
+        if !searchBar.isHidden { updateSearchHighlights() }
         message.stringValue = disconnected ? "SSH connection ended. Your draft remains available to copy." : dirty ? "Unsaved changes" : ""
         update()
     }
@@ -218,10 +246,61 @@ struct RemoteTextConflict: LocalizedError {
         disconnected = true; message.stringValue = "SSH connection ended. Your draft remains available to copy."; update()
     }
     @objc private func findText() {
-        window?.makeFirstResponder(editor)
-        let item = NSMenuItem(); item.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
-        editor.performFindPanelAction(item)
+        searchBar.isHidden = false
+        updateSearchHighlights()
+        window?.makeFirstResponder(searchField)
+        searchField.selectText(nil)
     }
+
+    @objc private func closeSearch() {
+        searchBar.isHidden = true
+        updateSearchHighlights()
+        window?.makeFirstResponder(editor)
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard notification.object as? NSSearchField === searchField else { return }
+        updateSearchHighlights()
+        revealSearchMatch(at: 0)
+    }
+
+    private func updateSearchHighlights() {
+        guard let layout = editor.layoutManager else { return }
+        let text = editor.string as NSString
+        let fullRange = NSRange(location: 0, length: text.length)
+        layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: fullRange)
+        layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+        searchMatches.removeAll()
+        searchIndex = nil
+        let query = searchField.stringValue
+        guard !searchBar.isHidden, !query.isEmpty else { return }
+        var pending = fullRange
+        while pending.length > 0 {
+            let match = text.range(of: query, options: [.caseInsensitive, .literal], range: pending)
+            guard match.location != NSNotFound, match.length > 0 else { break }
+            searchMatches.append(match)
+            layout.addTemporaryAttributes([.backgroundColor: NSColor.findHighlightColor,
+                                           .foregroundColor: NSColor.black], forCharacterRange: match)
+            pending = NSRange(location: NSMaxRange(match), length: text.length - NSMaxRange(match))
+        }
+    }
+
+    private func revealSearchMatch(at index: Int) {
+        guard searchMatches.indices.contains(index) else { return }
+        searchIndex = index
+        editor.scrollRangeToVisible(searchMatches[index])
+    }
+
+    @objc private func nextSearchMatch() {
+        guard !searchMatches.isEmpty else { return }
+        revealSearchMatch(at: ((searchIndex ?? -1) + 1) % searchMatches.count)
+    }
+
+    @objc private func previousSearchMatch() {
+        guard !searchMatches.isEmpty else { return }
+        revealSearchMatch(at: ((searchIndex ?? 0) + searchMatches.count - 1) % searchMatches.count)
+    }
+
     @objc private func saveClicked() { save() }
     @objc private func saveDraftClicked() {
         let panel = NSSavePanel()
@@ -249,6 +328,7 @@ struct RemoteTextConflict: LocalizedError {
             do {
                 let latest = try await reloadDocument()
                 snapshot = latest; editor.string = latest.text
+                updateSearchHighlights()
                 editor.undoManager?.removeAllActions()
                 conflictingSnapshot = nil; compareButton.isHidden = true; reloadButton.isHidden = true
                 message.stringValue = local ? "Reloaded from disk" : "Reloaded from server"

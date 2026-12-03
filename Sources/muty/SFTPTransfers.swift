@@ -14,6 +14,8 @@ struct SFTPTransfersView: View {
         let directions = Set(queue.items.map { browser.localOnly ? ($0.isUpload ? "Copy → Right" : "Copy → Left") : ($0.isUpload ? "Local → Remote" : "Remote → Local") })
         var counts = [directions.count == 1 ? directions.first! : "Transfers", "\(queue.completedFileCount)/\(queue.fileCount) " + (browser.localOnly ? "items" : "files")]
         if waiting > 0 { counts.append("\(waiting) waiting") }
+        let cancelled = queue.items.filter { $0.state == .cancelled }.count
+        if cancelled > 0 { counts.append("\(cancelled) cancelled") }
         if !interrupted.isEmpty { counts.append("\(interrupted.count) interrupted") }
         if let total = queue.totalFileBytes {
             counts.append(Self.bytes(queue.copiedFileBytes) + " / " + Self.bytes(total))
@@ -46,11 +48,18 @@ struct SFTPTransfersView: View {
                             Button("Resume") { browser.resumeTransfers() }.disabled(browser.disconnected)
                         } else if queue.running {
                             Button("Pause") { browser.pauseTransfers() }.help("Pause transfers")
+                                .disabled(queue.cancelled)
                         } else if queue.awaitingStart && waiting > 0 {
                             Button("Start Queue") { browser.startTransfers() }.disabled(actionsDisabled)
                         }
+                        if !browser.canCancelOperation {
+                            Text("Cleaning up…").font(.caption).foregroundStyle(.secondary)
+                        } else if queue.running && queue.cancelled {
+                            Text("Cancelling…").font(.caption).foregroundStyle(.secondary)
+                        }
                         if queue.running {
                             Button("Cancel") { browser.cancel() }
+                                .disabled(!browser.canCancelOperation || queue.cancelled)
                         }
                         if !failures.isEmpty {
                             Button(queue.awaitingStart ? "Queue Failed" : "Retry Failed") { browser.retryTransfers() }
@@ -60,11 +69,18 @@ struct SFTPTransfersView: View {
                         }
                         Button(expanded ? "Hide" : "Show") { expanded.toggle() }
                         if expanded {
-                            Button("Clear") { queue.clearFinished() }.disabled(browser.busy || !queue.items.contains(where: \.isFinished))
+                            Button("Clear") { queue.clearFinished(includingInterrupted: true) }.disabled(browser.busy || !queue.canClear)
                         }
                     }
-                    if !failures.isEmpty || !interrupted.isEmpty {
-                        Text(queue.items.first(where: { $0.error != nil })?.error ?? "Some transfers need attention.")
+                    if browser.localOnly, queue.running, !queue.cancelled,
+                       queue.items.contains(where: { $0.atomicDirectory == true && $0.state == .copying }),
+                       let progress = browser.progress {
+                        Text("Copying: " + (progress.name as NSString).lastPathComponent)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if queue.items.contains(where: { $0.state == .failed }) || !interrupted.isEmpty {
+                        Text(queue.items.first(where: { $0.state != .cancelled && $0.error != nil })?.error ?? "Some transfers need attention.")
                             .font(.caption).foregroundStyle(.orange).lineLimit(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -75,7 +91,9 @@ struct SFTPTransfersView: View {
                                 Text((item.source as NSString).lastPathComponent).lineLimit(1).help(item.source + " → " + item.destination)
                                 Spacer()
                                 Text(item.state.rawValue + " · " + (item.privilege?.rawValue ?? "unknown privileges")).font(.caption)
-                                if let error = item.error { Image(systemName: "exclamationmark.triangle").help(error) }
+                                if item.state != .cancelled, let error = item.error {
+                                    Image(systemName: "exclamationmark.triangle").help(error)
+                                }
                                 if item.canRetry {
                                     Button(item.state == .interrupted ? "Restart" : "Retry") { browser.retryTransfers(id: item.id) }
                                         .disabled(actionsDisabled)

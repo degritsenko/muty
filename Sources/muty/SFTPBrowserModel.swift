@@ -44,7 +44,16 @@ struct SFTPBookmark: Codable, Identifiable {
     @Published private(set) var skippedRemoteNames = 0
     @Published var localSelection = Set<String>()
     @Published var remoteSelection = Set<String>()
-    @Published var showHidden = true { didSet { localSelection = []; remoteSelection = [] } }
+    private let hiddenFilesPreferenceKey: String?
+    @Published var showHidden = true {
+        didSet {
+            guard showHidden != oldValue else { return }
+            if let hiddenFilesPreferenceKey {
+                UserDefaults.standard.set(showHidden, forKey: hiddenFilesPreferenceKey)
+            }
+            localSelection = []; remoteSelection = []
+        }
+    }
     @Published private(set) var operationID = UUID()
     @Published private(set) var silentOperationID: UUID?
     @Published private(set) var busy = false { didSet { if busy && !oldValue { operationID = UUID() } } }
@@ -171,7 +180,7 @@ struct SFTPBookmark: Codable, Identifiable {
     private weak var app: AppModel?
     var visibleLocal: [BrowserFile] { localFiles.filter { showHidden || !$0.name.hasPrefix(".") } }
     var visibleRemote: [BrowserFile] { remoteFiles.filter { showHidden || !$0.name.hasPrefix(".") } }
-    init(localOnly: Bool = false, sudoArguments: [String]? = nil, sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", loginIsRoot: Bool = false, client: SFTPClient, app: AppModel, sessionID: UUID, transferQueue: SFTPTransferQueue, endpoint: String? = nil, jumpEndpoint: String? = nil, temporary: Bool = false) {
+    init(localOnly: Bool = false, sudoArguments: [String]? = nil, sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", loginIsRoot: Bool = false, client: SFTPClient, app: AppModel, sessionID: UUID, transferQueue: SFTPTransferQueue, endpoint: String? = nil, jumpEndpoint: String? = nil, temporary: Bool = false, filesProfileID: UUID? = nil, filesShowHidden: Bool? = nil) {
         self.localOnly = localOnly
         self.loginIsRoot = loginIsRoot
         self.endpoint = endpoint
@@ -182,6 +191,21 @@ struct SFTPBookmark: Codable, Identifiable {
         self.sudoReadyMarker = sudoReadyMarker
         self.client = client; self.app = app; self.sessionID = sessionID
         self.transferQueue = transferQueue
+        let preferenceKey = localOnly ? "files-show-hidden-" + (filesProfileID?.uuidString ?? "temporary") : nil
+        hiddenFilesPreferenceKey = preferenceKey
+        if let preferenceKey, filesProfileID != nil {
+            let baselineKey = preferenceKey + "-profile-default"
+            let previous = UserDefaults.standard.object(forKey: baselineKey) as? Bool
+            let current = filesShowHidden ?? true
+            if previous != nil && previous != current {
+                UserDefaults.standard.removeObject(forKey: preferenceKey)
+            }
+            UserDefaults.standard.set(current, forKey: baselineKey)
+            showHidden = current
+        }
+        if let preferenceKey, let saved = UserDefaults.standard.object(forKey: preferenceKey) as? Bool {
+            showHidden = saved
+        }
         transferQueue.attach(owner: id, executor: SFTPTransferAdapter(client: client, localOnly: localOnly, validateDestination: { [weak self] target in
             guard let self, self.localOnly else { return }
             do { try self.requireClosedEditors(for: [target], remote: false, action: "replacing") }
@@ -338,6 +362,12 @@ struct SFTPBookmark: Codable, Identifiable {
         job?.cancel()
         removalJob?.cancel()
         removalClient?.shutdown()
+        if localOnly {
+            if !(await client.finishLocalShutdown()) {
+                app?.reportCleanupError("Files is still waiting for a filesystem operation. If you quit now, a temporary .muty-copy folder or file may remain at the destination.")
+            }
+            return
+        }
         _ = await channelCleanup?.value
         let remaining = await client.closeAndCleanStagedFiles(cleanupPassword: password)
         if !remaining.isEmpty { app?.reportCleanupError(Self.incompleteCleanup(remaining)) }
@@ -482,14 +512,13 @@ struct SFTPBookmark: Codable, Identifiable {
 
     nonisolated private static func readLocalDirectory(_ path: String) throws -> (path: String, files: [BrowserFile]) {
         let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true).resolvingSymlinksInPath()
-        let urls = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-        let entries = try urls.map { item in
+        let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
+        let entries = try names.compactMap { name -> BrowserFile? in
             try Task.checkCancellation()
-            let values = try item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-            return BrowserFile(name: item.lastPathComponent, path: url.appendingPathComponent(item.lastPathComponent).path,
-                               isDirectory: values.isDirectory == true && values.isSymbolicLink != true,
-                               isSymlink: values.isSymbolicLink == true,
-                               size: values.fileSize.map { UInt64(max(0, $0)) }, modified: values.contentModificationDate)
+            let path = try BrowserFile.join(url.path, name)
+            guard let attrs = try SFTPClient.localAttributes(path) else { return nil }
+            return BrowserFile(name: name, path: path, isDirectory: attrs.isDirectory, isSymlink: attrs.isSymlink,
+                               size: attrs.size, modified: attrs.modified, localIdentity: attrs.localIdentity)
         }
         return (url.path, BrowserFile.sorted(entries))
     }
@@ -535,6 +564,30 @@ struct SFTPBookmark: Codable, Identifiable {
     private func applyRemoteListing(_ listing: (files: [BrowserFile], skipped: Int)) {
         remoteFiles = listing.files
         skippedRemoteNames = listing.skipped
+    }
+
+    func refreshWatchedDirectory(_ path: String, remote: Bool, canApply: () -> Bool) async -> Bool {
+        guard canApply() else { return false }
+        let request = localListingRequest
+        let operation = operationID
+        let worker = Task.detached(priority: .utility) { try Self.readLocalDirectory(path) }
+        let result = await withTaskCancellationHandler {
+            await worker.result
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled else { return true }
+        guard canApply(), request == localListingRequest, operation == operationID else { return false }
+        guard case let .success(directory) = result, directory.path == path else { return true }
+        let ids = Set(directory.files.map(\.id))
+        if remote, remoteFiles != directory.files {
+            remoteSelection.formIntersection(ids)
+            applyRemoteListing((directory.files, 0))
+        } else if !remote, localFiles != directory.files {
+            localSelection.formIntersection(ids)
+            localFiles = directory.files
+        }
+        return true
     }
 
     func refresh(preservingError: Bool = false) {
@@ -1110,15 +1163,22 @@ struct SFTPBookmark: Codable, Identifiable {
         }
         return String(format: "%04o", mode)
     }
-    func properties(_ file: BrowserFile) async throws -> SFTPAttributes {
+    func properties(_ file: BrowserFile) async throws -> (file: BrowserFile, attributes: SFTPAttributes) {
         guard !busy, !disconnected else { throw MutyError("Wait for the current SFTP operation to finish.") }
         busy = true; defer { busy = false; refreshAfterRemovalIfNeeded() }
+        let resolveLocalNames = localOnly
         return try await client.perform { client in
             try client.validateDirectoryAncestors(file.path)
             guard let attributes = try client.attributes(file.path), !attributes.isSymlink else {
                 throw MutyError("Properties are unavailable for this file.")
             }
-            return attributes
+            var file = file
+            if resolveLocalNames,
+               let metadata = try? FileManager.default.attributesOfItem(atPath: file.path) {
+                file.ownerName = metadata[.ownerAccountName] as? String
+                file.groupName = metadata[.groupOwnerAccountName] as? String
+            }
+            return (file, attributes)
         }
     }
     func changePermissions(_ file: BrowserFile, mode: String) {
@@ -1372,17 +1432,25 @@ struct SFTPBookmark: Codable, Identifiable {
             throw failure
         }
     }
-    func removeSelection(remote: Bool) {
+    func removeSelection(remote: Bool, permanently: Bool = false) {
+        guard !permanently || (localOnly && !disconnected) else { return }
         guard remote || !loadingLocal else { return }
         guard !busy, !remote || (!removing && !disconnected) else { return }
         let files = remote ? remoteFiles.filter { remoteSelection.contains($0.id) } : localFiles.filter { localSelection.contains($0.id) }
         guard !files.isEmpty else { return }
         do { try requireClosedEditors(for: files.map(\.path), remote: remote, action: "deleting") }
         catch { self.error = error.localizedDescription; return }
-        let permanent = remote && !localOnly
+        let permanent = permanently || (remote && !localOnly)
         let detail = files.map(\.name).joined(separator: "\n") + (permanent ? "\n\nSelected folders and all their contents will be permanently removed. Symbolic links are removed without following them." : "\n\nItems will be moved to Trash.")
-        guard confirm(permanent ? "Remove Remote Items?" : "Move to Trash?", detail, action: permanent ? "Remove" : "Move to Trash") else { return }
-        if permanent {
+        let title = permanently ? "Delete Permanently?" : (permanent ? "Remove Remote Items?" : "Move to Trash?")
+        guard confirm(title, detail, action: permanently ? "Delete Permanently" : (permanent ? "Remove" : "Move to Trash")) else { return }
+        if permanently {
+            do { try requireClosedEditors(for: files.map(\.path), remote: remote, action: "deleting") }
+            catch { self.error = error.localizedDescription; return }
+            run("Deleting…", refreshAfter: true) { client in
+                for file in files { try client.removeTree(file.path, confirmed: file) }
+            }
+        } else if permanent {
             guard !removing, !disconnected else { return }
             let channel = client.independentChannel()
             removalClient = channel

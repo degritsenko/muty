@@ -134,7 +134,18 @@ struct TerminalWorkspace<Pane: View>: View {
 
     private func emptyPaneActions(_ group: AppModel.TabGroup, index: Int) -> some View {
         VStack(spacing: 10) {
-            sessionMenu(group, index: index) { Text("Open or Move Session") }
+            Button("Open Saved Session…") {
+                sessionQuery = ""
+                sessionPickerIndex = index
+            }
+            Menu("Move Open Tab Here") {
+                ForEach(model.tabs.filter { !group.tabs.contains($0.id) }) { connection in
+                    Button(connection.tabName ?? connection.profile.name) {
+                        model.moveTab(connection.id, to: index)
+                    }
+                }
+            }
+            .disabled(!model.tabs.contains { !group.tabs.contains($0.id) })
             Button("New Local Shell") {
                 model.focusGroup(index)
                 var profile = SessionProfile()
@@ -233,6 +244,27 @@ struct TerminalWorkspace<Pane: View>: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .padding(.trailing, 8)
                 .help("Open or Move Session")
+            }
+            if split {
+                Button {
+                    model.split("none")
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .help("Single Pane — Merge All Tabs")
+                .accessibilityLabel("Single Pane")
+                .padding(.trailing, 8)
+            } else if !group.tabs.isEmpty {
+                Menu {
+                    Button("Split Right") { model.split("right") }
+                    Button("Split Down") { model.split("bottom") }
+                } label: {
+                    Label("Split", systemImage: "rectangle.split.2x1").labelStyle(.iconOnly)
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .help("Split")
+                .padding(.trailing, 8)
             }
         }
         .background(.bar)

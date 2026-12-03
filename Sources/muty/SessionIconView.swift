@@ -69,7 +69,7 @@ struct SessionProfileIcon: View {
     let profile: SessionProfile
     var body: some View {
         CatalogIconView(icon: profile.icon, fallback: profile.connectionType.icon,
-            color: profile.color == nil && profile.connectionType == .ssh ? .cyan : sessionColor(profile.color))
+            color: profile.color == nil ? .cyan : sessionColor(profile.color))
     }
 }
 

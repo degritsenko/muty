@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct ProfileEditor: View {
     @Environment(\.dismiss) private var dismiss
@@ -21,6 +22,40 @@ struct ProfileEditor: View {
         if draft.original == nil && initial.folder == nil { initial.folder = model.selectedFolder }
         _profile = State(initialValue: initial)
         _port = State(initialValue: String(initial.port))
+    }
+
+    private func startingFolder(_ label: String, path: Binding<String?>) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            HStack {
+                TextField(label, text: Binding(
+                    get: { path.wrappedValue == "~" ? "~/" : path.wrappedValue ?? "~/" },
+                    set: { path.wrappedValue = $0 }
+                ), prompt: Text("~/"))
+                Button("Choose…") {
+                    let panel = NSOpenPanel()
+                    panel.title = label
+                    panel.prompt = "Choose"
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    panel.allowsMultipleSelection = false
+                    let value = (path.wrappedValue ?? "~/").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let expanded = (value as NSString).expandingTildeInPath
+                    var isDirectory: ObjCBool = false
+                    if expanded.hasPrefix("/"),
+                       FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory),
+                       isDirectory.boolValue {
+                        panel.directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
+                    } else {
+                        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+                    }
+                    if panel.runModal() == .OK, let url = panel.url {
+                        path.wrappedValue = url.path
+                    }
+                }
+                .accessibilityLabel("Choose " + label.lowercased())
+            }
+        }
     }
 
     private func selectDefaultKey() {
@@ -118,9 +153,12 @@ struct ProfileEditor: View {
                     }.toggleStyle(.checkbox).controlSize(.regular)
                 }
                 if profile.connectionType == .files {
-                    TextField("Left starting folder", text: Binding(get: { profile.filesLeftPath ?? "" }, set: { profile.filesLeftPath = $0.isEmpty ? nil : $0 }))
-                    TextField("Right starting folder", text: Binding(get: { profile.filesRightPath ?? "" }, set: { profile.filesRightPath = $0.isEmpty ? nil : $0 }))
-                    Text("Leave blank to start in Home.").font(.caption).foregroundStyle(.secondary)
+                    startingFolder("Left starting folder", path: $profile.filesLeftPath)
+                    startingFolder("Right starting folder", path: $profile.filesRightPath)
+                    Text("~/ is your home folder. These paths are used when no folder has been saved for the pane.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Show hidden files", isOn: Binding(get: { profile.filesShowHidden ?? true }, set: { profile.filesShowHidden = $0 }))
+                        .toggleStyle(.checkbox)
                 }
                 if profile.connectionType == .localShell {
                     Text("Starts your default login shell in your home directory.").font(.caption).foregroundStyle(.secondary)
