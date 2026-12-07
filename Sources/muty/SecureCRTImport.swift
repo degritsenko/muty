@@ -208,6 +208,7 @@ extension AppModel {
         accessory.addSubview(label); accessory.addSubview(passphraseField); accessory.addSubview(hint)
         panel.accessoryView = accessory; panel.isAccessoryViewDisclosed = true
         defer { passphraseField.stringValue = "" }
+        panel.animationBehavior = .none
         guard panel.runModal() == .OK, let file = panel.url else { return }
         let passphrase = passphraseField.stringValue
         operationStatus = "Reading SecureCRT backup…"

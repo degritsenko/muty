@@ -19,15 +19,15 @@ struct SFTPBrowserView: View {
                 }.font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
             }
             GeometryReader { geometry in
-                ScrollView(.horizontal) {
-                    HSplitView {
-                        SFTPFilePane(browser: browser, queue: browser.transferQueue, remote: false, title: browser.leftTitle, visible: visible)
-                            .background(SFTPDividerCursor(enabled: visible, startsCentered: browser.localOnly))
-                        SFTPFilePane(browser: browser, queue: browser.transferQueue, remote: true, title: browser.localOnly ? browser.rightTitle : "Remote · " + endpoint, visible: visible)
+                    ScrollView(.horizontal) {
+                        HSplitView {
+                            SFTPFilePane(browser: browser, queue: browser.transferQueue, remote: false, title: browser.leftTitle, visible: visible)
+                                .background(SFTPDividerCursor(enabled: visible, startsCentered: browser.localOnly))
+                            SFTPFilePane(browser: browser, queue: browser.transferQueue, remote: true, title: browser.localOnly ? browser.rightTitle : "Remote · " + endpoint, visible: visible)
+                        }
+                        .frame(width: max(640, geometry.size.width), height: geometry.size.height)
                     }
-                    .frame(width: max(640, geometry.size.width), height: geometry.size.height)
                 }
-            }
             SFTPTransfersView(queue: browser.transferQueue, browser: browser)
             if browser.disconnected || (!browser.transferQueue.running && visibleOperationID == browser.operationID && browser.silentOperationID != browser.operationID) {
             Divider()
@@ -104,6 +104,7 @@ struct SFTPBrowserView: View {
 
 private struct SFTPBookmarksMenu: View {
     @ObservedObject var browser: SFTPBrowserModel
+    let remote: Bool
     @ObservedObject private var bookmarks = SFTPBookmarks.shared
 
     private var destinationBookmarks: [SFTPBookmark] {
@@ -115,11 +116,24 @@ private struct SFTPBookmarksMenu: View {
 
     var body: some View {
         Menu("Bookmarks", systemImage: "bookmark") {
-            Button("Add Current Directories…") { browser.promptForBookmark() }
+            Button(browser.localOnly ? "Add Current Folder…" : "Add Current Directories…") {
+                browser.promptForBookmark(remote: remote)
+            }
             if !destinationBookmarks.isEmpty {
                 Divider()
                 ForEach(destinationBookmarks) { bookmark in
-                    Button(bookmark.name) { browser.openBookmark(bookmark) }
+                    if browser.localOnly, bookmark.directoryPath == nil, bookmark.localPath != bookmark.remotePath {
+                        Menu(bookmark.name) {
+                            Button("Left · " + bookmark.localPath) {
+                                browser.openBookmark(bookmark, remote: remote, directoryPath: bookmark.localPath)
+                            }
+                            Button("Right · " + bookmark.remotePath) {
+                                browser.openBookmark(bookmark, remote: remote, directoryPath: bookmark.remotePath)
+                            }
+                        }
+                    } else {
+                        Button(bookmark.name) { browser.openBookmark(bookmark, remote: remote) }
+                    }
                 }
                 Menu("Remove Bookmark") {
                     ForEach(destinationBookmarks) { bookmark in
@@ -179,6 +193,7 @@ private struct SFTPFilePane: View {
     @ViewState private var typeSearch = ""
     @ViewState private var lastTypedAt: TimeInterval = 0
     @ViewState private var focusTarget: String?
+    @ViewState private var directoryFocusRequest: String?
     @ViewState private var focusRequest: UUID?
 
     private func updateFiles(_ source: [BrowserFile]) {
@@ -318,8 +333,8 @@ private struct SFTPFilePane: View {
                     .help("Move selected items to the other pane (F6, or Fn+F6)")
                     .disabled(!canMoveToOtherPane)
                 }
-                if remote && browser.bookmarkDestination != nil {
-                    SFTPBookmarksMenu(browser: browser)
+                if (remote || browser.localOnly) && browser.bookmarkDestination != nil {
+                    SFTPBookmarksMenu(browser: browser, remote: remote)
                 }
             }
             HStack(spacing: 6) {
@@ -422,7 +437,8 @@ private struct SFTPFilePane: View {
                 fileTableIdentifier: tableIdentifier,
                 copy: { browser.copyFiles(selectedFiles, remote: remote, cut: false) },
                 cut: { browser.copyFiles(selectedFiles, remote: remote, cut: true) },
-                paste: { browser.pasteFiles(remote: remote) }))
+                paste: { browser.pasteFiles(remote: remote) },
+                properties: remote || browser.localOnly ? openSelectedProperties : nil))
             .contextMenu(forSelectionType: String.self) { selected in
                 if creationID == nil {
                     let ids = selected.intersection(Set(files.map(\.id)))
@@ -522,9 +538,15 @@ private struct SFTPFilePane: View {
             if focused { browser.activePaneRemote = remote; returnFocusAfterCreation = false }
         }
         .onChange(of: browser.paneFocusRequest) { _, _ in
-            guard browser.activePaneRemote == remote else { return }
+            guard visible, browser.activePaneRemote == remote else { return }
             filterFocused = false
             focusTarget = nil
+            if creationID == nil, !navigationUnavailable,
+               !rows.contains(where: { selection.wrappedValue.contains($0.id) }),
+               let first = rows.first {
+                selection.wrappedValue = [first.id]
+                focusTarget = first.id
+            }
             focusRequest = UUID()
         }
         .onChange(of: browser.filterFocusRequest) { _, _ in
@@ -540,7 +562,7 @@ private struct SFTPFilePane: View {
             }
         }
         .onChange(of: browser.activePaneRemote) { _, active in
-            if active != remote { returnFocusAfterCreation = false }
+            if active != remote { returnFocusAfterCreation = false; directoryFocusRequest = nil }
         }
         .onChange(of: visible) { _, value in
             if !value { returnFocusAfterCreation = false }
@@ -548,13 +570,32 @@ private struct SFTPFilePane: View {
         .onChange(of: browser.disconnected) { _, value in
             if value && remote { clearCreation() }
         }
+        .transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
         .onDrop(of: remote ? [UTType.fileURL.identifier] : [Self.dragType], isTargeted: nil, perform: drop)
         .controlSize(.small)
         .onReceive(remote ? browser.$remoteFiles : browser.$localFiles) { updateFiles($0) }
         .onChange(of: browser.showHidden) { _, _ in updateFiles(remote ? browser.remoteFiles : browser.localFiles) }
         .onChange(of: sortOrder) { _, _ in updateFiles(remote ? browser.remoteFiles : browser.localFiles) }
-        .onAppear { path = directory }
-        .onChange(of: directory) { _, value in path = value; clearCreation(); revealedCreatedPath = nil }
+        .onAppear {
+            path = directory
+            guard visible, browser.activePaneRemote == remote else { return }
+            directoryFocusRequest = directory
+            DispatchQueue.main.async { restoreDirectoryFocus() }
+        }
+        .onChange(of: directory) { _, value in
+            path = value
+            clearCreation()
+            revealedCreatedPath = nil
+            guard visible, browser.activePaneRemote == remote, !filterFocused else { return }
+            directoryFocusRequest = value
+            DispatchQueue.main.async { restoreDirectoryFocus() }
+        }
+        .onChange(of: navigationUnavailable) { _, unavailable in
+            if !unavailable { restoreDirectoryFocus() }
+        }
         .task(id: browser.localOnly ? directory : "") {
             let current = directory
             guard browser.localOnly, !current.isEmpty else { isSMBVolume = false; return }
@@ -576,7 +617,7 @@ private struct SFTPFilePane: View {
             guard browser.localOnly, visible, !watchedPath.isEmpty else { return }
             await watchDirectory(watchedPath)
         }
-        .sheet(isPresented: $propertiesPrompt) { propertiesSheet }
+        .sheetWithoutAnimation(isPresented: $propertiesPrompt) { propertiesSheet }
 
     }
 
@@ -709,6 +750,19 @@ private struct SFTPFilePane: View {
         }
     }
 
+    private func restoreDirectoryFocus() {
+        guard directoryFocusRequest == directory, visible, browser.activePaneRemote == remote,
+              !navigationUnavailable, !filterFocused, creationID == nil else { return }
+        directoryFocusRequest = nil
+        updateFiles(remote ? browser.remoteFiles : browser.localFiles)
+        let target = rows.first(where: { selection.wrappedValue.contains($0.id) })
+            ?? (directory == "/" ? rows.first : parentEntry)
+            ?? rows.first
+        selection.wrappedValue = Set(target.map { [$0.id] } ?? [])
+        focusTarget = target?.id
+        focusRequest = UUID()
+    }
+
     private func navigate(_ value: String) { if remote { browser.navigateRemote(value) } else { browser.navigateLocal(value) } }
     private func home() { if remote { browser.goRemoteHome() } else { browser.localHome() } }
     private func newItem(file: Bool) {
@@ -830,15 +884,14 @@ private struct SFTPFilePane: View {
             browser.removeSelection(remote: remote, permanently: browser.localOnly && isSMBVolume)
             return .handled
         }
-        if modifiers == .command && press.characters.lowercased() == "i" {
-            guard remote || browser.localOnly else { return .ignored }
-            guard !unavailable, selectedFiles.count == 1,
-                  let file = files.first(where: { selectedFiles.contains($0.id) }) else { return .handled }
-            browser.activePaneRemote = remote
-            showProperties(file)
-            return .handled
-        }
         return handleTypeSearch(press)
+    }
+
+    private func openSelectedProperties() {
+        guard !unavailable, selectedFiles.count == 1,
+              let file = files.first(where: { selectedFiles.contains($0.id) }) else { return }
+        browser.activePaneRemote = remote
+        showProperties(file)
     }
 
     private func handleTypeSearch(_ press: KeyPress) -> KeyPress.Result {

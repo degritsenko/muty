@@ -363,6 +363,7 @@ struct SendStringButtonBar: View {
             Button("Cancel", role: .cancel) {}
             Button("Save") { perform { selectedSet = try store.saveSet(name: setName, id: setToRename) } }
         }
+        .withoutPresentationAnimation(when: editingSet)
         .contextMenu { Button("New Button…") { edit(nil) }.disabled(store.loadError != nil) }
     }
     private func followFolder() {

@@ -7,6 +7,7 @@ extension AppModel {
         panel.title = restoringBackup ? "Restore Backup" : "Import Configuration"
         panel.prompt = restoringBackup ? "Open Backup" : "Import"
         panel.message = restoringBackup ? "Choose a muty backup. You can review sessions and passwords before restoring." : "Choose a muty configuration file."
+        panel.animationBehavior = .none
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
             do {

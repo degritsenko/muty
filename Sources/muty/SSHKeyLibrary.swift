@@ -8,6 +8,7 @@ struct SSHKeyRecord: Codable, Identifiable, Equatable, Sendable {
     var path: String
     var imported: Bool
     var fingerprint: String
+    var passphraseID: UUID?
     var pendingDeletion: Bool?
 }
 
@@ -36,10 +37,11 @@ final class SSHKeyLibrary: ObservableObject {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue,
               FileManager.default.isReadableFile(atPath: path) else { throw MutyError("SSH key file is unavailable. Download cloud files locally or select another file.") }
+        try Self.validateConnectionKey(URL(fileURLWithPath: path))
         return path
     }
 
-    static func validateConnectionKey(_ file: URL) throws {
+    nonisolated static func validateConnectionKey(_ file: URL) throws {
         let path = file.resolvingSymlinksInPath().path
         let attributes = try FileManager.default.attributesOfItem(atPath: path)
         guard attributes[.type] as? FileAttributeType == .typeRegular,
@@ -47,7 +49,9 @@ final class SSHKeyLibrary: ObservableObject {
             throw MutyError("Choose a readable private-key file.")
         }
         guard let mode = attributes[.posixPermissions] as? NSNumber, mode.intValue & 0o077 == 0 else {
-            throw MutyError("Private-key permissions are too open. Set permissions to 600 (owner read/write only), then select the key again.")
+            let permissions = (attributes[.posixPermissions] as? NSNumber).map { String(format: "%04o", $0.intValue) } ?? "unknown"
+            throw MutyError("SSH private-key permissions are too open (" + permissions + "): " + path
+                            + "\nRun in Terminal:\nchmod 600 " + SSHNetworking.quote(path))
         }
     }
 
@@ -64,10 +68,95 @@ final class SSHKeyLibrary: ObservableObject {
         busy = true
         defer { busy = false }
         let directory = self.directory
-        let key = try await Task.detached(priority: .userInitiated) {
+        var key = try await Task.detached(priority: .userInitiated) {
             try Self.prepareKey(file: file, copy: copy, directory: directory)
         }.value
-        return try register(key)
+        let prepared = key
+        var registered = false
+        defer {
+            if !registered, prepared.imported {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(prepared.id.uuidString))
+            }
+        }
+        try Task.checkCancellation()
+        var passphrase = try await verifyKey(prepared)
+        defer { passphrase = nil }
+        if let passphrase {
+            try VaultStore.shared.ensureAvailable()
+            let secretID = UUID()
+            try VaultStore.shared.write(id: secretID, password: passphrase)
+            key.passphraseID = secretID
+        }
+        do {
+            let result = try register(key)
+            registered = true
+            return result
+        } catch {
+            if let secretID = key.passphraseID { try VaultStore.shared.delete(id: secretID) }
+            throw error
+        }
+    }
+
+    private func verifyKey(_ key: SSHKeyRecord) async throws -> String? {
+        let file = key.imported ? directory.appendingPathComponent(key.id.uuidString) : URL(fileURLWithPath: key.path)
+        let helper = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("muty-askpass")
+        guard let helper, FileManager.default.isExecutableFile(atPath: helper.path) else {
+            throw MutyError("ASKPASS helper is missing.")
+        }
+        let broker = AskpassBroker()
+        let auth = try broker.start(connectionID: UUID(), profileID: key.id)
+        defer { broker.stop() }
+        broker.useSavedPassword = false
+        var saved: String?
+        defer { saved = nil }
+        var cancelled = false
+        broker.interactivePrompt = { _, _, _, _ in
+            let panel = NativeSSHPasswordPanel(endpoint: key.name, prompt: "Passphrase:",
+                                              canSave: true, replaceSaved: false, passphrase: true)
+            defer { panel.clearSecrets() }
+            guard panel.run() == .OK, let (secret, remember) = panel.result else {
+                cancelled = true
+                return nil
+            }
+            saved = remember ? secret : nil
+            return secret
+        }
+        var environment = ProcessInfo.processInfo.environment
+        for name in Array(environment.keys) where name.hasPrefix("MUTY_ASKPASS_") || name.hasPrefix("SSH_ASKPASS") {
+            environment.removeValue(forKey: name)
+        }
+        environment.merge(auth) { _, new in new }
+        environment["SSH_ASKPASS"] = helper.path
+        environment["SSH_ASKPASS_REQUIRE"] = "force"
+        environment["DISPLAY"] = "muty:0"
+        environment["LC_ALL"] = "C"
+        let worker = Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
+            process.arguments = ["-y", "-f", file.path]
+            process.environment = environment
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            let deadline = Date().addingTimeInterval(180)
+            while process.isRunning && Date() < deadline && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        }
+        let success = try await withTaskCancellationHandler {
+            let result = try await worker.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: {
+            worker.cancel()
+        }
+        if cancelled { throw CancellationError() }
+        guard success else { throw MutyError("Cannot unlock the SSH key. Check its passphrase and add it again.") }
+        return saved
     }
 
     private func register(_ key: SSHKeyRecord) throws -> SSHKeyRecord {
@@ -80,6 +169,7 @@ final class SSHKeyLibrary: ObservableObject {
     }
 
     nonisolated private static func prepareKey(file: URL, copy: Bool, directory: URL) throws -> SSHKeyRecord {
+        if !copy { try validateConnectionKey(file) }
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
         guard let size = attributes[.size] as? NSNumber, size.intValue <= 1_048_576,
               attributes[.type] as? FileAttributeType == .typeRegular else {
@@ -116,6 +206,24 @@ final class SSHKeyLibrary: ObservableObject {
         return key
     }
 
+    func savePassphrase(_ secret: String, for id: UUID) throws {
+        guard !busy, let index = keys.firstIndex(where: { $0.id == id && $0.pendingDeletion != true }) else {
+            throw MutyError("SSH key is unavailable or the key library is busy.")
+        }
+        try VaultStore.shared.ensureAvailable()
+        let secretID = keys[index].passphraseID ?? UUID()
+        try VaultStore.shared.write(id: secretID, password: secret)
+        if keys[index].passphraseID == nil {
+            var updated = keys
+            updated[index].passphraseID = secretID
+            do { try save(updated) }
+            catch {
+                try VaultStore.shared.delete(id: secretID)
+                throw error
+            }
+        }
+    }
+
     func rename(_ key: SSHKeyRecord, to name: String) throws {
         guard !busy else { throw MutyError("Key import is in progress.") }
         let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -129,16 +237,19 @@ final class SSHKeyLibrary: ObservableObject {
     func remove(_ key: SSHKeyRecord) throws {
         guard !busy else { throw MutyError("Key import is in progress.") }
         guard let current = keys.first(where: { $0.id == key.id }) else { return }
-        // Keep a durable catalog entry until its managed file is actually removed.
-        // Failure or interruption leaves a visible entry that Remove can retry.
+        if current.passphraseID != nil { try VaultStore.shared.ensureAvailable() }
+        // Keep a retryable record until file and secret cleanup both finish.
+        var pending = keys
+        if let index = pending.firstIndex(where: { $0.id == current.id }) {
+            pending[index].pendingDeletion = true
+        }
+        try save(pending)
         if current.imported {
-            var pending = keys
-            if let index = pending.firstIndex(where: { $0.id == current.id }) {
-                pending[index].pendingDeletion = true
-            }
-            try save(pending)
             let file = directory.appendingPathComponent(current.id.uuidString)
             if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+        }
+        if let secretID = current.passphraseID {
+            try VaultStore.shared.delete(id: secretID)
         }
         try save(keys.filter { $0.id != current.id })
     }

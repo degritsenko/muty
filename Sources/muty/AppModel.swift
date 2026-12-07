@@ -88,8 +88,6 @@ final class AppModel: ObservableObject {
     private static func paneCount(for mode: String) -> Int? {
         switch mode {
         case "right", "bottom": return 2
-        case "three", "three-left": return 3
-        case "four": return 4
         default: return nil
         }
     }
@@ -102,16 +100,6 @@ final class AppModel: ObservableObject {
             let ids = tabs.map(\.id)
             let current = selectedTab ?? ids.first
             groups = [.init(tabs: ids, selected: current)]
-        }
-        if groups.count > count {
-            let destination = min(activeSplitIndex, count - 1)
-            for group in groups.dropFirst(count) { groups[destination].tabs += group.tabs }
-            if let selectedTab, groups[destination].tabs.contains(selectedTab) {
-                groups[destination].selected = selectedTab
-            } else if groups[destination].selected == nil {
-                groups[destination].selected = groups[destination].tabs.first
-            }
-            groups = Array(groups.prefix(count))
         }
         while groups.count < count { groups.append(.init()) }
         if let secondary, let source = groups.firstIndex(where: { $0.tabs.contains(secondary) }), source != 1 {
@@ -212,6 +200,18 @@ final class AppModel: ObservableObject {
             guard let path = profile.identityFile, !path.isEmpty else { throw MutyError("Choose an SSH identity file.") }
             try SSHKeyLibrary.validateConnectionKey(URL(fileURLWithPath: NSString(string: path).expandingTildeInPath))
         }
+    }
+
+    func usePasswordForSessions(usingKey id: UUID) throws {
+        guard !readOnly else { throw MutyError("Profiles are read-only.") }
+        var updated = profiles
+        for index in updated.indices where updated[index].authentication.supportsKey && updated[index].keyID == id {
+            updated[index].authentication = .password
+            updated[index].keyID = nil
+            updated[index].identityFile = nil
+        }
+        try saveCatalog(updated, folders: emptyFolders)
+        profiles = updated
     }
     @Published var newFolderPrompt = false
     @Published var bulkEditing: BulkEditRequest?
@@ -328,7 +328,7 @@ final class AppModel: ObservableObject {
                         let tab = SSHConnection(profile: profile, manual: false, temporary: temporary,
                                                 credentials: passwordStore, deferredStart: !(temporary && profile.connectionType == .localShell),
                                                 transferQueueID: saved.filesStateID ?? UUID())
-                        tab.restoreSFTPOnReady = saved.showingSFTP == true && (profile.connectionType == .files || (profile.connectionType == .ssh && profile.sftpEnabled && !profile.tunnelOnly))
+                        tab.restoreSFTPOnReady = saved.showingSFTP == true && (profile.connectionType == .files || (profile.connectionType.usesSSH && profile.sftpEnabled && !profile.tunnelOnly))
                         tab.showingSFTP = tab.restoreSFTPOnReady
                         tab.tabName = saved.name
                         tab.buttonBarSelection = saved.buttonBarSelection
@@ -458,7 +458,7 @@ final class AppModel: ObservableObject {
         var updated = profiles
         var authenticationIDs = Set<UUID>()
         for index in updated.indices where ids.contains(updated[index].id) {
-            if updated[index].connectionType == .ssh {
+            if updated[index].connectionType.usesSSH {
                 if let sshEnabled { updated[index].sshEnabled = sshEnabled }
                 if let sftpEnabled { updated[index].sftpEnabled = sftpEnabled }
                 if user != nil { updated[index].credentialID = nil }
@@ -628,7 +628,7 @@ final class AppModel: ObservableObject {
         progress?("Exporting \(configuration.folders.count) folders and Button Bar.")
         await Task.yield()
         var passwords: [BackupPassword] = []
-        let saved = snapshot.filter { $0.connectionType == .ssh && $0.authentication.supportsPassword && $0.credentialID == nil && $0.savePassword }
+        let saved = snapshot.filter { $0.connectionType.usesSSH && $0.authentication.supportsPassword && $0.credentialID == nil && $0.savePassword }
         for (index, profile) in saved.enumerated() {
             try Task.checkCancellation()
             backupProgress = "Reading password \(index + 1) of \(saved.count): \(profile.name)"
@@ -742,7 +742,7 @@ final class AppModel: ObservableObject {
                 guard let secret = backup.restoredPasswords[entry.id] else { continue }
                 try VaultStore.validatePassword(secret)
                 guard let index = updated.firstIndex(where: { $0.id == entry.id }) ?? updated.firstIndex(where: { $0.name == entry.name && $0.folder == SessionProfile.canonicalFolder(entry.folder) }),
-                      updated[index].connectionType == .ssh, updated[index].authentication.supportsPassword,
+                      updated[index].connectionType.usesSSH, updated[index].authentication.supportsPassword,
                       (updated[index].credentialID == nil || (linkExistingCredentials && replacePasswords)), updated[index].host == entry.host,
                       updated[index].user == entry.user, updated[index].port == entry.port else {
                     throw MutyError("Cannot restore password for " + entry.name + ": destination or authentication differs.")
@@ -1267,7 +1267,7 @@ final class AppModel: ObservableObject {
 
     func effectiveProfile(_ value: SessionProfile) throws -> SessionProfile {
         var profile = value
-        if profile.connectionType == .ssh && profile.authentication.supportsPassword {
+        if profile.connectionType.usesSSH && profile.authentication.supportsPassword {
             if let id = profile.credentialID {
                 try vault.ensureAvailable()
                 let credential = try vault.credential(id)
@@ -1335,6 +1335,10 @@ final class AppModel: ObservableObject {
     }
 
     private func configurePasswordSaving(_ connection: SSHConnection) {
+        connection.onSaveKeyPassphrase = { [weak self] id, secret in
+            guard let self else { throw MutyError("Key library is unavailable.") }
+            try self.keyLibrary.savePassphrase(secret, for: id)
+        }
         connection.onLogError = { [weak self] message in self?.reportCleanupError(message) }
         connection.onTerminalOutput = { [weak self, weak connection] in
             guard let self, let connection else { return }
@@ -1366,7 +1370,8 @@ final class AppModel: ObservableObject {
         let profile: SessionProfile
         do { profile = try effectiveProfile(value) }
         catch { errorMessage = error.localizedDescription; return }
-        let connection = SSHConnection(profile: profile, manual: manual, temporary: temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword)
+        let connection = SSHConnection(profile: profile, manual: manual, temporary: temporary, credentials: passwordStore,
+                                       ignoreSavedPassword: promptForPassword)
         if temporary, profile.connectionType == .localShell, profile.buttonBarSet == nil,
            let selection = UserDefaults.standard.string(forKey: Self.localShellButtonBarKey) {
             connection.buttonBarSelection = UUID(uuidString: selection).map(ButtonBarSelection.named) ?? .defaultSet
@@ -1443,6 +1448,7 @@ final class AppModel: ObservableObject {
         }
         guard tabs.contains(where: { $0.id == connection.id }) else { return }
         let tunnelOverrides = destinationChanged ? [:] : connection.tunnelStartOverrides(for: latest.forwards)
+        // Retain this tab's authenticated transport before releasing its old owner.
         afterDisconnect(connection) { [self] in
             let replacement = SSHConnection(profile: latest, manual: manual || connection.manual, temporary: connection.temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword || connection.ignoreSavedPassword, transferQueueID: destinationChanged ? UUID() : connection.transferQueueID)
             replacement.initialTunnelStartOverrides = tunnelOverrides
@@ -1451,28 +1457,29 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func afterDisconnect(_ connection: SSHConnection, action: @escaping () -> Void) {
+    private func afterDisconnect(_ connection: SSHConnection, onCancel: @escaping () -> Void = {}, action: @escaping () -> Void) {
         reconnectingTabs.insert(connection.id)
         connection.disconnect()
         if connection.disconnectFinished {
             reconnectingTabs.remove(connection.id)
+            guard tabs.contains(where: { $0.id == connection.id }) else { onCancel(); return }
             action()
             return
         }
         Task {
             defer { reconnectingTabs.remove(connection.id) }
             await connection.waitForDisconnect()
-            guard reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else { return }
+            guard reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else { onCancel(); return }
             action()
         }
     }
 
     private func replaceTab(_ connection: SSHConnection, with replacement: SSHConnection) {
-        guard let index = tabs.firstIndex(where: { $0.id == connection.id }) else { return }
+        guard let index = tabs.firstIndex(where: { $0.id == connection.id }) else { replacement.disconnect(); return }
         replacement.tabName = connection.tabName
         replacement.buttonBarSelection = connection.buttonBarSelection
         replacement.restoreSFTPOnReady = (connection.restoreSFTPOnReady || connection.showingSFTP)
-            && (replacement.profile.connectionType == .files || (replacement.profile.connectionType == .ssh && replacement.profile.sftpEnabled && !replacement.profile.tunnelOnly))
+            && (replacement.profile.connectionType == .files || (replacement.profile.connectionType.usesSSH && replacement.profile.sftpEnabled && !replacement.profile.tunnelOnly))
             && replacement.profile.sameDestination(as: connection.profile)
         replacement.showingSFTP = replacement.restoreSFTPOnReady
         if let group = splitGroups.firstIndex(where: { $0.tabs.contains(connection.id) }),
@@ -1492,7 +1499,7 @@ final class AppModel: ObservableObject {
               request.profiles.allSatisfy({ profiles.contains($0) }) else {
             throw MutyError("Sessions changed. Close and reopen Bulk Edit.")
         }
-        let affected = request.profiles.filter { $0.connectionType == .ssh }
+        let affected = request.profiles.filter { $0.connectionType.usesSSH }
         guard !affected.isEmpty else { throw MutyError("No SSH sessions selected.") }
         let ids = Set(affected.map(\.id))
         var secrets: [UUID: String] = [:]
@@ -1611,7 +1618,7 @@ final class AppModel: ObservableObject {
         do {
             if !vault.needsSetup { try preparePasswordStorage() }
             // Read all originals before any deletion so a denied password storage request changes nothing.
-            for profile in affected where profile.connectionType == .ssh {
+            for profile in affected where profile.connectionType.usesSSH {
                 originals.append((profile, try passwordStore.read(id: profile.id)))
             }
             do {
@@ -1703,6 +1710,6 @@ final class AppModel: ObservableObject {
     func confirm(_ title: String, text: String, action: String = "Continue", cancel: String = "Cancel") -> Bool {
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = text
         alert.addButton(withTitle: action); alert.addButton(withTitle: cancel)
-        return alert.runModal() == .alertFirstButtonReturn
+        return alert.runWithoutAnimation() == .alertFirstButtonReturn
     }
 }

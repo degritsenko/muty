@@ -130,7 +130,7 @@ enum BackupArchive {
         for session in configuration.sessions {
             if let id = session.credentialID {
                 guard let credential = credentialsByID[id],
-                      session.authentication.supportsPassword, session.connectionType == .ssh,
+                      session.authentication.supportsPassword, session.connectionType.usesSSH,
                       session.user == credential.username else { throw MutyError("Missing or incompatible shared credential in backup.") }
             }
         }
@@ -138,7 +138,7 @@ enum BackupArchive {
         let sessionsByID = Dictionary(uniqueKeysWithValues: configuration.sessions.map { ($0.id, $0) })
         for entry in backup.passwords {
             guard let session = sessionsByID[entry.sessionID],
-                  session.connectionType == .ssh, session.authentication.supportsPassword, session.credentialID == nil,
+                  session.connectionType.usesSSH, session.authentication.supportsPassword, session.credentialID == nil,
                   !entry.password.isEmpty, entry.password.utf8.count <= 1023,
                   !entry.password.contains("\n"), !entry.password.contains("\r"), !entry.password.contains("\0") else {
                 throw MutyError("Invalid backup password record.")

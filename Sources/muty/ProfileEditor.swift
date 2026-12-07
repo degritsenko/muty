@@ -49,6 +49,7 @@ struct ProfileEditor: View {
                     } else {
                         panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
                     }
+                    panel.animationBehavior = .none
                     if panel.runModal() == .OK, let url = panel.url {
                         path.wrappedValue = url.path
                     }
@@ -198,7 +199,7 @@ struct ProfileEditor: View {
                 if page == "Port Forwarding" && profile.connectionType == .ssh {
                     ForwardingSettingsView(profile: $profile)
                 } else {
-                    if page == "General" || profile.connectionType != .ssh {
+                    if page == "General" || !profile.connectionType.usesSSH {
                         generalSettings
                     } else {
                         ScrollView {
@@ -327,7 +328,7 @@ struct ProfileEditor: View {
                 Button("Save") {
                     do {
                         var updated = profile
-                        if updated.connectionType == .ssh {
+                        if updated.connectionType.usesSSH {
                             guard let number = Int(port) else { page = "SSH"; throw MutyError("Enter a valid port.") }
                             updated.port = number
                         }
@@ -335,7 +336,7 @@ struct ProfileEditor: View {
                         if !updated.authentication.supportsPassword || changed { updated.savePassword = false }
                         if !updated.authentication.supportsPassword { updated.credentialID = nil }
                         if !updated.authentication.supportsKey { updated.keyID = nil; updated.identityFile = nil }
-                        if updated.connectionType == .ssh, updated.authentication.supportsKey {
+                        if updated.connectionType.usesSSH, updated.authentication.supportsKey {
                             do { try model.validateSSHKeySelection(updated) }
                             catch { page = "SSH"; throw error }
                         }
@@ -351,7 +352,11 @@ struct ProfileEditor: View {
                 }.keyboardShortcut(.defaultAction)
             }
         }.padding(22).frame(minWidth: 760, idealWidth: 820, minHeight: 440, idealHeight: 530)
-        .onChange(of: profile.connectionType) { _, _ in page = "General"; error = nil; profile.savePassword = false }
+        .onChange(of: profile.connectionType) { previous, current in
+            page = "General"; error = nil
+            if previous != .ssh && current == .ssh { profile.sshEnabled = true }
+            if !previous.usesSSH || !current.usesSSH { profile.savePassword = false }
+        }
         .onAppear { selectDefaultKey() }
         .onChange(of: profile.authentication) { _, _ in error = nil; selectDefaultKey() }
     }

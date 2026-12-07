@@ -46,6 +46,11 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
     var localIdentity: LocalFileIdentity? = nil
     var ownerName: String? = nil
     var groupName: String? = nil
+    var permissions: UInt32? = nil
+    var owner: UInt32? = nil
+    var group: UInt32? = nil
+    var linkCount: UInt64? = nil
+    var listingDate: String? = nil
     var sortSize: UInt64 { size ?? 0 }
     var sortModified: Date { modified ?? .distantPast }
     static func validName(_ name: String) -> Bool {
@@ -512,7 +517,7 @@ final class SFTPClient: @unchecked Sendable {
         return listing.files
     }
 
-    func listForBrowser(_ path: String) throws -> (files: [BrowserFile], skipped: Int) {
+    func listForBrowser(_ path: String, includeDotEntries: Bool = false, waitForClose: Bool = true) throws -> (files: [BrowserFile], skipped: Int) {
         if localFilesystem {
             let files = try FileManager.default.contentsOfDirectory(atPath: path).map { name in
                 try checkCancellation()
@@ -524,7 +529,18 @@ final class SFTPClient: @unchecked Sendable {
         }
         try checkCancellation()
         let directory = try handle(11) { $0.string(path) }
-        defer { try? close(directory) }
+        let directoryProcess = process
+        defer {
+            if waitForClose {
+                try? close(directory)
+            } else {
+                queue.async { [self] in
+                    guard initiated, process === directoryProcess else { return }
+                    do { try close(directory) }
+                    catch { disconnectProcess() }
+                }
+            }
+        }
         var files: [BrowserFile] = []
         var skipped = 0
         while true {
@@ -541,11 +557,15 @@ final class SFTPClient: @unchecked Sendable {
                     let hasUnixFormat = fields.count >= 9 && fields[0].count >= 10 && "-dlcbps".contains(fields[0].first ?? "?") && UInt64(fields[1]) != nil
                     let ownerName = hasUnixFormat ? String(fields[2]) : nil
                     let groupName = hasUnixFormat ? String(fields[3]) : nil
-                    if name == "." || name == ".." { continue }
-                    let file = try BrowserFile.join(path, name)
+                    let dotEntry = name == "." || name == ".."
+                    if dotEntry && !includeDotEntries { continue }
+                    let file = dotEntry ? (path.hasSuffix("/") ? path : path + "/") + name : try BrowserFile.join(path, name)
                     files.append(BrowserFile(name: name, path: file, isDirectory: attrs.isDirectory,
                                              isSymlink: attrs.isSymlink, size: attrs.size, modified: attrs.modified,
-                                             ownerName: ownerName, groupName: groupName))
+                                             ownerName: ownerName, groupName: groupName,
+                                             permissions: attrs.permissions, owner: attrs.owner, group: attrs.group,
+                                             linkCount: hasUnixFormat ? UInt64(fields[1]) : nil,
+                                             listingDate: hasUnixFormat ? fields[5...7].joined(separator: " ") : nil))
                 }
             } catch let error as SFTPStatus where error.code == 1 { break }
         }
@@ -1102,6 +1122,23 @@ final class SFTPClient: @unchecked Sendable {
             }
         }
     }
+    func setOwnership(_ path: String, owner: UInt32? = nil, group: UInt32? = nil) throws {
+        try validateDirectoryAncestors(path)
+        guard let attributes = try attributes(path), !attributes.isSymlink,
+              let currentOwner = attributes.owner, let currentGroup = attributes.group else {
+            throw MutyError("Ownership is unavailable or the path is a symbolic link.")
+        }
+        let owner = owner ?? currentOwner
+        let group = group ?? currentGroup
+        if localFilesystem {
+            guard Darwin.chown(path, owner, group) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return
+        }
+        try status(9) { $0.string(path); $0.u32(2); $0.u32(owner); $0.u32(group) }
+    }
+
     func setPermissions(_ path: String, _ mode: UInt32) throws {
         if localFilesystem { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: path); return }
         try validateDirectoryAncestors(path)

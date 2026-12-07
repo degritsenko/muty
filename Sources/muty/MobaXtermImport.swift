@@ -89,6 +89,7 @@ extension AppModel {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if let type = UTType(filenameExtension: "mxtsessions") { panel.allowedContentTypes = [type] }
+        panel.animationBehavior = .none
         guard panel.runModal() == .OK, let file = panel.url else { return }
         operationStatus = "Reading MobaXterm sessions…"
         Task {

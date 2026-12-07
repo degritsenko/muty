@@ -276,7 +276,7 @@ struct OutputHighlightSettings: View {
                 Button("Restore Defaults…") { restoringDefaults = true }
             }
         }.padding(14)
-        .sheet(item: $editing) { rule in
+        .sheetWithoutAnimation(item: $editing) { rule in
             HighlightRuleEditor(rule: rule) { updated in
                 if let index = store.rules.firstIndex(where: { $0.id == updated.id }) { store.rules[index] = updated }
                 else if store.rules.count < OutputHighlightStore.maxRules { store.rules.append(updated) }
@@ -295,6 +295,7 @@ struct OutputHighlightSettings: View {
         } message: {
             Text("This replaces all highlight rules, including custom rules.")
         }
+        .withoutPresentationAnimation(when: [deleting != nil, restoringDefaults])
     }
 }
 

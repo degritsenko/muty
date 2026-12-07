@@ -7,6 +7,7 @@ struct SFTPBookmark: Codable, Identifiable {
     let name: String
     let localPath: String
     let remotePath: String
+    var directoryPath: String? = nil
 }
 
 @MainActor final class SFTPBookmarks: ObservableObject {
@@ -138,27 +139,35 @@ struct SFTPBookmark: Codable, Identifiable {
         selected?.activate()
     }
 
-    private weak var blockingLocalEditor: RemoteTextEditor?
+    private weak var blockingEditor: RemoteTextEditor?
+    private let jumpEndpoint: String?
     private var editorWarningKey: EditorKey?
     private var editorWarningMessage: String?
     var blockedEditorPath: String? {
         guard error == editorWarningMessage else { return nil }
-        if let editor = blockingLocalEditor, editor.isOpen { return editor.documentPath }
+        if let editor = blockingEditor, editor.isOpen { return editor.documentPath }
         guard let key = editorWarningKey, editors[key] != nil else { return nil }
         return key.path
     }
     func activateBlockedEditor() {
         guard blockedEditorPath != nil else { return }
-        if let editor = blockingLocalEditor, editor.isOpen { editor.activate(); return }
+        if let editor = blockingEditor, editor.isOpen { editor.activate(); return }
         guard let key = editorWarningKey else { return }
         editors[key]?.activate()
     }
 
     private func requireClosedEditors(for paths: [String], remote: Bool = true, action: String = "moving") throws {
-        if (localOnly || !remote), let editor = RemoteTextEditor.localEditor(blocking: paths) {
+        let isRemote = remote && !localOnly
+        let editor: RemoteTextEditor?
+        if isRemote {
+            editor = endpoint.flatMap { RemoteTextEditor.remoteEditor(blocking: paths, endpoint: $0, jumpEndpoint: jumpEndpoint) }
+        } else {
+            editor = RemoteTextEditor.localEditor(blocking: paths)
+        }
+        if let editor {
             let name = (editor.documentPath as NSString).lastPathComponent
-            let message = "Close the local editor for “" + name + "” before " + action + " this item."
-            blockingLocalEditor = editor
+            let message = "Close the \(isRemote ? "remote" : "local") editor for “\(name)” before \(action) this item."
+            blockingEditor = editor
             editorWarningKey = nil
             editorWarningMessage = message
             throw MutyError(message)
@@ -171,7 +180,7 @@ struct SFTPBookmark: Codable, Identifiable {
         }) {
             let name = (key.path as NSString).lastPathComponent
             let message = "Close the \(remote && !localOnly ? "remote" : "local") editor for “\(name)” before \(action) this item."
-            blockingLocalEditor = nil
+            blockingEditor = nil
             editorWarningKey = key
             editorWarningMessage = message
             throw MutyError(message)
@@ -182,8 +191,10 @@ struct SFTPBookmark: Codable, Identifiable {
     var visibleRemote: [BrowserFile] { remoteFiles.filter { showHidden || !$0.name.hasPrefix(".") } }
     init(localOnly: Bool = false, sudoArguments: [String]? = nil, sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", loginIsRoot: Bool = false, client: SFTPClient, app: AppModel, sessionID: UUID, transferQueue: SFTPTransferQueue, endpoint: String? = nil, jumpEndpoint: String? = nil, temporary: Bool = false, filesProfileID: UUID? = nil, filesShowHidden: Bool? = nil) {
         self.localOnly = localOnly
+        activePaneRemote = localOnly ? false : true
         self.loginIsRoot = loginIsRoot
         self.endpoint = endpoint
+        self.jumpEndpoint = jumpEndpoint
         let bookmarkScope = temporary ? "quick-connect" : sessionID.uuidString
         bookmarkDestination = endpoint.map { bookmarkScope + "|" + String($0.count) + ":" + $0 + (jumpEndpoint ?? "") }
         self.normalClient = client; self.sudoArguments = sudoArguments
@@ -233,7 +244,7 @@ struct SFTPBookmark: Codable, Identifiable {
                 field.placeholderString = "Sudo password"
                 alert.accessoryView = field
                 alert.window.initialFirstResponder = field
-                guard alert.runModal() == .alertFirstButtonReturn, !self.disconnected else { return nil }
+                guard alert.runWithoutAnimation() == .alertFirstButtonReturn, !self.disconnected else { return nil }
                 self.sudoPasswordInMemory = field.stringValue
                 return self.sudoPasswordInMemory
             }
@@ -272,20 +283,24 @@ struct SFTPBookmark: Codable, Identifiable {
         }
     }
 
-    func promptForBookmark() {
+    func promptForBookmark(remote: Bool = false) {
         let alert = NSAlert()
-        alert.messageText = "Add SFTP Bookmark"
+        alert.messageText = localOnly ? "Add Folder Bookmark" : "Add SFTP Bookmark"
         alert.addButton(withTitle: "Add")
         alert.addButton(withTitle: "Cancel")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         field.placeholderString = "Name"
+        if localOnly {
+            let directory = remote ? remotePath : localPath
+            field.stringValue = (directory as NSString).lastPathComponent
+        }
         field.setAccessibilityLabel("Bookmark name")
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
-        if alert.runModal() == .alertFirstButtonReturn { saveBookmark(named: field.stringValue) }
+        if alert.runWithoutAnimation() == .alertFirstButtonReturn { saveBookmark(named: field.stringValue, remote: remote) }
     }
 
-    private func saveBookmark(named input: String) {
+    private func saveBookmark(named input: String, remote: Bool) {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !busy, !disconnected, !name.isEmpty, let bookmarkDestination, !remotePath.isEmpty else { return }
         let store = SFTPBookmarks.shared
@@ -295,7 +310,8 @@ struct SFTPBookmark: Codable, Identifiable {
             return
         }
         do {
-            try store.save(bookmarks + [SFTPBookmark(name: name, localPath: localPath, remotePath: remotePath)],
+            try store.save(bookmarks + [SFTPBookmark(name: name, localPath: localPath, remotePath: remotePath,
+                                                   directoryPath: localOnly ? (remote ? remotePath : localPath) : nil)],
                            for: bookmarkDestination)
         } catch { self.error = error.localizedDescription }
     }
@@ -309,8 +325,14 @@ struct SFTPBookmark: Codable, Identifiable {
         } catch { self.error = error.localizedDescription }
     }
 
-    func openBookmark(_ bookmark: SFTPBookmark) {
+    func openBookmark(_ bookmark: SFTPBookmark, remote: Bool = false, directoryPath: String? = nil) {
         guard !busy, !disconnected else { return }
+        if localOnly {
+            let path = directoryPath ?? bookmark.directoryPath ?? bookmark.localPath
+            if remote { navigateRemote(path) }
+            else { navigateLocal(path) }
+            return
+        }
         localListingJob?.cancel()
         localListingRequest = UUID()
         loadingLocal = false
@@ -327,7 +349,10 @@ struct SFTPBookmark: Codable, Identifiable {
     func start() {
         if remotePath.isEmpty && !busy && !disconnected {
             let saved = UserDefaults.standard.string(forKey: "sftp-remote-" + sessionID.uuidString)
-            navigateRemote(transferQueue.remotePath ?? saved ?? (localOnly ? FileManager.default.homeDirectoryForCurrentUser.path : "."), restoring: true)
+            let initialPath = localOnly
+                ? transferQueue.remotePath ?? saved ?? FileManager.default.homeDirectoryForCurrentUser.path
+                : "."
+            navigateRemote(initialPath, restoring: true)
         }
     }
     func disconnect(preserveCleanupPassword: Bool = false) {
@@ -464,7 +489,7 @@ struct SFTPBookmark: Codable, Identifiable {
         localListingJob = Task { [weak self] in
             do {
                 let worker = Task.detached(priority: .userInitiated) {
-                    try Self.readDirectory(path, recoveringMissingDirectory: recoveringMissingDirectory, using: Self.readLocalDirectory)
+                    try Self.readDirectory(path, recoveringMissingDirectory: recoveringMissingDirectory, using: { try Self.readLocalDirectory($0) })
                 }
                 let directory = try await withTaskCancellationHandler {
                     try await worker.value
@@ -510,15 +535,20 @@ struct SFTPBookmark: Codable, Identifiable {
         }
     }
 
-    nonisolated private static func readLocalDirectory(_ path: String) throws -> (path: String, files: [BrowserFile]) {
+    nonisolated private static func readLocalDirectory(_ path: String, includeDotEntries: Bool = false) throws -> (path: String, files: [BrowserFile]) {
         let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true).resolvingSymlinksInPath()
-        let names = try FileManager.default.contentsOfDirectory(atPath: url.path)
+        let names = try FileManager.default.contentsOfDirectory(atPath: url.path) + (includeDotEntries ? [".", ".."] : [])
         let entries = try names.compactMap { name -> BrowserFile? in
             try Task.checkCancellation()
-            let path = try BrowserFile.join(url.path, name)
+            let path = name == "." || name == ".." ? url.appendingPathComponent(name).path : try BrowserFile.join(url.path, name)
             guard let attrs = try SFTPClient.localAttributes(path) else { return nil }
+            let metadata = (try? FileManager.default.attributesOfItem(atPath: path)) ?? [:]
             return BrowserFile(name: name, path: path, isDirectory: attrs.isDirectory, isSymlink: attrs.isSymlink,
-                               size: attrs.size, modified: attrs.modified, localIdentity: attrs.localIdentity)
+                               size: attrs.size, modified: attrs.modified, localIdentity: attrs.localIdentity,
+                               ownerName: metadata[.ownerAccountName] as? String,
+                               groupName: metadata[.groupOwnerAccountName] as? String,
+                               permissions: attrs.permissions, owner: attrs.owner, group: attrs.group,
+                               linkCount: (metadata[.referenceCount] as? NSNumber)?.uint64Value)
         }
         return (url.path, BrowserFile.sorted(entries))
     }
@@ -579,7 +609,9 @@ struct SFTPBookmark: Codable, Identifiable {
         guard !Task.isCancelled else { return true }
         guard canApply(), request == localListingRequest, operation == operationID else { return false }
         guard case let .success(directory) = result, directory.path == path else { return true }
-        let ids = Set(directory.files.map(\.id))
+        var ids = Set(directory.files.map(\.id))
+        // The table adds this row itself, so it is absent from the filesystem listing.
+        if path != "/" { ids.insert((path as NSString).deletingLastPathComponent) }
         if remote, remoteFiles != directory.files {
             remoteSelection.formIntersection(ids)
             applyRemoteListing((directory.files, 0))
@@ -1041,7 +1073,7 @@ struct SFTPBookmark: Codable, Identifiable {
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = "Apply to all conflicts of this type"
         let choice: MoveConflictChoice
-        switch alert.runModal() {
+        switch alert.runWithoutAnimation() {
         case .alertFirstButtonReturn: choice = .skip
         case .alertSecondButtonReturn: choice = .keepBoth
         case .alertThirdButtonReturn where kind == .folders: choice = .merge
@@ -1078,6 +1110,7 @@ struct SFTPBookmark: Codable, Identifiable {
         processTransfers(request: .upload(files, to: destination))
     }
     func downloadSelection() { download(remoteFiles.filter { remoteSelection.contains($0.id) }) }
+
     func download(_ files: [BrowserFile]) {
         guard !loadingLocal else { return }
         guard !files.isEmpty, !busy, !disconnected else { return }
@@ -1123,7 +1156,7 @@ struct SFTPBookmark: Codable, Identifiable {
         alert.addButton(withTitle: "Skip")
         alert.addButton(withTitle: "Keep Both"); alert.addButton(withTitle: "Cancel Queue")
         alert.showsSuppressionButton = true; alert.suppressionButton?.title = "Apply to all conflicts in this batch"
-        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        let index = alert.runWithoutAnimation().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         let choices: [SFTPConflictResolution.Choice] = canReplace ? [.replace, .skip, .keepBoth, .cancel] : [.skip, .keepBoth, .cancel]
         return SFTPConflictResolution(choice: choices.indices.contains(index) ? choices[index] : .cancel,
                                       applyToAll: alert.suppressionButton?.state == .on)
@@ -1259,6 +1292,7 @@ struct SFTPBookmark: Codable, Identifiable {
                 let anchor = existingWindow.tabGroup?.selectedWindow ?? existingWindow
                 anchor.addTabbedWindow(newWindow, ordered: .above)
             }
+            controller.jumpEndpoint = self.jumpEndpoint
             controller.onClose = { [weak self] in self?.editors[key] = nil }
             self.editors[key] = controller
             controller.showWindow(nil)
@@ -1347,7 +1381,7 @@ struct SFTPBookmark: Codable, Identifiable {
             throw Self.itemNameError(error, name: name)
         }
     }
-    func renameItem(_ file: BrowserFile, to name: String, remote: Bool) async throws -> String {
+    func renameItem(_ file: BrowserFile, to name: String, remote: Bool, reportWarning: ((String) -> Void)? = nil) async throws -> String {
         guard !busy, !removing, remote || !loadingLocal, !remote || !disconnected else {
             throw MutyError("Wait for the current SFTP operation to finish.")
         }
@@ -1381,7 +1415,8 @@ struct SFTPBookmark: Codable, Identifiable {
                     }
                 } catch {
                     if !disconnected, remotePath == parent {
-                        self.error = "Renamed to " + name + ", but could not refresh the directory: " + error.localizedDescription
+                        let warning = "Renamed to " + name + ", but could not refresh the directory: " + error.localizedDescription
+                        if let reportWarning { reportWarning(warning) } else { self.error = warning }
                     }
                 }
             } else {
@@ -1398,7 +1433,8 @@ struct SFTPBookmark: Codable, Identifiable {
                         localFiles = contents.files
                         localSelection = [target]
                     case .failure(let failure):
-                        error = "Renamed to " + name + ", but could not refresh the directory: " + failure.localizedDescription
+                        let warning = "Renamed to " + name + ", but could not refresh the directory: " + failure.localizedDescription
+                        if let reportWarning { reportWarning(warning) } else { error = warning }
                     }
                 }
             }

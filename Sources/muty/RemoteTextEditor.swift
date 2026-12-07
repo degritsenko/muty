@@ -68,6 +68,15 @@ struct RemoteTextConflict: LocalizedError {
         }
     }
 
+    static func remoteEditor(blocking paths: [String], endpoint: String, jumpEndpoint: String?) -> RemoteTextEditor? {
+        openEditors.values.first { editor in
+            !editor.local && !editor.disconnected && editor.endpoint == endpoint && editor.jumpEndpoint == jumpEndpoint &&
+                paths.contains { editor.path == $0 || editor.path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }
+        }
+    }
+
+    var jumpEndpoint: String?
+
     var documentPath: String { path }
     var isOpen: Bool { Self.openEditors[editorID] === self }
     private let editorID = UUID()
@@ -107,6 +116,7 @@ struct RemoteTextConflict: LocalizedError {
         let window = RemoteEditorWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 580),
                                         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: window)
+        window.animationBehavior = .none
         window.title = (readOnly ? "View — " : "Edit — ") + (path as NSString).lastPathComponent + (endpoint.map { " — " + $0 } ?? "")
         window.tabbingIdentifier = "muty.sftp.editor." + tabGroupID.uuidString
         window.tabbingMode = .preferred
@@ -199,7 +209,7 @@ struct RemoteTextConflict: LocalizedError {
         if let saving = openEditors.values.first(where: { $0.saving }) {
             saving.window?.makeKeyAndOrderFront(nil)
             let alert = NSAlert(); alert.messageText = "A file is being saved."
-            alert.informativeText = "Wait for saving to finish before quitting."; alert.runModal()
+            alert.informativeText = "Wait for saving to finish before quitting."; alert.runWithoutAnimation()
             return false
         }
         guard let dirty = openEditors.values.first(where: { $0.dirty }) else { return true }
@@ -207,7 +217,7 @@ struct RemoteTextConflict: LocalizedError {
         let alert = NSAlert(); alert.messageText = "Remote files have unsaved changes."
         alert.informativeText = "Review the editor windows before quitting, or discard all unsaved changes."
         alert.addButton(withTitle: "Review Changes"); alert.addButton(withTitle: "Discard Changes and Quit"); alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertSecondButtonReturn
+        return alert.runWithoutAnimation() == .alertSecondButtonReturn
     }
     override func showWindow(_ sender: Any?) { Self.openEditors[editorID] = self; super.showWindow(sender) }
     func activate() {
@@ -307,6 +317,7 @@ struct RemoteTextConflict: LocalizedError {
         panel.title = "Save Local Draft"
         panel.prompt = "Save Local Draft"
         panel.nameFieldStringValue = (path as NSString).lastPathComponent
+        panel.animationBehavior = .none
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try BackupArchive.write(snapshot.encode(editor.string), to: url)
@@ -322,7 +333,7 @@ struct RemoteTextConflict: LocalizedError {
         alert.informativeText = "Your unsaved changes will be lost. Save a local draft first if you want to keep them."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Discard and Reload")
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        guard alert.runWithoutAnimation() == .alertSecondButtonReturn else { return }
         saving = true; message.stringValue = "Reloading…"; update()
         Task { [self] in
             do {
@@ -380,7 +391,7 @@ struct RemoteTextConflict: LocalizedError {
         let offersSave = !disconnected
         if offersSave { alert.addButton(withTitle: "Save") }
         alert.addButton(withTitle: "Discard"); alert.addButton(withTitle: "Cancel")
-        let result = alert.runModal()
+        let result = alert.runWithoutAnimation()
         if !offersSave { return result == .alertFirstButtonReturn }
         if result == .alertFirstButtonReturn { save(closeAfter: true); return false }
         return result == .alertSecondButtonReturn

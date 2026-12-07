@@ -5,8 +5,6 @@ struct TerminalPaneLayout {
     let frames: [CGRect]
     let column: CGFloat?
     let row: CGFloat?
-    let rowStart: CGFloat
-    let rowWidth: CGFloat
     init(mode: String, size: CGSize, x: CGFloat, y: CGFloat) {
         let w = max(1, size.width), h = max(1, size.height)
         let minX = min(0.45, 180 / w), minY = min(0.45, 100 / h)
@@ -17,21 +15,10 @@ struct TerminalPaneLayout {
         let top = CGRect(x: 0, y: 0, width: w, height: dy)
         let bottom = CGRect(x: 0, y: dy + 1, width: w, height: max(1, h - dy - 1))
         switch mode {
-        case "right": frames = [left, right]; column = dx; row = nil; rowStart = 0
-        case "bottom": frames = [top, bottom]; column = nil; row = dy; rowStart = 0
-        case "three":
-            frames = [left, CGRect(x: right.minX, y: 0, width: right.width, height: dy), CGRect(x: right.minX, y: dy + 1, width: right.width, height: bottom.height)]
-            column = dx; row = dy; rowStart = right.minX
-        case "three-left":
-            frames = [CGRect(x: 0, y: 0, width: dx, height: dy),
-                      CGRect(x: 0, y: bottom.minY, width: dx, height: bottom.height), right]
-            column = dx; row = dy; rowStart = 0
-        case "four":
-            frames = [CGRect(x: 0, y: 0, width: dx, height: dy), CGRect(x: right.minX, y: 0, width: right.width, height: dy), CGRect(x: 0, y: bottom.minY, width: dx, height: bottom.height), CGRect(x: right.minX, y: bottom.minY, width: right.width, height: bottom.height)]
-            column = dx; row = dy; rowStart = 0
-        default: frames = [CGRect(origin: .zero, size: size)]; column = nil; row = nil; rowStart = 0
+        case "right": frames = [left, right]; column = dx; row = nil
+        case "bottom": frames = [top, bottom]; column = nil; row = dy
+        default: frames = [CGRect(origin: .zero, size: size)]; column = nil; row = nil
         }
-        rowWidth = mode == "three-left" ? dx : max(1, w - rowStart)
     }
 }
 
@@ -51,10 +38,19 @@ private struct TerminalTabSize: ViewModifier {
 }
 
 struct TerminalWorkspace<Pane: View>: View {
+    private struct TabDrag {
+        let id: UUID
+        let translation: CGFloat
+    }
+
     @ObservedObject var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let pane: (SSHConnection) -> Pane
     @ViewState private var sessionPickerIndex: Int?
     @ViewState private var sessionQuery = ""
+    @ViewState private var tabDrag: TabDrag?
+    @ViewState private var tabFrames: [UUID: CGRect] = [:]
+    @ViewState private var stripFrames: [Int: CGRect] = [:]
     private let tabBarHeight: CGFloat = 26
     var body: some View {
         GeometryReader { geometry in
@@ -79,6 +75,10 @@ struct TerminalWorkspace<Pane: View>: View {
                         .accessibilityHidden(index == nil)
                         .simultaneousGesture(TapGesture().onEnded { model.selectTab(connection.id) })
                 }
+                .transaction { transaction in
+                    transaction.animation = nil
+                    transaction.disablesAnimations = true
+                }
                 ForEach(layout.frames.indices, id: \.self) { index in
                     if groups.indices.contains(index) {
                         let frame = layout.frames[index]
@@ -91,12 +91,9 @@ struct TerminalWorkspace<Pane: View>: View {
                                 .frame(width: frame.width, height: max(1, frame.height - tabBarHeight))
                                 .contentShape(Rectangle())
                                 .onTapGesture { model.focusGroup(index) }
-                                .dropDestination(for: String.self) { items, _ in
-                                    dropTab(items, in: index)
-                                }
                                 .offset(x: frame.minX, y: frame.minY + tabBarHeight)
                         }
-                        tabBar(group, connections: connections, index: index, split: split)
+                        tabBar(group, connections: connections, index: index, layout: layout, groups: groups)
                             .frame(width: frame.width, height: tabBarHeight)
                             .offset(x: frame.minX, y: frame.minY)
                     }
@@ -113,9 +110,9 @@ struct TerminalWorkspace<Pane: View>: View {
                                                        decrease: .leftArrow, increase: .rightArrow, save: model.persistWorkspace))
                 }
                 if let y = layout.row {
-                    Rectangle().fill(Color.black.opacity(0.001)).frame(width: layout.rowWidth, height: 16)
+                    Rectangle().fill(Color.black.opacity(0.001)).frame(maxWidth: .infinity).frame(height: 16)
                         .overlay { Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1).allowsHitTesting(false) }
-                        .contentShape(Rectangle()).offset(x: layout.rowStart, y: y - 8)
+                        .contentShape(Rectangle()).offset(y: y - 8)
                         .zIndex(1)
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mutyWorkspace")).onChanged { event in
                             model.splitRowFraction = min(0.85, max(0.15, event.location.y / max(1, geometry.size.height)))
@@ -124,11 +121,13 @@ struct TerminalWorkspace<Pane: View>: View {
                         .modifier(SplitDividerControls(label: "Resize rows", fraction: $model.splitRowFraction,
                                                        decrease: .upArrow, increase: .downArrow, save: model.persistWorkspace))
                 }
-            }.sheet(isPresented: Binding(get: { sessionPickerIndex != nil }, set: { if !$0 { sessionPickerIndex = nil } })) {
+            }.sheetWithoutAnimation(isPresented: Binding(get: { sessionPickerIndex != nil }, set: { if !$0 { sessionPickerIndex = nil } })) {
                 savedSessionPicker
             }
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
                 .coordinateSpace(name: "mutyWorkspace").clipped()
+                .onPreferenceChange(TabFramesKey.self) { tabFrames = $0 }
+                .onPreferenceChange(TabStripFramesKey.self) { stripFrames = $0 }
         }
     }
 
@@ -201,20 +200,56 @@ struct TerminalWorkspace<Pane: View>: View {
         }.padding().frame(width: 420, height: 360)
     }
 
-    private func tabBar(_ group: AppModel.TabGroup, connections: [UUID: SSHConnection], index: Int, split: Bool) -> some View {
-        HStack(spacing: 8) {
-            PaneTabStrip(tabs: group.tabs, selected: group.selected) {
-                        ForEach(group.tabs, id: \.self) { id in
-                            if let connection = connections[id] {
-                                SessionTab(connection: connection, model: model, selected: group.selected == id,
-                                           select: { model.selectTab(id) }, close: { model.close(connection) })
-                                    .id(id)
-                                    .onDrag { NSItemProvider(object: id.uuidString as NSString) }
-                                    .dropDestination(for: String.self) { items, _ in
-                                        dropTab(items, in: index, before: id)
-                                    }
+    private func tabBar(_ group: AppModel.TabGroup, connections: [UUID: SSHConnection], index: Int,
+                        layout: TerminalPaneLayout, groups: [AppModel.TabGroup]) -> some View {
+        let split = layout.frames.count > 1
+        let drag = tabDrag.flatMap { group.tabs.contains($0.id) ? $0 : nil }
+        let offset = drag.map { tabDragOffset($0.translation, id: $0.id, pane: index) } ?? 0
+        let target = drag.flatMap { reorderTarget($0.id, offset: offset, in: group.tabs) }
+        return HStack(spacing: 8) {
+            PaneTabStrip(pane: index, tabs: group.tabs, selected: group.selected) {
+                ForEach(group.tabs, id: \.self) { id in
+                    if let connection = connections[id] {
+                        let isDragged = drag?.id == id
+                        SessionTab(connection: connection, model: model, selected: group.selected == id,
+                                   select: { model.selectTab(id) }, close: { model.close(connection) },
+                                   dragHandle: TabDragHandle(
+                                       canStart: { stripFrames[index]?.contains($0) == true },
+                                       select: { model.selectTab(id) },
+                                       move: { tabDrag = TabDrag(id: id, translation: $0) },
+                                       end: { translation, location in
+                                           tabDrag = nil
+                                           finishTabDrag(id: id, pane: index, layout: layout, groups: groups,
+                                                         translation: translation, location: location)
+                                       },
+                                       cancel: { if tabDrag?.id == id { tabDrag = nil } }
+                                   ))
+                            .id(id)
+                            .background {
+                                if isDragged { RoundedRectangle(cornerRadius: 7).fill(.bar) }
                             }
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 7)
+                                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                                    .opacity(isDragged ? 1 : 0)
+                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: isDragged)
+                                    .transaction { transaction in
+                                        // Animate only the highlight, outside the tab's position and gesture.
+                                        transaction.disablesAnimations = reduceMotion
+                                    }
+                                    .allowsHitTesting(false)
+                            }
+                            .offset(x: tabOffset(id, drag: drag, offset: offset, target: target, tabs: group.tabs))
+                            .background {
+                                GeometryReader { geometry in
+                                    Color.clear.preference(key: TabFramesKey.self, value: [
+                                        id: geometry.frame(in: .named("mutyWorkspace"))
+                                    ])
+                                }
+                            }
+                            .zIndex(isDragged ? 1 : 0)
                         }
+                }
             }
             .frame(minWidth: 0, maxWidth: .infinity)
             .clipped()
@@ -273,18 +308,157 @@ struct TerminalWorkspace<Pane: View>: View {
                 .frame(height: 1).allowsHitTesting(false)
         }
         .contentShape(Rectangle())
-        .dropDestination(for: String.self) { items, _ in
-            dropTab(items, in: index)
+    }
+
+    private func finishTabDrag(id: UUID, pane: Int, layout: TerminalPaneLayout, groups: [AppModel.TabGroup],
+                               translation: CGFloat, location: CGPoint) {
+        guard groups.indices.contains(pane), let source = groups[pane].tabs.firstIndex(of: id) else { return }
+        if let destination = layout.frames.indices.first(where: { destination in
+            guard destination != pane, groups.indices.contains(destination) else { return false }
+            let frame = layout.frames[destination]
+            let dropArea = groups[destination].tabs.isEmpty ? frame
+                : CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: tabBarHeight)
+            return dropArea.contains(location)
+        }) {
+            let before = groups[destination].tabs.first {
+                (tabFrames[$0]?.midX ?? -.infinity) > location.x
+            }
+            model.moveTab(id, to: destination, before: before)
+            return
+        }
+
+        let tabs = groups[pane].tabs
+        let offset = tabDragOffset(translation, id: id, pane: pane)
+        guard let target = reorderTarget(id, offset: offset, in: tabs) else { return }
+        if layout.frames.count == 1 {
+            model.reorderTabs(from: id, to: tabs[target])
+            return
+        }
+        let insertion = target > source ? target + 1 : target
+        model.moveTab(id, to: pane, before: tabs.indices.contains(insertion) ? tabs[insertion] : nil)
+    }
+
+    private func tabDragOffset(_ translation: CGFloat, id: UUID, pane: Int) -> CGFloat {
+        guard let frame = tabFrames[id], let strip = stripFrames[pane] else { return 0 }
+        // A partly visible tab can start moving without snapping to a strip edge.
+        let lower = min(0, strip.minX - frame.minX)
+        let upper = max(0, strip.maxX - frame.maxX)
+        return min(upper, max(lower, translation))
+    }
+
+    private func reorderTarget(_ id: UUID, offset: CGFloat, in tabs: [UUID]) -> Int? {
+        guard offset != 0, let source = tabs.firstIndex(of: id), let frame = tabFrames[id] else { return nil }
+        if offset > 0 {
+            return tabs.indices.dropFirst(source + 1).last {
+                guard let neighbor = tabFrames[tabs[$0]] else { return false }
+                return frame.maxX + offset > neighbor.midX
+            }
+        }
+        return tabs.indices.prefix(source).first {
+            guard let neighbor = tabFrames[tabs[$0]] else { return false }
+            return frame.minX + offset < neighbor.midX
         }
     }
 
-    private func dropTab(_ items: [String], in index: Int, before target: UUID? = nil) -> Bool {
-        guard let value = items.first, let source = UUID(uuidString: value),
-              model.tabs.contains(where: { $0.id == source }) else { return false }
-        if model.splitMode != "none" { return model.moveTab(source, to: index, before: target) }
-        guard let target, source != target else { return false }
-        model.reorderTabs(from: source, to: target)
-        return true
+    private func tabOffset(_ id: UUID, drag: TabDrag?, offset: CGFloat, target: Int?, tabs: [UUID]) -> CGFloat {
+        guard let drag else { return 0 }
+        if id == drag.id { return offset }
+        guard let target, let source = tabs.firstIndex(of: drag.id),
+              let index = tabs.firstIndex(of: id), let frame = tabFrames[drag.id] else { return 0 }
+        let distance = frame.width + PaneTabStrip<EmptyView>.tabSpacing
+        if index > source && index <= target { return -distance }
+        if index < source && index >= target { return distance }
+        return 0
+    }
+}
+
+struct TabDragHandle: NSViewRepresentable {
+    var frameInWorkspace = CGRect.zero
+    let canStart: (CGPoint) -> Bool
+    let select: () -> Void
+    let move: (CGFloat) -> Void
+    let end: (CGFloat, CGPoint) -> Void
+    let cancel: () -> Void
+
+    func workspaceFrame(_ frame: CGRect) -> Self {
+        var handle = self
+        handle.frameInWorkspace = frame
+        return handle
+    }
+
+    func makeNSView(context: Context) -> HandleView {
+        HandleView()
+    }
+
+    func updateNSView(_ view: HandleView, context: Context) {
+        view.handle = self
+    }
+
+    final class HandleView: NSView {
+        var handle: TabDragHandle?
+        private var start: CGPoint?
+        private var startInWorkspace = CGPoint.zero
+        private var dragging = false
+        override var isFlipped: Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let handle else { return }
+            let point = convert(event.locationInWindow, from: nil)
+            let location = CGPoint(x: handle.frameInWorkspace.minX + point.x,
+                                   y: handle.frameInWorkspace.minY + point.y)
+            guard bounds.contains(point), handle.canStart(location) else { return }
+            start = event.locationInWindow
+            startInWorkspace = location
+            dragging = false
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let start, let handle else { return }
+            let delta = event.locationInWindow.x - start.x
+            let verticalDelta = event.locationInWindow.y - start.y
+            guard dragging || max(abs(delta), abs(verticalDelta)) >= 3 else { return }
+            dragging = true
+            handle.move(delta)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard let start, let handle else { return }
+            self.start = nil
+            let point = event.locationInWindow
+            if dragging {
+                dragging = false
+                let delta = point.x - start.x
+                handle.end(delta, CGPoint(x: startInWorkspace.x + delta,
+                                          y: startInWorkspace.y - (point.y - start.y)))
+            } else if bounds.contains(convert(point, from: nil)) {
+                handle.select()
+            }
+        }
+
+        override func viewWillMove(toWindow window: NSWindow?) {
+            super.viewWillMove(toWindow: window)
+            guard window !== self.window else { return }
+            start = nil
+            if dragging {
+                dragging = false
+                let cancel = handle?.cancel
+                DispatchQueue.main.async { cancel?() }
+            }
+        }
+    }
+}
+
+private enum TabFramesKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] { [:] }
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+private enum TabStripFramesKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] { [:] }
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
 }
 
@@ -391,6 +565,8 @@ private struct SplitDividerControls: ViewModifier {
 }
 
 private struct PaneTabStrip<Content: View>: View {
+    static var tabSpacing: CGFloat { 2 }
+    let pane: Int
     let tabs: [UUID]
     let selected: UUID?
     @ViewBuilder var content: () -> Content
@@ -410,13 +586,20 @@ private struct PaneTabStrip<Content: View>: View {
                         .accessibilityLabel("Scroll tabs left")
                     }
                     ScrollView(.horizontal) {
-                        HStack(spacing: 2) { content() }
+                        HStack(spacing: Self.tabSpacing) { content() }
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(TabStripScrollLocator(scrolling: scrolling))
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
                     }
                     .scrollIndicators(.hidden)
                     .frame(minWidth: 0, maxWidth: .infinity)
+                    .background {
+                        GeometryReader { viewport in
+                            Color.clear.preference(key: TabStripFramesKey.self, value: [
+                                pane: viewport.frame(in: .named("mutyWorkspace"))
+                            ])
+                        }
+                    }
                     .clipped()
                     if overflowing {
                         Button {
@@ -427,6 +610,10 @@ private struct PaneTabStrip<Content: View>: View {
                     }
                 }
                 .frame(height: geometry.size.height)
+                .transaction { transaction in
+                    transaction.animation = nil
+                    transaction.disablesAnimations = true
+                }
                 .onChange(of: selected, initial: true) { _, id in reveal(id, proxy: proxy) }
                 .onChange(of: tabs) { _, _ in reveal(selected, proxy: proxy) }
                 .onChange(of: geometry.size.width) { _, _ in reveal(selected, proxy: proxy) }

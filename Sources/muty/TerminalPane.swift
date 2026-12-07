@@ -20,7 +20,10 @@ struct TerminalPane: NSViewRepresentable {
         }
     }
 
-    final class Coordinator { var selected = false }
+    final class Coordinator {
+        var selected = false
+        var requestedVisibility: Bool?
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSView {
@@ -38,9 +41,19 @@ struct TerminalPane: NSViewRepresentable {
             container.freezeTerminalSize = connection.showingSFTP
             container.needsLayout = true
         }
-        if connection.terminal.isHidden == visible {
-            connection.terminal.isHidden = !visible
-            if visible { connection.terminal.needsDisplay = true }
+        let coordinator = context.coordinator
+        if coordinator.requestedVisibility != visible {
+            coordinator.requestedVisibility = visible
+            let terminal = connection.terminal
+            let shouldShow = visible
+            // AppKit can recalculate key views here. Wait until SwiftUI finishes updating.
+            DispatchQueue.main.async { [weak view, weak terminal, weak coordinator] in
+                guard let view, let terminal, terminal.superview === view,
+                      coordinator?.requestedVisibility == shouldShow,
+                      terminal.isHidden == shouldShow else { return }
+                terminal.isHidden = !shouldShow
+                if shouldShow { terminal.needsDisplay = true }
+            }
         }
         connection.setFontSize(fontSize)
         connection.terminal.onTerminalClick = onSelect

@@ -67,13 +67,13 @@ final class UpdateChecker: ObservableObject {
                     alert.informativeText = "You are using \(currentString). Open GitHub Releases to read the changes and download the update. Install it manually."
                     alert.addButton(withTitle: "Open Release")
                     alert.addButton(withTitle: "Later")
-                    if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasesURL) }
+                    if alert.runWithoutAnimation() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasesURL) }
                 } else {
                     guard !automatically else { return }
                     alert.messageText = "You’re up to date"
                     alert.informativeText = "You are using muty \(currentString). Latest version: \(latest)."
                     alert.addButton(withTitle: "OK")
-                    alert.runModal()
+                    alert.runWithoutAnimation()
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -83,7 +83,7 @@ final class UpdateChecker: ObservableObject {
                 alert.informativeText = error.localizedDescription
                 alert.addButton(withTitle: "OK")
                 alert.addButton(withTitle: "Open Releases")
-                if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(releasesURL) }
+                if alert.runWithoutAnimation() == .alertSecondButtonReturn { NSWorkspace.shared.open(releasesURL) }
             }
         }
     }

@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 alert.informativeText = "Sessions have been disconnected. Review these errors before quitting.\n\n" + errors.joined(separator: "\n\n")
                 alert.addButton(withTitle: "Return to App")
                 alert.addButton(withTitle: "Quit Anyway")
-                shouldQuit = alert.runModal() == .alertSecondButtonReturn
+                shouldQuit = alert.runWithoutAnimation() == .alertSecondButtonReturn
             }
             terminationPending = false
             sender.reply(toApplicationShouldTerminate: shouldQuit)
@@ -158,15 +158,6 @@ struct MutyApp: App {
                         }
                     }.disabled(model.tabs.count < 2)
                 }
-                if model.splitGroups.count > 2 {
-                    Button("2 Panes — Left / Right") { model.split("right") }
-                    Button("2 Panes — Top / Bottom") { model.split("bottom") }
-                }
-                Menu("Layouts") {
-                    Button("3 Panes — Left + Two Right") { model.split("three") }
-                    Button("3 Panes — Two Left + Right") { model.split("three-left") }
-                    Button("4 Panes — Grid") { model.split("four") }
-                }.disabled(model.tabs.isEmpty)
                 Button("Single Pane") { model.split("none") }.disabled(model.splitMode == "none")
                 Divider()
                 Button("Next Tab") { cycle(1) }.keyboardShortcut(.tab, modifiers: .control)
@@ -193,6 +184,7 @@ struct MutyApp: App {
         let window = ModalSettingsWindow(contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = "Settings"
+        window.animationBehavior = .none
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: AppSettingsView(model: model, library: model.keyLibrary))
@@ -229,6 +221,7 @@ private struct WindowTitleHider: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             window?.titleVisibility = .hidden
+            window?.animationBehavior = .none
         }
     }
     func makeNSView(context: Context) -> TitleView { TitleView() }

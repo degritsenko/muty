@@ -1,9 +1,38 @@
 import AppKit
+import SwiftUI
+
+extension View {
+    func sheetWithoutAnimation<Sheet: View>(isPresented: Binding<Bool>, @ViewBuilder content: @escaping () -> Sheet) -> some View {
+        sheet(isPresented: isPresented, content: content)
+            .withoutPresentationAnimation(when: isPresented.wrappedValue)
+    }
+
+    func sheetWithoutAnimation<Item: Identifiable, Sheet: View>(item: Binding<Item?>, @ViewBuilder content: @escaping (Item) -> Sheet) -> some View {
+        sheet(item: item, content: content)
+            .withoutPresentationAnimation(when: item.wrappedValue?.id)
+    }
+
+    func withoutPresentationAnimation(when state: some Equatable) -> some View {
+        transaction(value: state) {
+            $0.animation = nil
+            $0.disablesAnimations = true
+        }
+    }
+}
+
+extension NSAlert {
+    @MainActor @discardableResult
+    func runWithoutAnimation() -> NSApplication.ModalResponse {
+        window.animationBehavior = .none
+        return runModal()
+    }
+}
 
 @MainActor class CancellableModalPanel: NSPanel, NSWindowDelegate {
     private var finished = false
     init(title: String, width: CGFloat, height: CGFloat) {
         super.init(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        animationBehavior = .none
         self.title = title; isReleasedWhenClosed = false; delegate = self
     }
     @discardableResult func run() -> NSApplication.ModalResponse {
@@ -152,7 +181,7 @@ import AppKit
             alert.informativeText = hint.stringValue
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: mode == .change ? "Disable" : "Save Without Master Password")
-            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            guard alert.runWithoutAnimation() == .alertSecondButtonReturn else { return }
         }
         do {
             switch mode {
@@ -170,11 +199,11 @@ import AppKit
     private let remember: NSButton
     private let canSave: Bool
     private(set) var result: (String, Bool)?
-    init(endpoint: String, prompt: String, canSave: Bool, replaceSaved: Bool, passwordRejected: Bool = false) {
+    init(endpoint: String, prompt: String, canSave: Bool, replaceSaved: Bool, passwordRejected: Bool = false, passphrase: Bool = false) {
         self.canSave = canSave
-        remember = NSButton(checkboxWithTitle: "Save password in muty", target: nil, action: nil)
+        remember = NSButton(checkboxWithTitle: passphrase ? "Save passphrase in vault" : "Save password in muty", target: nil, action: nil)
         let offset: CGFloat = passwordRejected ? 30 : 0
-        super.init(title: "SSH Authentication", width: 380, height: 190 + offset)
+        super.init(title: passphrase ? "SSH Key Passphrase" : "SSH Authentication", width: 380, height: 190 + offset)
         let server = label(endpoint, y: 148 + offset, width: 340)
         server.font = .systemFont(ofSize: 13, weight: .semibold); server.lineBreakMode = .byTruncatingMiddle; server.toolTip = endpoint
         if passwordRejected {
@@ -188,7 +217,7 @@ import AppKit
         remember.isHidden = !canSave; remember.state = canSave && replaceSaved ? .on : .off
         contentView?.addSubview(remember)
         cancelButton(x: 170)
-        let connect = NSButton(title: "Connect", target: self, action: #selector(submit(_:)))
+        let connect = NSButton(title: passphrase ? "Verify" : "Connect", target: self, action: #selector(submit(_:)))
         connect.bezelStyle = .rounded; connect.keyEquivalent = "\r"
         connect.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
         contentView?.addSubview(connect)

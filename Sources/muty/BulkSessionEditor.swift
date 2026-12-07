@@ -35,9 +35,9 @@ struct BulkSessionEditor: View {
     @ViewState private var confirming = false
     @ViewState private var confirmingForget = false
 
-    private var sshProfiles: [SessionProfile] { request.profiles.filter { $0.connectionType == .ssh } }
+    private var sshProfiles: [SessionProfile] { request.profiles.filter { $0.connectionType.usesSSH } }
     private var sharedLinks: Int { sshProfiles.filter { $0.credentialID != nil }.count }
-    private var hasSSH: Bool { request.profiles.contains { $0.connectionType == .ssh } }
+    private var hasSSH: Bool { request.profiles.contains { $0.connectionType.usesSSH } }
 
     private var enabled: Bool {
         !request.profiles.isEmpty && ((hasSSH && (changeModes || changeUser || changeKey || changeJump || assignCredential)) || changeColor || changeTheme || changeButtonBar || changeIcon)
@@ -131,7 +131,7 @@ struct BulkSessionEditor: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 8)
             Divider()
-            Text("Only checked fields change. Appearance applies to all selected sessions. Connection fields apply to SSH sessions only. Terminal themes apply immediately. Connection settings apply on reconnect.")
+            Text("Only checked fields change. Appearance applies to all selected sessions. Connection fields apply to SSH and SFTP sessions. Terminal themes apply immediately. Connection settings apply on reconnect.")
                 .font(.caption).foregroundStyle(.secondary)
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
@@ -148,7 +148,7 @@ struct BulkSessionEditor: View {
             let values = Set(request.profiles.map { $0.buttonBarSet ?? "inherit" })
             buttonBarSet = values.count == 1 ? values.first! : "mixed"
         }
-        .confirmationDialog("Forget passwords for \(sshProfiles.count) SSH sessions?", isPresented: $confirmingForget, titleVisibility: .visible) {
+        .confirmationDialog("Forget passwords for \(sshProfiles.count) SSH/SFTP sessions?", isPresented: $confirmingForget, titleVisibility: .visible) {
             Button("Forget saved passwords", role: .destructive) {
                 do {
                     try model.forgetBulkSavedPasswords(request)
@@ -173,5 +173,6 @@ struct BulkSessionEditor: View {
                 } catch { self.error = error.localizedDescription }
             }
         }
+        .withoutPresentationAnimation(when: [confirmingForget, confirming])
     }
 }

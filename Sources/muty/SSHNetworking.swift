@@ -54,6 +54,9 @@ enum SSHNetworking {
     static var knownHostsFile: URL { ProfileStore().directory.appendingPathComponent("known_hosts") }
 
     static func transportArguments(_ p: SessionProfile, knownHostsFile: URL = SSHNetworking.knownHostsFile) throws -> [String] {
+        if p.authentication.supportsKey, let file = p.identityFile, !file.isEmpty {
+            try SSHKeyLibrary.validateConnectionKey(URL(fileURLWithPath: file))
+        }
         let path = knownHostsFile.path.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "%", with: "%%")
         var args = ["-F", "/dev/null", "-o", "UserKnownHostsFile=\"" + path + "\"",

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.10
+
+### Added
+
+- Verify encrypted SSH keys on import and optionally save their passphrases in the vault during import or connection.
+- Choose from installed monospaced fonts in Terminal settings.
+
+### Fixed
+
+- Stop the SSH master before removing its control socket and show transport diagnostics, including rejected host keys, in the terminal.
+- Cancel SSH key verification and retain a retryable deletion record while cleaning up keys and saved passphrases.
+- Report overly permissive private-key permissions before connecting.
+- Protect remote documents open in other tabs from conflicting file operations and handle Command-I independently of keyboard layout.
+- Restore file-list focus and selection after folder navigation in Files and the SFTP browser. Keep the parent row selected during background refreshes in Files.
+- Open Files bookmarks in either pane and use the current folder name as the default for new bookmarks.
+
+### Changed
+
+- Start the SFTP browser in the remote user's home directory and the local home directory after restart or reconnect.
+- Keep two-pane horizontal and vertical splits as the supported split layouts.
+- Keep dragged tabs aligned with the tab strip and highlight the grabbed tab.
+- Disable presentation animations for app windows and dialogs.
+- Fit Quick Connect without an internal scrollbar.
+
 ## 0.9.9
 
 ### Added

@@ -30,6 +30,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     var icon: String?
     var buttonBarSet: String?
     var terminalTheme: String?
+    var sftpLocalPath: String?
     var filesLeftPath: String?
     var filesRightPath: String?
     var filesShowHidden: Bool?
@@ -48,7 +49,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case filesLeftPath, filesRightPath, filesShowHidden, x11Forwarding, buttonBarSet, terminalTheme, id, credentialID, name, description, sshEnabled, sftpEnabled, host, port, user, savePassword, folder, favorite, identityFile, keyID, color, icon, authentication, connectionType, forwards, tunnelOnly, jumpHostID
+        case sftpLocalPath, filesLeftPath, filesRightPath, filesShowHidden, x11Forwarding, buttonBarSet, terminalTheme, id, credentialID, name, description, sshEnabled, sftpEnabled, host, port, user, savePassword, folder, favorite, identityFile, keyID, color, icon, authentication, connectionType, forwards, tunnelOnly, jumpHostID
     }
 
     init(from decoder: Decoder) throws {
@@ -77,8 +78,10 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         jumpHostID = try c.decodeIfPresent(UUID.self, forKey: .jumpHostID)
         filesLeftPath = try c.decodeIfPresent(String.self, forKey: .filesLeftPath)
         filesRightPath = try c.decodeIfPresent(String.self, forKey: .filesRightPath)
+        sftpLocalPath = try c.decodeIfPresent(String.self, forKey: .sftpLocalPath)
         filesShowHidden = try c.decodeIfPresent(Bool.self, forKey: .filesShowHidden)
-        connectionType = try c.decodeIfPresent(ConnectionType.self, forKey: .connectionType) ?? .ssh
+        let type = try c.decodeIfPresent(String.self, forKey: .connectionType) ?? ConnectionType.ssh.rawValue
+        connectionType = type == "sftp" ? .ssh : (ConnectionType(rawValue: type) ?? .ssh)
         authentication = try c.decodeIfPresent(AuthenticationMode.self, forKey: .authentication)
             ?? .password
     }
@@ -95,7 +98,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         if p.authentication == .automatic || p.authentication == .agent {
             p.authentication = (p.keyID != nil || !(p.identityFile ?? "").isEmpty) ? .identityFile : .password
         }
-        if p.connectionType != .ssh {
+        if !p.connectionType.usesSSH {
             p.forwards = []; p.x11Forwarding = false; p.tunnelOnly = false; p.jumpHostID = nil
             p.savePassword = false; p.identityFile = nil; p.keyID = nil; p.credentialID = nil
             p.authentication = .password
@@ -142,12 +145,22 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     }
 
     func sameDestination(as other: SessionProfile) -> Bool {
-        connectionType == other.connectionType && (connectionType != .ssh || (host == other.host && port == other.port && user == other.user && jumpHostID == other.jumpHostID))
+        if connectionType.usesSSH && other.connectionType.usesSSH {
+            return host == other.host && port == other.port && user == other.user && jumpHostID == other.jumpHostID
+        }
+        return connectionType == other.connectionType
+    }
+
+    func canReuseSSHAuthentication(from other: SessionProfile) -> Bool {
+        connectionType.usesSSH && other.connectionType.usesSSH && sameDestination(as: other) &&
+            authentication == other.authentication && keyID == other.keyID &&
+            identityFile == other.identityFile && credentialID == other.credentialID
     }
 }
 
 enum ConnectionType: String, Codable, CaseIterable, Identifiable {
     case ssh, localShell, files
+    var usesSSH: Bool { self == .ssh }
     var id: String { rawValue }
     var title: String { self == .files ? "Files" : self == .ssh ? "SSH" : "Local Shell" }
     var icon: String { self == .files ? "folder" : self == .ssh ? "desktopcomputer" : "terminal" }

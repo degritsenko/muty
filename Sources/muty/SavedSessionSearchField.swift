@@ -87,6 +87,7 @@ struct SavedSessionSearchField: NSViewRepresentable {
             self.model = model
             profiles = model.profiles
             super.init()
+            panel.animationBehavior = .none
             panel.isReleasedWhenClosed = false
             panel.hasShadow = true
             panel.backgroundColor = .windowBackgroundColor

@@ -32,7 +32,7 @@ struct ConnectionStatusBar: View {
                     .foregroundStyle(.secondary).lineLimit(1).layoutPriority(2)
             }
             Spacer(minLength: 4)
-            if connection.profile.connectionType == .ssh {
+            if connection.profile.connectionType.usesSSH {
                 Text(connection.profile.endpoint).lineLimit(1).truncationMode(.middle)
                     .layoutPriority(1)
                 if detail > 0, let jump = connection.connectedJumpProfile {

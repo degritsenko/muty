@@ -8,6 +8,7 @@ struct SessionManagerCommands: NSViewRepresentable {
     var copy: () -> Void
     var cut: () -> Void
     var paste: () -> Void
+    var properties: (() -> Void)? = nil
     final class Coordinator {
         var monitor: Any?
         var parent: SessionManagerCommands
@@ -32,6 +33,9 @@ struct SessionManagerCommands: NSViewRepresentable {
             case kVK_ANSI_C: coordinator.parent.copy()
             case kVK_ANSI_X: coordinator.parent.cut()
             case kVK_ANSI_V: coordinator.parent.paste()
+            case kVK_ANSI_I:
+                guard let properties = coordinator.parent.properties else { return event }
+                properties()
             default: return event
             }
             return nil

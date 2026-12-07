@@ -10,7 +10,11 @@ Native SSH and SFTP client for macOS. Built with SwiftUI and SwiftTerm, powered 
 - SSH key plus password authentication, external private-key selection and SFTP sudo mode.
 - Import sessions from SecureCRT and MobaXterm.
 
-![Split workspace with a local shell above the SFTP browser and an SSH terminal on the right](docs/split-workspace.png)
+![SSH terminal and SFTP browser in split view](docs/ssh-sftp-split.png)
+
+![SSH terminal](docs/ssh-terminal.png)
+
+![Two-pane Files manager](docs/files.png)
 
 ## Download
 
@@ -28,6 +32,10 @@ open dist/muty.app
 ```
 
 See [Contributing](CONTRIBUTING.md) for development and testing, [Security](SECURITY.md) for vulnerability reporting, and [Privacy](PRIVACY.md) for local data handling.
+
+## SFTP browser
+
+Enable SFTP in an SSH session to open the two-pane SFTP browser. It shares the SSH authentication and jump host, supports transfers, Finder drop, bookmarks, permissions, and remote file editing. On a new connection, both panes start in their respective home directories.
 
 ## Files
 

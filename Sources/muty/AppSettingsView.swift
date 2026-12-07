@@ -29,6 +29,7 @@ struct KeySelectionView: View {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false; panel.allowsMultipleSelection = false; panel.showsHiddenFiles = true
         panel.message = "Choose a private SSH key. It will not be added to the key library."
+        panel.animationBehavior = .none
         panel.beginSheetModal(for: ownerWindow) { response in
             guard response == .OK, let file = panel.url else { return }
             do {
@@ -239,7 +240,7 @@ private struct GeneralSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
         }
-        .sheet(isPresented: $choosingStartup) {
+        .sheetWithoutAnimation(isPresented: $choosingStartup) {
             let query = startupQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             let profiles = query.isEmpty ? model.profiles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } : SavedSessionSearch.matches(model.profiles, query: query)
             VStack(alignment: .leading, spacing: 12) {
@@ -272,16 +273,42 @@ private struct TerminalSettingsView: View {
     @AppStorage("optionAsMetaKey") private var meta = true
     @AppStorage("confirmMultilinePaste") private var confirmPaste = true
     @ViewState private var restoringTerminalDefaults = false
+
+    private var monospacedFonts: [(family: String, name: String)] {
+        let manager = NSFontManager.shared
+        let fixedPitchNames = Set(manager.availableFontNames(with: .fixedPitchFontMask) ?? [])
+        let systemFamily = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular).familyName
+        return manager.availableFontFamilies
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .compactMap { family in
+                guard family != systemFamily,
+                      let face = manager.font(withFamily: family, traits: [], weight: 5, size: 13),
+                      fixedPitchNames.contains(face.fontName) else { return nil }
+                return (family, face.fontName)
+            }
+    }
+
     var body: some View {
+        let fonts = monospacedFonts
+        let fontSelection = Binding(
+            get: {
+                guard !font.isEmpty, let name = NSFont(name: font, size: 13)?.fontName,
+                      fonts.contains(where: { $0.name == name }) else { return "" }
+                return name
+            },
+            set: { font = $0 }
+        )
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Terminal").font(.headline)
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                     GridRow {
                         Text("Font").foregroundStyle(.secondary)
-                        Picker("Font", selection: $font) {
-                            Text("System Monospaced").tag(""); Text("Menlo").tag("Menlo")
-                            Text("Monaco").tag("Monaco"); Text("SF Mono").tag("SFMono-Regular")
+                        Picker("Font", selection: fontSelection) {
+                            Text("System Monospaced").tag("")
+                            ForEach(fonts, id: \.name) { option in
+                                Text(option.family).tag(option.name)
+                            }
                         }.labelsHidden()
                     }
                     GridRow {
@@ -342,6 +369,7 @@ private struct TerminalSettingsView: View {
             } message: {
                 Text("This resets the settings on this page.")
             }
+            .withoutPresentationAnimation(when: restoringTerminalDefaults)
     }
 
     private var terminalPreview: some View {
@@ -384,14 +412,20 @@ private struct KeyLibraryView: View {
     @ViewState private var selected: UUID?
     @ViewState private var error: String?
     @ViewState private var name = ""
+    @ViewState private var importJob: Task<Void, Never>?
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("SSH Keys").font(.title2.bold()); Spacer()
                 Button("Link Key File…") { add(copy: false) }.help("Use the existing file at its current location.")
                 Button("Import Key Copy…") { add(copy: true) }.help("Copy the key into muty’s private storage.")
+            }.disabled(library.busy)
+            if library.busy {
+                HStack {
+                    ProgressView("Inspecting SSH key…").controlSize(.small)
+                    Button("Cancel") { importJob?.cancel() }
+                }
             }
-            if library.busy { ProgressView("Inspecting SSH key…").controlSize(.small) }
             List(selection: $selected) {
                 ForEach(library.keys) { key in
                     VStack(alignment: .leading, spacing: 4) {
@@ -411,12 +445,12 @@ private struct KeyLibraryView: View {
                     TextField("Key name", text: $name)
                     Button("Rename") { perform { try library.rename(key, to: name) } }
                     Button("Remove…", role: .destructive) { remove(key) }
-                }
+                }.disabled(library.busy)
             }
             Text("Imported files are copied unchanged into a private local directory. Removing a reference never deletes its source file.")
                 .font(.caption).foregroundStyle(.secondary)
             if let error = error ?? library.loadError { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-        }.disabled(library.busy).padding().onChange(of: selected) { _, id in name = library.keys.first { $0.id == id }?.name ?? "" }
+        }.padding().onDisappear { importJob?.cancel() }.onChange(of: selected) { _, id in name = library.keys.first { $0.id == id }?.name ?? "" }
     }
     private func perform(_ body: () throws -> Void) {
         do { try body(); error = nil } catch { self.error = error.localizedDescription }
@@ -424,21 +458,47 @@ private struct KeyLibraryView: View {
     private func add(copy: Bool) {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
+        panel.animationBehavior = .none
         guard panel.runModal() == .OK, let file = panel.url else { return }
-        Task {
+        importJob = Task {
             do {
                 selected = try await library.addAsync(file: file, copy: copy).id
                 error = nil
+            } catch is CancellationError {
             } catch { self.error = error.localizedDescription }
         }
     }
     private func remove(_ key: SSHKeyRecord) {
         let dependent = model.profiles.filter { $0.authentication.supportsKey && $0.keyID == key.id }
-        guard dependent.isEmpty else {
-            error = "This key is used by: " + dependent.map(\.name).joined(separator: ", ") + ". Select another key in these sessions first."
+        var notice = key.imported
+            ? "The private copy stored in muty will be deleted. The original file will not be changed."
+            : "Only the reference will be removed. The source file will not be changed."
+        if !dependent.isEmpty {
+            notice += "\n\nUsed by: " + dependent.map(\.name).joined(separator: ", ")
+                + ". You can switch these sessions to password authentication. The server must allow passwords."
+        }
+        if key.passphraseID != nil { notice += "\n\nThe saved passphrase will also be deleted from the vault." }
+        if !dependent.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Remove Key?"
+            alert.informativeText = notice
+            alert.addButton(withTitle: "Remove and Use Password")
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            alert.addButton(withTitle: "Remove Key Only")
+            let response = alert.runWithoutAnimation()
+            guard response == .alertFirstButtonReturn || response == .alertThirdButtonReturn else { return }
+            perform {
+                if response == .alertFirstButtonReturn {
+                    try model.usePasswordForSessions(usingKey: key.id)
+                    do { try library.remove(key) }
+                    catch { throw MutyError("Sessions now use password authentication, but the key could not be removed: " + error.localizedDescription) }
+                } else {
+                    try library.remove(key)
+                }
+            }
             return
         }
-        guard model.confirm("Remove Key?", text: key.imported ? "The private copy stored in muty will be deleted. The original file will not be changed." : "Only the reference will be removed. The source file will not be changed.") else { return }
+        guard model.confirm("Remove Key?", text: notice) else { return }
         perform { try library.remove(key) }
     }
 }

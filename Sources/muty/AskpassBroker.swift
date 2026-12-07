@@ -32,6 +32,8 @@ final class AskpassBroker {
     private var authenticationCancelled = false
     private var lastHostKeyQuestion: String?
     private var active = false
+    var keyPassphraseID: UUID?
+    private var suppliedKeyPassphrase = false
     var useSavedPassword = true
     var interactivePrompt: ((String, Bool, Bool, Bool) -> String?)?
     var onError: ((String) -> Void)?
@@ -67,6 +69,7 @@ final class AskpassBroker {
         token = UUID().uuidString + UUID().uuidString
         connection = connectionID.uuidString
         self.profileID = profileID
+        suppliedKeyPassphrase = false
         passwordAttempts = 0; suppliedPassword = false; suppliedSavedPassword = false
         authenticationCancelled = false
         lastHostKeyQuestion = nil; active = true
@@ -114,7 +117,7 @@ final class AskpassBroker {
             alert.informativeText = "Verify the server fingerprint before trusting this host.\n\n" + (lastHostKeyQuestion ?? "The fingerprint is displayed in the SSH terminal output.")
             alert.addButton(withTitle: "Trust and Connect")
             alert.addButton(withTitle: "Cancel")
-            let approved = alert.runModal() == .alertFirstButtonReturn
+            let approved = alert.runWithoutAnimation() == .alertFirstButtonReturn
             return .init(accepted: active && approved, value: approved ? "yes" : "no")
         }
         guard request.kind.isEmpty else { return .init(accepted: false) }
@@ -123,6 +126,14 @@ final class AskpassBroker {
         if passwordPrompt && passwordAttempts >= 3 { return .init(accepted: false) }
         if passwordPrompt { passwordAttempts += 1 }
         do {
+            if !passwordPrompt, request.prompt.hasPrefix("Enter passphrase for key "),
+               let keyPassphraseID, !suppliedKeyPassphrase {
+                suppliedKeyPassphrase = true
+                if let vault = credentials as? VaultStore { try vault.ensureAvailable() }
+                if let secret = try credentials.read(id: keyPassphraseID) {
+                    return .init(accepted: true, value: secret)
+                }
+            }
             if passwordPrompt && passwordAttempts == 1 && useSavedPassword, let secret = try credentials.read(id: profileID) {
                 suppliedPassword = true; suppliedSavedPassword = true
                 return .init(accepted: true, value: secret)

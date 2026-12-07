@@ -34,7 +34,7 @@ struct FullBackupExportView: View {
 
     private var externalKeySessions: [SessionProfile] {
         model.profiles.filter {
-            $0.connectionType == .ssh && $0.authentication.supportsKey &&
+            $0.connectionType.usesSSH && $0.authentication.supportsKey &&
                 $0.keyID == nil && $0.identityFile?.isEmpty == false
         }
     }
@@ -100,6 +100,7 @@ struct FullBackupExportView: View {
         formatter.dateFormat = "dd-MM-yyyy"
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "muty-backup-" + formatter.string(from: Date()) + ".mutybackup"
+        panel.animationBehavior = .none
         guard panel.runModal() == .OK, let url = panel.url else { return }
         busy = true; error = nil
         log.start("Back Up", path: url.path)

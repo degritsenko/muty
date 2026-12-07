@@ -687,7 +687,7 @@ final class RegressionTests {
             connection.start()
             let rejected = scenario.hasPrefix("changed")
             let deadline = Date().addingTimeInterval(12)
-            while connection.running && !connection.transportReady && Date() < deadline {
+            while connection.running && !connection.canOpenSFTP && Date() < deadline {
                 _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
             }
             if rejected {
@@ -718,6 +718,16 @@ final class RegressionTests {
         }
     }
 
+    @MainActor private func waitForInteractiveShell(_ connection: SSHConnection) throws {
+        let deadline = Date().addingTimeInterval(12)
+        while connection.running && connection.terminal.process.shellPid <= 0 && Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard connection.running, connection.terminal.process.shellPid > 0 else {
+            throw MutyError("Interactive shell did not start: " + (connection.error ?? connection.status))
+        }
+    }
+
     @MainActor func testFullPasswordConnection(wrongPassword: Bool = false) throws {
         let env = ProcessInfo.processInfo.environment
         guard let port = env["MUTY_TEST_PORT"].flatMap(Int.init), let fixtures = env["MUTY_TEST_FIXTURES"] else {
@@ -738,8 +748,7 @@ final class RegressionTests {
         defer { connection.disconnect() }
         connection.terminal.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
         connection.start()
-        let pid = connection.terminal.process.shellPid
-        guard pid > 0 else { throw MutyError("SSHConnection failed to launch") }
+        guard connection.running else { throw MutyError(connection.error ?? "SSHConnection failed to launch") }
         if wrongPassword {
             let application = NSApplication.shared
             var prompts = 0
@@ -766,10 +775,15 @@ final class RegressionTests {
             guard try store.read(id: profile.id) == "deliberately-wrong-test-password" else {
                 throw MutyError("Cancelling retry changed saved password")
             }
-            assert(kill(pid, 0) == -1 && errno == ESRCH)
+            let cleanup = Date().addingTimeInterval(4)
+            while !connection.disconnectFinished && Date() < cleanup {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            assert(connection.disconnectFinished)
             return
         }
-        // Input waits in the remote shell's PTY until authentication completes.
+        try waitForInteractiveShell(connection)
+        let pid = connection.terminal.process.shellPid
         connection.terminal.send(txt: "printf 'MUTY_FULL_CHAIN_OK\\n'\n")
         let deadline = Date().addingTimeInterval(12)
         var succeeded = false
@@ -801,24 +815,21 @@ final class RegressionTests {
         profile.host = "127.0.0.1"; profile.port = port; profile.user = "tester"
         profile.authentication = .identityFile; profile.identityFile = fixtures + "/client"
         var connections: [SSHConnection] = []
-        var pids: [pid_t] = []
         defer { connections.forEach { $0.disconnect() } }
         for _ in 0..<12 {
             let c = SSHConnection(profile: profile, manual: false,
                 knownHostsFile: URL(fileURLWithPath: fixtures + "/known_hosts"))
             connections.append(c)
             c.start()
-            let pid = c.terminal.process.shellPid
-            guard pid > 0 else { throw MutyError("Lifecycle child did not start") }
-            pids.append(pid)
+            guard c.running else { throw MutyError("Lifecycle transport did not start") }
             c.disconnect(); c.disconnect()
         }
         let deadline = Date().addingTimeInterval(6)
-        while Date() < deadline && pids.contains(where: { kill($0, 0) == 0 }) {
+        while Date() < deadline && connections.contains(where: { !$0.disconnectFinished }) {
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
         assert(connections.allSatisfy { !$0.running && $0.status == "Disconnected" })
-        assert(pids.allSatisfy { kill($0, 0) == -1 && errno == ESRCH })
+        assert(connections.allSatisfy { $0.disconnectFinished })
         // A subsequent session must still authenticate after cancellation stress.
         try testPTYSSH()
     }
@@ -839,6 +850,8 @@ final class RegressionTests {
         let all = [waiting, first, second]
         defer { all.forEach { $0.disconnect() } }
         all.forEach { $0.start() }
+        try waitForInteractiveShell(first)
+        try waitForInteractiveShell(second)
         let pids = all.map { $0.terminal.process.shellPid }
         func output(_ c: SSHConnection) -> String {
             String(decoding: c.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
@@ -861,7 +874,7 @@ final class RegressionTests {
             throw MutyError("Parallel/auth-prompt setup failed")
         }
         waiting.disconnect(); first.disconnect()
-        guard wait({ kill(pids[0], 0) == -1 && kill(pids[1], 0) == -1 }) else {
+        guard wait({ waiting.disconnectFinished && first.disconnectFinished && kill(pids[1], 0) == -1 }) else {
             throw MutyError("Cancelled sessions leaked processes")
         }
         assert(second.running)
@@ -916,6 +929,7 @@ final class RegressionTests {
             sshOptions: ["-o", "ServerAliveInterval=1", "-o", "ServerAliveCountMax=2"])
         defer { c.disconnect() }
         c.start()
+        try waitForInteractiveShell(c)
         let pid = c.terminal.process.shellPid
         c.terminal.send(txt: "printf 'NETWORK_READY\\n'\n")
         let deadline = Date().addingTimeInterval(10)
@@ -932,7 +946,7 @@ final class RegressionTests {
         stop.standardOutput = FileHandle.nullDevice; stop.standardError = FileHandle.nullDevice
         try stop.run()
         let end = Date().addingTimeInterval(8)
-        while (c.running || stop.isRunning) && Date() < end {
+        while (c.running || !c.disconnectFinished || kill(pid, 0) == 0 || stop.isRunning) && Date() < end {
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
         guard !stop.isRunning, stop.terminationStatus == 0 else { throw MutyError("Could not stop disposable server") }
@@ -2083,19 +2097,20 @@ final class RegressionTests {
         let inheritedButtons = AppModel(store: store, keychain: LockedCredentials())
         assert(inheritedButtons.tabs[0].buttonBarSelection == nil)
         assert(inheritedButtons.tabs[1].buttonBarSelection == .defaultSet)
-        model.split("four", secondary: model.tabs[1].id)
+        model.split("right", secondary: model.tabs[1].id)
         model.splitColumnFraction = 0.6
         model.splitRowFraction = 0.4
-        model.moveTab(model.tabs[1].id, to: 3)
+        model.selectTab(model.tabs[1].id)
+        model.persistWorkspace()
         let reopened = AppModel(store: store, keychain: LockedCredentials())
-        assert(reopened.splitMode == "four")
+        assert(reopened.splitMode == "right")
         assert(reopened.splitColumnFraction == 0.6 && reopened.splitRowFraction == 0.4)
-        assert(reopened.splitSlots == [reopened.tabs[0].id, nil, nil, reopened.tabs[1].id])
+        assert(reopened.splitSlots == [reopened.tabs[0].id, reopened.tabs[1].id])
         assert(reopened.selectedTab == reopened.tabs[1].id)
         reopened.reorderTabs(from: reopened.tabs[1].id, to: reopened.tabs[0].id)
         let reordered = AppModel(store: store, keychain: LockedCredentials())
         assert(reordered.tabs.map(\.tabName) == ["Two", "One"])
-        assert(reordered.splitSlots == [reordered.tabs[1].id, nil, nil, reordered.tabs[0].id])
+        assert(reordered.splitSlots == [reordered.tabs[1].id, reordered.tabs[0].id])
         assert(reordered.selectedTab == reordered.tabs[0].id)
 
         try workspace.save(WorkspaceDocument(tabs: [
@@ -2111,45 +2126,20 @@ final class RegressionTests {
         assert(missing.selectedTab == missing.tabs[1].id)
         assert(missing.splitSlots == [nil, missing.tabs[1].id])
 
-        missing.split("four")
-        let extra = SSHConnection(profile: profile, manual: true, deferredStart: true)
-        missing.tabs.append(extra)
-        missing.moveTab(extra.id, to: 3)
-        let slots = missing.splitSlots
-        missing.cycleTab(1)
-        assert(missing.selectedTab == missing.tabs[1].id && missing.splitSlots == slots)
-        missing.cycleTab(-1)
-        assert(missing.selectedTab == extra.id && missing.splitSlots == slots)
-        missing.selectTab(missing.tabs[0].id)
-        assert(missing.splitSlots[1] == missing.tabs[0].id)
-        assert(missing.splitSlots[3] == extra.id)
         let moved = missing.tabs[0]
-        missing.moveTab(moved.id, to: 3, before: extra.id)
-        assert(missing.splitGroups[3].tabs == [moved.id, extra.id])
-        assert(missing.tabs[0] === moved)
-        let migrated = AppModel(store: store, keychain: LockedCredentials())
-        assert(migrated.splitGroups[3].tabs == [migrated.tabs[0].id, migrated.tabs[2].id])
-        assert(migrated.splitSlots[3] == migrated.tabs[0].id)
-        let original = TerminalPaneLayout(mode: "three", size: CGSize(width: 800, height: 600), x: 0.5, y: 0.5)
-        let mirrored = TerminalPaneLayout(mode: "three-left", size: CGSize(width: 800, height: 600), x: 0.5, y: 0.5)
-        assert(original.frames.map(\.height) == [600, 300, 299] && original.rowStart == 401 && original.rowWidth == 399)
-        assert(mirrored.frames.map(\.height) == [300, 299, 600] && mirrored.rowStart == 0 && mirrored.rowWidth == 400)
-        migrated.split("three")
-        let groups = migrated.splitGroups.map(\.tabs)
-        let selected = migrated.selectedTab
-        migrated.splitColumnFraction = 0.6
-        migrated.splitRowFraction = 0.4
-        migrated.split("three-left")
-        assert(migrated.splitGroups.map(\.tabs) == groups && migrated.selectedTab == selected)
-        let restoredMirror = AppModel(store: store, keychain: LockedCredentials())
-        assert(restoredMirror.splitMode == "three-left")
-        assert(restoredMirror.splitColumnFraction == 0.6 && restoredMirror.splitRowFraction == 0.4)
-        assert(restoredMirror.splitGroups.map { $0.tabs.count } == groups.map(\.count))
-        assert(restoredMirror.selectedConnection?.tabName == migrated.selectedConnection?.tabName)
+        missing.moveTab(moved.id, to: 0)
+        let groups = missing.splitGroups.map(\.tabs)
+        let selected = missing.selectedTab
+        missing.split("bottom")
+        assert(missing.splitGroups.map(\.tabs) == groups && missing.selectedTab == selected)
+        let stacked = AppModel(store: store, keychain: LockedCredentials())
+        assert(stacked.splitMode == "bottom")
+        assert(stacked.splitSlots == [stacked.tabs[0].id, stacked.tabs[1].id])
+        let layout = TerminalPaneLayout(mode: "bottom", size: CGSize(width: 800, height: 600), x: 0.5, y: 0.5)
+        assert(layout.frames.map(\.height) == [300, 299] && layout.column == nil && layout.row == 300)
         missing.split("none")
-        assert(missing.tabs.map(\.id) == [missing.tabs[0].id, moved.id, extra.id])
-        missing.cycleTab(1)
-        assert(missing.selectedTab == extra.id)
+        assert(missing.tabs.first === moved)
+        assert(missing.splitSlots.isEmpty)
     }
 
     func testMobaXtermSessions() throws {

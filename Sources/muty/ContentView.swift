@@ -89,7 +89,10 @@ struct ContentView: View {
                 }
                 .clipped()
         }
-        .animation(.easeInOut(duration: 0.18), value: sessionManagerVisible)
+        .transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
         .onChange(of: sessionManagerVisible) { _, visible in
             if visible { sessionSearchFocused = true }
             else {
@@ -132,21 +135,21 @@ struct ContentView: View {
             }
         }
         .background(TabKeyboardShortcuts(model: model).frame(width: 0, height: 0))
-        .sheet(isPresented: $model.fullBackupExport) { FullBackupExportView(model: model) }
-        .sheet(item: $model.lockedBackup) { BackupUnlockView(model: model, backup: $0) }
-        .sheet(item: $model.configurationImport) { ConfigurationImportView(model: model, backup: $0) }
-        .sheet(item: $model.importPreview) { SessionImportView(model: model, preview: $0) }
-        .sheet(item: $model.mobaXtermImport) { MobaXtermImportView(model: model, preview: $0) }
-        .sheet(isPresented: $model.quickConnect) {
+        .sheetWithoutAnimation(isPresented: $model.fullBackupExport) { FullBackupExportView(model: model) }
+        .sheetWithoutAnimation(item: $model.lockedBackup) { BackupUnlockView(model: model, backup: $0) }
+        .sheetWithoutAnimation(item: $model.configurationImport) { ConfigurationImportView(model: model, backup: $0) }
+        .sheetWithoutAnimation(item: $model.importPreview) { SessionImportView(model: model, preview: $0) }
+        .sheetWithoutAnimation(item: $model.mobaXtermImport) { MobaXtermImportView(model: model, preview: $0) }
+        .sheetWithoutAnimation(isPresented: $model.quickConnect) {
             QuickConnectView(
                 dismiss: { model.quickConnect = false },
                 model: model,
                 presentingWindow: { NSApp.keyWindow }
             )
-            .frame(minWidth: 520, idealWidth: 600, minHeight: 460, idealHeight: 500)
+            .frame(minWidth: 520, idealWidth: 600)
         }
-        .sheet(item: $model.bulkEditing) { BulkSessionEditor(model: model, request: $0) }
-        .sheet(item: $model.editing) { ProfileEditor(model: model, draft: $0) }
+        .sheetWithoutAnimation(item: $model.bulkEditing) { BulkSessionEditor(model: model, request: $0) }
+        .sheetWithoutAnimation(item: $model.editing) { ProfileEditor(model: model, draft: $0) }
         .modifier(TemporaryTabEditorSheet(model: model))
         .onChange(of: model.newFolderPrompt) { _, value in showFolderPrompt = value }
         .alert("New Folder", isPresented: $showFolderPrompt) {
@@ -181,6 +184,7 @@ struct ContentView: View {
                                             set: { if !$0 { model.errorMessage = nil } })) {
             Button("OK") { model.errorMessage = nil }
         } message: { Text(model.errorMessage ?? "") }
+        .withoutPresentationAnimation(when: [showFolderPrompt, showRenamePrompt, model.errorMessage != nil])
         .onAppear { fontSize = min(30, max(9, fontSize.isFinite ? fontSize : 13)) }
     }
     private func deleteFromManager(_ rows: Set<SessionRowID>) {
@@ -493,7 +497,7 @@ struct ContentView: View {
 private struct TemporaryTabEditorSheet: ViewModifier {
     @ObservedObject var model: AppModel
     func body(content: Content) -> some View {
-        content.sheet(item: Binding(get: { model.editingTabConnection }, set: { model.editingTab = $0?.id })) { connection in
+        content.sheetWithoutAnimation(item: Binding(get: { model.editingTabConnection }, set: { model.editingTab = $0?.id })) { connection in
             ProfileEditor(model: model, draft: ProfileDraft(connection.profile, fromTemporaryTab: true), onSave: { updated in
                 try model.updateTemporaryTab(connection, profile: updated)
             })
@@ -506,7 +510,7 @@ private struct SessionButtonBar: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        if !connection.showingSFTP || model.splitMode != "none" {
+        if model.splitMode != "none" || !connection.showingSFTP {
             VStack(spacing: 0) {
                 Divider()
                 SendStringButtonBar(model: model, tabSelection: $connection.buttonBarSelection)
@@ -552,6 +556,7 @@ struct SessionTab: View {
     let selected: Bool
     let select: () -> Void
     let close: () -> Void
+    let dragHandle: TabDragHandle
     @ViewState private var tunnelsVisible = false
     @ViewState private var renaming = false
     @ViewState private var nameDraft = ""
@@ -579,55 +584,71 @@ struct SessionTab: View {
                         Text("⌘\(index + 1)").font(.system(size: 9)).foregroundStyle(.secondary)
                     }
                     if connection.isLogging { Image(systemName: "record.circle.fill").foregroundStyle(.red).help("Logging session output") }
-                    Text(connection.tabName ?? connection.profile.name).lineLimit(1)
+                    Text(connection.tabName ?? connection.profile.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     if let color = (model.profiles.first(where: { $0.id == connection.profile.id }) ?? connection.profile).color {
                         Circle().fill(sessionColor(color)).frame(width: 8, height: 8).help(color)
                     }
                 }.padding(.vertical, 1)
-            }.buttonStyle(.plain)
+            }
+            .buttonStyle(.plain)
+            .overlay {
+                GeometryReader { geometry in
+                    dragHandle
+                        .workspaceFrame(geometry.frame(in: .named("mutyWorkspace")))
+                        .accessibilityHidden(true)
+                }
+            }
             Button(action: close) { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
                 .buttonStyle(.borderless).help("Close tab")
         }
-        .padding(.horizontal, 9).frame(minWidth: 100, maxWidth: 240)
+        .padding(.horizontal, 9)
+        .frame(minWidth: 100, maxWidth: 240)
         .background(selected ? Color.accentColor.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+        .clipped()
         .contentShape(Rectangle())
         .contextMenu {
             if connection.profile.connectionType != .files {
-            Button(connection.profile.connectionType == .localShell ? "Restart Shell" : "Reconnect") { model.reconnect(connection) }
-            Button(connection.profile.connectionType == .localShell ? "Stop Shell" : "Disconnect") { connection.disconnect(preservingLocalBrowser: true) }.disabled(!connection.running)
-            if !connection.running && connection.profile.connectionType == .ssh && connection.profile.authentication.supportsPassword {
-                Button("Enter Password Again…") { model.reconnect(connection, promptForPassword: true) }
-            }
-            Divider()
-            SessionLoggingMenu(connection: connection)
-            Divider()
-            }
-            if connection.activeTunnels != nil {
-                Button("Manage Tunnels…") { tunnelsVisible = true }
+                if connection.profile.connectionType != .files {
+                    Button(connection.profile.connectionType == .localShell ? "Restart Shell" : "Reconnect") { model.reconnect(connection) }
+                    Button(connection.profile.connectionType == .localShell ? "Stop Shell" : "Disconnect") { connection.disconnect(preservingLocalBrowser: true) }.disabled(!connection.running)
+                    if !connection.running && connection.profile.connectionType == .ssh && connection.profile.authentication.supportsPassword {
+                        Button("Enter Password Again…") { model.reconnect(connection, promptForPassword: true) }
+                    }
+                    Divider()
+                    SessionLoggingMenu(connection: connection)
+                    Divider()
+                }
+                if connection.activeTunnels != nil {
+                    Button("Manage Tunnels…") { tunnelsVisible = true }
+                }
             }
             Button("Rename Tab…") {
                 nameDraft = connection.tabName ?? connection.profile.name
                 renaming = true
             }
-            Button("Duplicate Tab") { model.duplicateTab(connection) }
-            let savedProfile = model.profiles.first { $0.id == connection.profile.id }
-            if !connection.temporary || connection.profile.connectionType != .files {
-                Button(connection.temporary ? "Temporary Tab Settings…" : "Saved Session Settings…") {
-                    if connection.temporary { model.editingTab = connection.id }
-                    else if let savedProfile { model.editing = ProfileDraft(savedProfile) }
-                }.disabled(!connection.temporary && savedProfile == nil)
-            }
             if connection.profile.connectionType != .files {
-                if connection.temporary {
-                    Button("Save as Session…") { model.saveTemporaryProfile(connection) }
-                } else if let savedProfile {
-                    SessionPasswordAction(profile: savedProfile, model: model)
+                Button("Duplicate Tab") { model.duplicateTab(connection) }
+                let savedProfile = model.profiles.first { $0.id == connection.profile.id }
+                if !connection.temporary || connection.profile.connectionType != .files {
+                    Button(connection.temporary ? "Temporary Tab Settings…" : "Saved Session Settings…") {
+                        if connection.temporary { model.editingTab = connection.id }
+                        else if let savedProfile { model.editing = ProfileDraft(savedProfile) }
+                    }.disabled(!connection.temporary && savedProfile == nil)
+                }
+                if connection.profile.connectionType != .files {
+                    if connection.temporary {
+                        Button("Save as Session…") { model.saveTemporaryProfile(connection) }
+                    } else if let savedProfile {
+                        SessionPasswordAction(profile: savedProfile, model: model)
+                    }
                 }
             }
             Divider()
             Button("Close Tab") { model.close(connection) }
         }
-        .sheet(isPresented: $tunnelsVisible) {
+        .sheetWithoutAnimation(isPresented: $tunnelsVisible) {
             if let tunnels = connection.activeTunnels { ActiveTunnelsView(manager: tunnels, model: model, connection: connection) }
         }
         .alert("Rename Tab", isPresented: $renaming) {
@@ -640,6 +661,7 @@ struct SessionTab: View {
         } message: {
             Text("Changes only this tab. Leave empty to use the session name.")
         }
+        .withoutPresentationAnimation(when: renaming)
         .help(connection.profile.endpoint)
     }
 }
@@ -675,6 +697,12 @@ private struct SessionPane: View {
     private func findInTerminal(backward: Bool) {
         guard !terminalQuery.isEmpty else { return }
         matchFound = backward ? connection.terminal.findPrevious(terminalQuery) : connection.terminal.findNext(terminalQuery)
+    }
+
+    private var paneVisible: Bool {
+        model.splitGroups.isEmpty
+            ? model.selectedTab == connection.id
+            : model.splitGroups.contains { $0.selected == connection.id }
     }
 
     var body: some View {
@@ -734,7 +762,7 @@ private struct SessionPane: View {
                     }
                 }
             }
-            if showStatusBar && connection.profile.connectionType != .files && (model.splitMode != "none" || connection.profile.connectionType == .ssh || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
+            if showStatusBar && connection.profile.connectionType != .files && (model.splitMode != "none" || connection.profile.connectionType.usesSSH || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
                 VStack(spacing: 0) {
                     Divider()
                     ConnectionStatusBar(connection: connection)
@@ -778,7 +806,7 @@ private struct SessionPane: View {
                     connection.fileBrowser?.activateEditorIfOpen()
                 }
             }
-        }.sheet(isPresented: $tunnelsVisible) {
+        }.sheetWithoutAnimation(isPresented: $tunnelsVisible) {
             if let tunnels = connection.activeTunnels { ActiveTunnelsView(manager: tunnels, model: model, connection: connection) }
         }.onAppear {
             applySettings()

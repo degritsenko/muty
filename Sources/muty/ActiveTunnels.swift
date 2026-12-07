@@ -185,7 +185,7 @@ struct ActiveTunnelsView: View {
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }.padding(16).frame(minWidth: 660, idealWidth: 750, minHeight: 330)
-        .sheet(item: $editing) { rule in
+        .sheetWithoutAnimation(item: $editing) { rule in
             ActiveTunnelEditor(rule: rule, server: profile.host) { value in
                 try manager.validateListener(value)
                 Task {

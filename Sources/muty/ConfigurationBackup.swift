@@ -62,6 +62,7 @@ struct PortableSession: Codable, Identifiable {
     var icon: String?
     var terminalTheme: String?
     var buttonBarSet: String?
+    var sftpLocalPath: String?
     var filesLeftPath: String?
     var filesRightPath: String?
     var filesShowHidden: Bool?
@@ -76,6 +77,7 @@ struct PortableSession: Codable, Identifiable {
     var credentialID: UUID? = nil
 
     init(_ p: SessionProfile, keyName: String?, keyFingerprint: String?, includeCredentialLink: Bool = false) {
+        sftpLocalPath = p.sftpLocalPath
         terminalTheme = p.terminalTheme
         buttonBarSet = p.buttonBarSet
         credentialID = includeCredentialLink ? p.credentialID : nil
@@ -91,10 +93,11 @@ struct PortableSession: Codable, Identifiable {
     }
     func profile(keyID: UUID?) throws -> SessionProfile {
         guard AuthenticationMode.selectable.contains(authentication) else { throw MutyError("Unsupported authentication method.") }
-        if connectionType == .ssh && authentication.supportsKey && keyID == nil {
+        if connectionType.usesSSH && authentication.supportsKey && keyID == nil {
             throw MutyError("Select an SSH key or exclude this session.")
         }
         var p = SessionProfile()
+        p.sftpLocalPath = sftpLocalPath
         p.terminalTheme = terminalTheme
         p.buttonBarSet = buttonBarSet
         p.description = description ?? ""
@@ -124,7 +127,7 @@ struct ConfigurationImportPlan {
             case let (incomingID?, currentID?):
                 guard let incoming = backup.sessions.first(where: { $0.id == incomingID }),
                       let current = existing.first(where: { $0.id == currentID }),
-                      incoming.connectionType == .ssh, current.connectionType == .ssh,
+                      incoming.connectionType.usesSSH, current.connectionType.usesSSH,
                       incoming.jumpHostID == nil, current.jumpHostID == nil else { return false }
                 return incoming.host == current.host && incoming.port == current.port && incoming.user == current.user
             default:

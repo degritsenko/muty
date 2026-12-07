@@ -166,8 +166,8 @@ struct CredentialsSettingsView: View {
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }.padding(16)
-        .sheet(item: $editing) { CredentialEditor(model: model, credential: $0) }
-        .sheet(item: $editingSession) { ProfileEditor(model: model, draft: $0) }
+        .sheetWithoutAnimation(item: $editing) { CredentialEditor(model: model, credential: $0) }
+        .sheetWithoutAnimation(item: $editingSession) { ProfileEditor(model: model, draft: $0) }
         .onChange(of: search) { _, _ in selected = nil }
         .onChange(of: filter) { _, _ in selected = nil }
         .onChange(of: vault.isLocked) { _, locked in
@@ -264,6 +264,7 @@ struct SavedPasswordView: View {
         } message: {
             Text(error ?? "")
         }
+        .withoutPresentationAnimation(when: error != nil)
     }
 }
 
