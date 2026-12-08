@@ -258,7 +258,9 @@ struct SessionImportView: View {
                 ForEach(Array(preview.skipped.enumerated()), id: \.offset) { _, reason in
                     Text(reason).font(.caption).foregroundStyle(.orange)
                 }
-            }.frame(height: 300)
+            }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                .persistentScrollIndicators()
+                .frame(height: 300)
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Spacer()

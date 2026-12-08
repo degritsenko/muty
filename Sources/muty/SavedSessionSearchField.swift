@@ -180,7 +180,9 @@ struct SavedSessionSearchField: NSViewRepresentable {
                                 }.buttonStyle(.plain).id(profile.id)
                             }
                     }
-                }.onAppear {
+                }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                    .persistentScrollIndicators()
+                    .onAppear {
                     if !results.isEmpty { proxy.scrollTo(results[selected].id) }
                 }
             }.frame(width: 340, height: height))

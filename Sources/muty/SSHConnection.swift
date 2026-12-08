@@ -30,7 +30,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private var pendingKeyPassphrases: [UUID: String] = [:]
     private var pendingTargetPassword: (() throws -> Void)?
     private var pendingJumpPassword: (() throws -> Void)?
-    @Published var showingSFTP = false { didSet { if !showingSFTP { restoreSFTPOnReady = false; onTerminalShown?() }; onWorkspaceModeChanged?() } }
+    @Published var showingSFTP = false { didSet { if !showingSFTP { restoreSFTPOnReady = false; onTerminalShown?() } } }
     @Published private(set) var fileBrowser: SFTPBrowserModel?
     var hasActiveFilesOperation: Bool {
         profile.connectionType == .files && (fileBrowser?.copyingFiles == true || fileBrowser?.removing == true || fileBrowser?.transferQueue.running == true)
@@ -59,7 +59,6 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     var onTerminalOutput: (() -> Void)?
     var restoreSFTPOnReady = false
     var onSFTPReady: (() -> Void)?
-    var onWorkspaceModeChanged: (() -> Void)?
     var onTerminalShown: (() -> Void)?
     @Published private(set) var isLogging = false
     @Published private(set) var logURL: URL?
@@ -208,7 +207,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             guard let transport = sharedTransport else { throw MutyError("SSH transport is unavailable.") }
             terminal.onTransportInput = { [weak transport] data in transport?.send(data) }
             try transport.start(arguments: args, environment: env.map { "\($0.key)=\($0.value)" },
-                                onData: { [weak self] data in self?.terminal.feed(byteArray: data) },
+                                onData: { [weak self] data in self?.terminal.feedOutput(data) },
                                 onExit: { [weak self] in self?.transportEnded() })
         } catch {
             discardPendingPasswords()
@@ -517,7 +516,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private func transportEnded() {
         guard !stopping else { return }
         if let diagnostic = sharedTransport?.diagnosticOutput, !diagnostic.isEmpty {
-            terminal.feed(text: "\r\n" + diagnostic + "\r\n")
+            terminal.feedOutput(Array(("\r\n" + diagnostic + "\r\n").utf8)[...])
         }
         disconnect()
     }
@@ -675,7 +674,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         }
         if !stopping, exitCode != 0, let transport = sharedTransport {
             let diagnostics = transport.diagnosticOutput
-            if !diagnostics.isEmpty { terminal.feed(byteArray: Array(diagnostics.utf8)[...]) }
+            if !diagnostics.isEmpty { terminal.feedOutput(Array(diagnostics.utf8)[...]) }
         }
         negotiatedCipher = nil
         // Keep the writer until Stop/Disconnect/tab close: SwiftTerm may deliver
@@ -703,6 +702,13 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
     var onTransportInput: ((ArraySlice<UInt8>) -> Void)?
     var onConsoleInput: ((String) -> Void)?
     var onConsolePaste: ((String, MultilinePasteOptions) -> Void)?
+
+    func feedOutput(_ bytes: ArraySlice<UInt8>) {
+        let reportsMouse = allowMouseReporting
+        if getTerminal().mouseMode == .off { allowMouseReporting = false }
+        defer { allowMouseReporting = reportsMouse }
+        feed(byteArray: bytes)
+    }
 
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
         if let onTransportInput {
@@ -851,8 +857,25 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
     private var highlightTransformer = OutputHighlightTransformer()
     /// Overridable in tests; the app always uses the shared store.
     var highlightStore: OutputHighlightStore?
+    private var normalSelectionColors: (background: NSColor, foreground: NSColor)?
+
+    func setSearchSelectionHighlight(_ enabled: Bool) {
+        if enabled {
+            if normalSelectionColors == nil {
+                normalSelectionColors = (selectedTextBackgroundColor, selectedTextForegroundColor)
+            }
+            selectedTextBackgroundColor = NSColor(srgbRed: 1, green: 0.82, blue: 0.12, alpha: 1)
+            selectedTextForegroundColor = .black
+        } else if let colors = normalSelectionColors {
+            selectedTextBackgroundColor = colors.background
+            selectedTextForegroundColor = colors.foreground
+            normalSelectionColors = nil
+        }
+    }
+
     var onTerminalClick: (() -> Void)?
     override func mouseDown(with event: NSEvent) {
+        setSearchSelectionHighlight(false)
         onTerminalClick?()
         super.mouseDown(with: event)
     }
@@ -908,14 +931,14 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
                 // an escape sequence cannot inject SGR bytes into it.
                 highlightTransformer.consume(slice)
                 if highlightTransformer.containsVisibleText { onVisibleOutput?() }
-                super.dataReceived(slice: slice)
+                feedOutput(slice)
                 return
             }
             let segments = highlightTransformer.process(slice, ruleSet: store.ruleSet)
             if highlightTransformer.containsVisibleText { onVisibleOutput?() }
             OutputHighlightApplier.feed(segments,
                 currentForeground: { self.getTerminal().currentAttribute.fg },
-                feed: { self.feed(byteArray: $0[...]) })
+                feed: { self.feedOutput($0[...]) })
         }
     }
     var reconnectOnReturn: (() -> Bool)?

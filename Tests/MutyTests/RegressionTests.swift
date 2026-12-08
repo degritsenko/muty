@@ -2028,118 +2028,32 @@ final class RegressionTests {
         let persistedCatalog = try store.loadCatalog()
         assert(persistedCatalog.folderIcons["Imported/Only"] == FolderIcon.database.rawValue)
     }
-    @MainActor func testFilesTabPersistence() throws {
+    @MainActor func testWorkspaceSplitTabs() {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let defaults = UserDefaults.standard
-        let previous = defaults.object(forKey: "restoreTabsOnLaunch")
-        defaults.set(true, forKey: "restoreTabsOnLaunch")
-        defer {
-            defaults.set(previous, forKey: "restoreTabsOnLaunch")
-            try? FileManager.default.removeItem(at: directory)
-        }
-        let store = ProfileStore(directory: directory)
-        let model = AppModel(store: store, keychain: LockedCredentials())
-        var profile = SessionProfile()
-        profile.connectionType = .files; profile.name = "Files"
-        let tab = SSHConnection(profile: profile, manual: false, temporary: true, deferredStart: true)
-        tab.showingSFTP = true; tab.tabName = "Project files"
-        var shellProfile = SessionProfile()
-        shellProfile.connectionType = .localShell; shellProfile.name = "Local Shell"
-        var sshProfile = SessionProfile()
-        sshProfile.host = "restore.invalid"; sshProfile.user = "test"; sshProfile.savePassword = true
-        let shell = SSHConnection(profile: shellProfile, manual: false, temporary: true, deferredStart: true)
-        let ssh = SSHConnection(profile: sshProfile, manual: false, temporary: true, deferredStart: true)
-        model.tabs = [tab, shell, ssh]; model.selectedTab = tab.id
-        model.persistWorkspace()
-        let restored = AppModel(store: store, keychain: LockedCredentials())
-        assert(restored.tabs.count == 3)
-        assert(restored.tabs[1].temporary && restored.tabs[1].profile.connectionType == .localShell)
-        assert(restored.tabs[2].temporary && restored.tabs[2].profile.host == "restore.invalid")
-        assert(!restored.tabs[2].running && !restored.tabs[2].profile.savePassword)
-        let files = restored.tabs[0]
-        assert(files.profile.connectionType == .files && files.profile.id == profile.id)
-        assert(files.temporary && files.showingSFTP && !files.running)
-        assert(files.tabName == "Project files" && restored.selectedTab == files.id)
-        restored.persistWorkspace()
-        let saved = try WorkspaceStore(directory: directory).load()
-        assert(saved?.tabs.first?.connectionType == .files)
-    }
-
-    @MainActor func testWorkspaceSplitPersistence() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let defaults = UserDefaults.standard
-        let key = "restoreTabsOnLaunch"
-        let oldPreference = defaults.object(forKey: key)
-        defaults.set(true, forKey: key)
-        defer {
-            defaults.set(oldPreference, forKey: key)
-            try? FileManager.default.removeItem(at: directory)
-        }
-        var profile = SessionProfile()
-        profile.host = "split.invalid"; profile.user = "tester"
-        let store = ProfileStore(directory: directory)
-        try store.save([profile])
-        let workspace = WorkspaceStore(directory: directory)
-        try workspace.save(WorkspaceDocument(tabs: [
-            .init(profileID: profile.id, name: "One"), .init(profileID: profile.id, name: "Two")
-        ], selectedIndex: 0))
-        let model = AppModel(store: store, keychain: LockedCredentials())
-        assert(model.splitMode == "none")
-        let buttonSetID = UUID()
-        model.tabs[0].buttonBarSelection = .named(buttonSetID)
-        model.tabs[1].buttonBarSelection = .defaultSet
-        model.persistWorkspace()
-        let restoredButtons = AppModel(store: store, keychain: LockedCredentials())
-        assert(restoredButtons.tabs[0].buttonBarSelection == .named(buttonSetID))
-        assert(restoredButtons.tabs[1].buttonBarSelection == .defaultSet)
-        restoredButtons.tabs[0].buttonBarSelection = nil
-        restoredButtons.persistWorkspace()
-        let inheritedButtons = AppModel(store: store, keychain: LockedCredentials())
-        assert(inheritedButtons.tabs[0].buttonBarSelection == nil)
-        assert(inheritedButtons.tabs[1].buttonBarSelection == .defaultSet)
-        model.split("right", secondary: model.tabs[1].id)
-        model.splitColumnFraction = 0.6
-        model.splitRowFraction = 0.4
-        model.selectTab(model.tabs[1].id)
-        model.persistWorkspace()
-        let reopened = AppModel(store: store, keychain: LockedCredentials())
-        assert(reopened.splitMode == "right")
-        assert(reopened.splitColumnFraction == 0.6 && reopened.splitRowFraction == 0.4)
-        assert(reopened.splitSlots == [reopened.tabs[0].id, reopened.tabs[1].id])
-        assert(reopened.selectedTab == reopened.tabs[1].id)
-        reopened.reorderTabs(from: reopened.tabs[1].id, to: reopened.tabs[0].id)
-        let reordered = AppModel(store: store, keychain: LockedCredentials())
-        assert(reordered.tabs.map(\.tabName) == ["Two", "One"])
-        assert(reordered.splitSlots == [reordered.tabs[1].id, reordered.tabs[0].id])
-        assert(reordered.selectedTab == reordered.tabs[0].id)
-
-        try workspace.save(WorkspaceDocument(tabs: [
-            .init(profileID: profile.id, name: "Hidden"), .init(profileID: profile.id, name: "Visible")
-        ], selectedIndex: nil, split: .init(mode: "right", slots: [nil, 1], activeIndex: 0)))
-        let missing = AppModel(store: store, keychain: LockedCredentials())
-        assert(missing.splitSlots == [nil, missing.tabs[1].id])
-        assert(missing.selectedTab == missing.tabs[1].id)
-        missing.cycleTab(1)
-        assert(missing.selectedTab == missing.tabs[0].id)
-        assert(missing.splitSlots == [nil, missing.tabs[0].id])
-        missing.cycleTab(-1)
-        assert(missing.selectedTab == missing.tabs[1].id)
-        assert(missing.splitSlots == [nil, missing.tabs[1].id])
-
-        let moved = missing.tabs[0]
-        missing.moveTab(moved.id, to: 0)
-        let groups = missing.splitGroups.map(\.tabs)
-        let selected = missing.selectedTab
-        missing.split("bottom")
-        assert(missing.splitGroups.map(\.tabs) == groups && missing.selectedTab == selected)
-        let stacked = AppModel(store: store, keychain: LockedCredentials())
-        assert(stacked.splitMode == "bottom")
-        assert(stacked.splitSlots == [stacked.tabs[0].id, stacked.tabs[1].id])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(store: ProfileStore(directory: directory), keychain: LockedCredentials())
+        let first = SSHConnection(profile: SessionProfile(), manual: false, deferredStart: true)
+        let second = SSHConnection(profile: SessionProfile(), manual: false, deferredStart: true)
+        model.tabs = [first, second]
+        model.selectTab(first.id)
+        model.split("right", secondary: second.id)
+        assert(model.splitSlots == [first.id, second.id])
+        model.moveTab(first.id, to: 1)
+        assert(model.splitSlots == [nil, first.id])
+        model.cycleTab(-1)
+        assert(model.splitSlots == [nil, second.id])
+        model.cycleTab(1)
+        assert(model.splitSlots == [nil, first.id])
+        model.moveTab(first.id, to: 0)
+        let groups = model.splitGroups.map(\.tabs)
+        model.split("bottom")
+        assert(model.splitMode == "bottom")
+        assert(model.splitGroups.map(\.tabs) == groups && model.selectedTab == first.id)
         let layout = TerminalPaneLayout(mode: "bottom", size: CGSize(width: 800, height: 600), x: 0.5, y: 0.5)
         assert(layout.frames.map(\.height) == [300, 299] && layout.column == nil && layout.row == 300)
-        missing.split("none")
-        assert(missing.tabs.first === moved)
-        assert(missing.splitSlots.isEmpty)
+        model.split("none")
+        assert(model.tabs.first === first)
+        assert(model.splitSlots.isEmpty)
     }
 
     func testMobaXtermSessions() throws {
@@ -2528,8 +2442,7 @@ final class RegressionTests {
             ("backups.importChecksJumpRoute", tests.testConfigurationImportChecksJumpRoute),
             ("backups.restoreFolderColors", tests.testConfigurationRestorePreservesFolderColors),
             ("profiles.currentFolderAndAtomicSave", tests.testCurrentFolderAndAtomicProfileSave),
-            ("workspace.filesPersistence", tests.testFilesTabPersistence),
-            ("workspace.splitPersistence", tests.testWorkspaceSplitPersistence),
+            ("workspace.splitTabs", tests.testWorkspaceSplitTabs),
             ("folders.colorPersistenceAndInheritance", tests.testFolderColorPersistenceAndInheritance),
             ("buttons.setsMigrationAndBackup", tests.testButtonSetsMigrationAndBackup),
             ("sessions.importMobaXterm", tests.testMobaXtermSessions),

@@ -73,6 +73,17 @@ struct SessionProfileIcon: View {
     }
 }
 
+struct SessionProfileLabel: View {
+    let profile: SessionProfile
+
+    var body: some View {
+        HStack(spacing: 6) {
+            SessionProfileIcon(profile: profile)
+            Text(profile.name).lineLimit(1)
+        }
+    }
+}
+
 struct FolderIconView: View {
     let icon: String?
     let color: Color

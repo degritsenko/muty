@@ -27,6 +27,8 @@ struct SFTPBrowserView: View {
                         }
                         .frame(width: max(640, geometry.size.width), height: geometry.size.height)
                     }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .persistentScrollIndicators()
                 }
             SFTPTransfersView(queue: browser.transferQueue, browser: browser)
             if browser.disconnected || (!browser.transferQueue.running && visibleOperationID == browser.operationID && browser.silentOperationID != browser.operationID) {
@@ -108,7 +110,7 @@ private struct SFTPBookmarksMenu: View {
     @ObservedObject private var bookmarks = SFTPBookmarks.shared
 
     private var destinationBookmarks: [SFTPBookmark] {
-        guard let destination = browser.bookmarkDestination else { return [] }
+        guard let destination = browser.bookmarkDestination(remote: remote) else { return [] }
         return (bookmarks.byDestination[destination] ?? []).sorted {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
@@ -116,13 +118,13 @@ private struct SFTPBookmarksMenu: View {
 
     var body: some View {
         Menu("Bookmarks", systemImage: "bookmark") {
-            Button(browser.localOnly ? "Add Current Folder…" : "Add Current Directories…") {
+            Button(browser.localOnly || !remote ? "Add Current Folder…" : "Add Current Directories…") {
                 browser.promptForBookmark(remote: remote)
             }
             if !destinationBookmarks.isEmpty {
                 Divider()
                 ForEach(destinationBookmarks) { bookmark in
-                    if browser.localOnly, bookmark.directoryPath == nil, bookmark.localPath != bookmark.remotePath {
+                    if browser.localOnly || !remote, bookmark.directoryPath == nil, bookmark.localPath != bookmark.remotePath {
                         Menu(bookmark.name) {
                             Button("Left · " + bookmark.localPath) {
                                 browser.openBookmark(bookmark, remote: remote, directoryPath: bookmark.localPath)
@@ -137,7 +139,7 @@ private struct SFTPBookmarksMenu: View {
                 }
                 Menu("Remove Bookmark") {
                     ForEach(destinationBookmarks) { bookmark in
-                        Button(bookmark.name, role: .destructive) { browser.removeBookmark(bookmark) }
+                        Button(bookmark.name, role: .destructive) { browser.removeBookmark(bookmark, remote: remote) }
                     }
                 }
             }
@@ -147,7 +149,7 @@ private struct SFTPBookmarksMenu: View {
         .fixedSize()
         .help("Bookmarks")
         .accessibilityLabel("Bookmarks")
-        .disabled(browser.busy || browser.disconnected || browser.remotePath.isEmpty)
+        .disabled(browser.busy || browser.disconnected || (remote ? browser.remotePath : browser.localPath).isEmpty)
     }
 }
 
@@ -263,6 +265,8 @@ private struct SFTPFilePane: View {
                         permissionRow("Other", read: $otherRead, write: $otherWrite, execute: $otherExecute)
                     }
                 }.formStyle(.grouped)
+                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                    .persistentScrollIndicators()
                 if !browser.localOnly {
                     Text("Owner and group are read-only on this SFTP connection.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -333,7 +337,7 @@ private struct SFTPFilePane: View {
                     .help("Move selected items to the other pane (F6, or Fn+F6)")
                     .disabled(!canMoveToOtherPane)
                 }
-                if (remote || browser.localOnly) && browser.bookmarkDestination != nil {
+                if browser.bookmarkDestination(remote: remote) != nil {
                     SFTPBookmarksMenu(browser: browser, remote: remote)
                 }
             }
@@ -1105,6 +1109,19 @@ private struct SFTPTableConfiguration: NSViewRepresentable {
                 var ancestor = self.superview
                 while let current = ancestor {
                     if let table = self.findTable(in: current) {
+                        table.enclosingScrollView?.horizontalScrollElasticity = .none
+                        table.enclosingScrollView?.verticalScrollElasticity = .none
+                        table.enclosingScrollView?.scrollerStyle = .legacy
+                        table.enclosingScrollView?.autohidesScrollers = true
+                        if let scroll = table.enclosingScrollView {
+                            var resized = false
+                            for scroller in [scroll.verticalScroller, scroll.horizontalScroller].compactMap({ $0 })
+                                where scroller.controlSize != .small {
+                                scroller.controlSize = .small
+                                resized = true
+                            }
+                            if resized { scroll.tile() }
+                        }
                         if table.nextResponder !== self.editResponder {
                             self.detachEditResponder()
                             self.editResponder.nextResponder = table.nextResponder

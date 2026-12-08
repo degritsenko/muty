@@ -132,6 +132,12 @@ struct RemoteTextConflict: LocalizedError {
         let pathLabel = NSTextField(wrappingLabelWithString: (endpoint.map { $0 + " · " } ?? "") + path)
         pathLabel.isSelectable = true; pathLabel.font = .systemFont(ofSize: 12); pathLabel.lineBreakMode = .byTruncatingMiddle
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true
+        scroll.verticalScrollElasticity = .none
+        scroll.scrollerStyle = .legacy
+        scroll.autohidesScrollers = true
+        scroll.verticalScroller?.controlSize = .small
+        scroll.horizontalScroller?.controlSize = .small
+        scroll.tile()
         scroll.borderType = .bezelBorder
         if local { reloadButton.title = "Reload from Disk…" }
         editor.isRichText = false; editor.isEditable = !readOnly; editor.isSelectable = true

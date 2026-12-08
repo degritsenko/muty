@@ -84,20 +84,22 @@ struct CredentialsSettingsView: View {
                     .textFieldStyle(.roundedBorder)
                 Picker("Show", selection: $filter) {
                     Text("All").tag("All")
-                    Text("Shared").tag("Shared")
                     Text("Sessions").tag("Sessions")
+                    Text("Shared").tag("Shared")
                 }.pickerStyle(.segmented).labelsHidden()
                 HStack(alignment: .top, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("\(visibleEntries.count) entries").font(.caption).foregroundStyle(.secondary)
                             Spacer()
-                            Button {
-                                editing = SavedCredential(title: "", username: NSUserName(), password: "")
-                            } label: {
-                                Image(systemName: "plus")
-                            }.buttonStyle(.borderless).disabled(model.readOnly)
-                                .help("Add shared credential").accessibilityLabel("Add shared credential")
+                            if filter == "Shared" {
+                                Button {
+                                    editing = SavedCredential(title: "", username: NSUserName(), password: "")
+                                } label: {
+                                    Image(systemName: "plus")
+                                }.buttonStyle(.borderless).disabled(model.readOnly)
+                                    .help("Add shared credential").accessibilityLabel("Add shared credential")
+                            }
                         }
                         List(visibleEntries, selection: $selected) { item in
                             HStack(spacing: 8) {
@@ -110,6 +112,8 @@ struct CredentialsSettingsView: View {
                                 }
                             }.padding(.vertical, 2).tag(item.id)
                         }.listStyle(.plain)
+                        .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                        .persistentScrollIndicators(controlSize: .small)
                         .scrollContentBackground(.hidden)
                         .overlay {
                             if visibleEntries.isEmpty {

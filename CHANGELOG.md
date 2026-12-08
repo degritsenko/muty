@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.9.12
+
+### Added
+
+- Choose multiple saved sessions to open at launch and set their order.
+- Share local folder bookmarks across Files profiles, temporary Files tabs, and the Local pane of every SFTP browser.
+
+### Fixed
+
+- Preserve terminal text selection while output is streaming when mouse reporting is disabled.
+- Increase terminal search match contrast with a bright background and dark text.
+- Allow horizontal scrolling to the end of long lines in the multi-line paste dialog.
+- Prevent overscroll when content fits in Files, SFTP, settings, tab and button bars, and dialogs.
+- Select the folder just exited when navigating to its parent in Files and SFTP.
+- Give saved SSH and Local Shell session settings more vertical space by default.
+- Preserve the startup session list when switching launch modes and use an empty window when the active list is cleared.
+- Correct nested folder indentation in the startup session picker and avoid its native outline-view update path.
+- Keep scroll indicators visible while scrolling is available, scoped to the target viewport, and use compact indicators on both axes throughout the app.
+- Preserve Files bookmarks across restarts and merge older local bookmark collections into the shared collection.
+- Prefill new SFTP bookmark names from the current folder.
+
+### Changed
+
+- Replace previous-tab restoration with an explicit startup session list.
+- Order Credentials tabs as All, Sessions, Shared and show credential creation only in Shared.
+- Rename the terminal Option key setting to "Use Option as Alt" and remove the terminal settings reset action.
+- Share the folder tree and search UI between startup session selection and Open Saved Session in split panes.
+
 ## 0.9.11
 
 ### Added

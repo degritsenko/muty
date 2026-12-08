@@ -93,7 +93,7 @@ final class AppModel: ObservableObject {
     }
 
     func split(_ mode: String, secondary: UUID? = nil) {
-        defer { clearVisibleOutputIndicators(); persistWorkspace() }
+        defer { clearVisibleOutputIndicators() }
         guard let count = Self.paneCount(for: mode), !tabs.isEmpty else { resetSplit(); return }
         var groups = splitGroups
         if groups.isEmpty {
@@ -141,7 +141,6 @@ final class AppModel: ObservableObject {
         activeSplitIndex = group
         selectedTab = id
         clearVisibleOutputIndicators()
-        persistWorkspace()
         return true
     }
 
@@ -149,7 +148,6 @@ final class AppModel: ObservableObject {
         guard splitGroups.indices.contains(index), activeSplitIndex != index else { return }
         activeSplitIndex = index
         selectedTab = splitGroups[index].selected
-        persistWorkspace()
     }
 
     func selectTab(_ id: UUID) {
@@ -164,7 +162,6 @@ final class AppModel: ObservableObject {
         }
         selectedTab = id
         clearVisibleOutputIndicators()
-        persistWorkspace()
     }
 
     func cycleTab(_ direction: Int) {
@@ -230,10 +227,35 @@ final class AppModel: ObservableObject {
     private let store: ProfileStore
     let vault: VaultStore
     private let passwordStore: any CredentialStore
-    private let workspaceStore: WorkspaceStore
     private var startupHandled = false
-    private var workspaceReady = false
-    private var workspaceBlocked = false
+    @Published var startupSessionIDs: [UUID] = {
+        let defaults = UserDefaults.standard
+        let values = defaults.stringArray(forKey: "startupSessionIDs")
+            ?? defaults.string(forKey: "startupSessionID").map { [$0] } ?? []
+        var seen = Set<UUID>()
+        return values.compactMap(UUID.init(uuidString:)).filter { seen.insert($0).inserted }
+    }() {
+        didSet {
+            UserDefaults.standard.set(startupSessionIDs.map(\.uuidString), forKey: "startupSessionIDs")
+            if startupSessionIDs.isEmpty, !oldValue.isEmpty,
+               selectedStartupAction == nil || selectedStartupAction == "session" {
+                selectedStartupAction = "empty"
+            }
+        }
+    }
+    @Published private var selectedStartupAction = UserDefaults.standard.string(forKey: "startupAction") {
+        didSet { UserDefaults.standard.set(selectedStartupAction, forKey: "startupAction") }
+    }
+    private var fallbackStartupAction: String {
+        UserDefaults.standard.string(forKey: "startupEmptyAction") ?? "empty"
+    }
+    var startupAction: String {
+        get {
+            if selectedStartupAction == "session", startupSessionIDs.isEmpty { return "empty" }
+            return selectedStartupAction ?? (startupSessionIDs.isEmpty ? fallbackStartupAction : "session")
+        }
+        set { selectedStartupAction = newValue }
+    }
     var configurationFolders: [String] { emptyFolders }
     func folderColor(_ path: String?) -> String? {
         var current = path
@@ -300,7 +322,6 @@ final class AppModel: ObservableObject {
         self.store = store
         let vault = VaultStore(directory: store.directory)
         self.vault = vault; self.passwordStore = keychain ?? vault
-        self.workspaceStore = WorkspaceStore(directory: store.directory)
         do {
             let catalog = try store.loadCatalog()
             profiles = catalog.profiles
@@ -312,73 +333,6 @@ final class AppModel: ObservableObject {
         if vault.needsSetup && passwordStore is VaultStore {
             for index in profiles.indices { profiles[index].savePassword = false }
         }
-        if !readOnly && UserDefaults.standard.bool(forKey: "restoreTabsOnLaunch") {
-            do {
-                if let document = try workspaceStore.load() {
-                    var restoredTabs: [Int: UUID] = [:]
-                    for (index, saved) in document.tabs.enumerated() {
-                        let profile: SessionProfile
-                        if saved.connectionType == .files {
-                            var filesProfile = SessionProfile()
-                            filesProfile.id = saved.profileID
-                            filesProfile.connectionType = .files
-                            filesProfile.name = "Files"
-                            profile = filesProfile
-                        } else if var snapshot = saved.temporaryProfile {
-                            snapshot.savePassword = false
-                            profile = snapshot
-                        } else {
-                            guard let stored = profiles.first(where: { $0.id == saved.profileID }) else { continue }
-                            profile = stored
-                        }
-                        let temporary = saved.temporaryProfile != nil || saved.connectionType == .files
-                        let tab = SSHConnection(profile: profile, manual: false, temporary: temporary,
-                                                credentials: passwordStore, deferredStart: !(temporary && profile.connectionType == .localShell),
-                                                transferQueueID: saved.filesStateID ?? UUID())
-                        tab.restoreSFTPOnReady = saved.showingSFTP == true && (profile.connectionType == .files || (profile.connectionType.usesSSH && profile.sftpEnabled && !profile.tunnelOnly))
-                        tab.showingSFTP = tab.restoreSFTPOnReady
-                        tab.tabName = saved.name
-                        tab.buttonBarSelection = saved.buttonBarSelection
-                        configurePasswordSaving(tab)
-                        tabs.append(tab)
-                        restoredTabs[index] = tab.id
-                    }
-                    selectedTab = document.selectedIndex.flatMap { restoredTabs[$0] } ?? tabs.first?.id
-                    if let split = document.split, let count = Self.paneCount(for: split.mode) {
-                        if split.slots.count == count, split.slots.indices.contains(split.activeIndex) {
-                            var used = Set<UUID>()
-                            let savedGroups = split.groups?.count == count ? split.groups : nil
-                            var groups = split.slots.enumerated().map { index, slot -> TabGroup in
-                                let members = savedGroups?[index] ?? slot.map { [$0] } ?? []
-                                let ids = members.compactMap { saved -> UUID? in
-                                    guard let id = restoredTabs[saved], used.insert(id).inserted else { return nil }
-                                    return id
-                                }
-                                let active = slot.flatMap { restoredTabs[$0] }.flatMap { ids.contains($0) ? $0 : nil }
-                                return TabGroup(tabs: ids, selected: active ?? ids.first)
-                            }
-                            let fallback = groups.firstIndex(where: { $0.selected != nil }) ?? split.activeIndex
-                            activeSplitIndex = savedGroups == nil && groups[split.activeIndex].selected == nil ? fallback : split.activeIndex
-                            groups[activeSplitIndex].tabs += tabs.map(\.id).filter { !used.contains($0) }
-                            if groups[activeSplitIndex].selected == nil {
-                                groups[activeSplitIndex].selected = groups[activeSplitIndex].tabs.first
-                            }
-                            if !tabs.isEmpty {
-                                splitMode = split.mode
-                                splitGroups = groups
-                                selectedTab = groups[activeSplitIndex].selected
-                                splitColumnFraction = split.columnFraction.map { min(0.85, max(0.15, $0)) } ?? 0.5
-                                splitRowFraction = split.rowFraction.map { min(0.85, max(0.15, $0)) } ?? 0.5
-                            }
-                        }
-                    }
-                }
-            } catch {
-                workspaceBlocked = true
-                errorMessage = "Workspace could not be restored: " + error.localizedDescription
-            }
-        }
-        workspaceReady = true
     }
 
     private func saveCatalog(_ profiles: [SessionProfile], folders: [String], folderColors: [String: String]? = nil,
@@ -391,25 +345,23 @@ final class AppModel: ObservableObject {
     func openStartupSession() {
         guard !startupHandled else { return }
         startupHandled = true
-        guard !readOnly,
-              let value = UserDefaults.standard.string(forKey: "startupSessionID"),
-              let id = UUID(uuidString: value),
-              let profile = profiles.first(where: { $0.id == id }) else {
-            guard !readOnly else { return }
-            switch UserDefaults.standard.string(forKey: "startupEmptyAction") {
-            case "localShell":
-                var profile = SessionProfile()
-                profile.connectionType = .localShell; profile.name = "Local Shell"
-                connect(profile, temporary: true)
-            case "quickConnect": quickConnect = true
-            default: break
+        guard !readOnly else { return }
+        let action = startupAction
+        if action == "session" {
+            let startupProfiles = startupSessionIDs.compactMap { id in profiles.first { $0.id == id } }
+            if !startupProfiles.isEmpty {
+                for profile in startupProfiles { connect(profile) }
+                return
             }
-            return
         }
-        if let tab = tabs.first(where: { $0.profile.id == id }) {
-            if tab.running || profile.connectionType == .files { selectTab(tab.id) }
-            else { reconnect(tab) }
-        } else { connect(profile) }
+        switch action {
+        case "localShell":
+            var profile = SessionProfile()
+            profile.connectionType = .localShell; profile.name = "Local Shell"
+            connect(profile, temporary: true)
+        case "quickConnect": quickConnect = true
+        default: break
+        }
     }
 
     func sessionsForBulkEdit(_ rows: Set<SessionRowID>) -> [SessionProfile] {
@@ -518,15 +470,6 @@ final class AppModel: ObservableObject {
         profiles = updated
     }
 
-    func workspacePreferenceChanged(_ enabled: Bool) {
-        workspaceBlocked = false
-        if enabled { persistWorkspace() }
-        else {
-            do { try workspaceStore.clear() }
-            catch { errorMessage = "Could not clear saved workspace: " + error.localizedDescription }
-        }
-    }
-
     @discardableResult
     func saveButtonBarSelection(_ value: String?, for connection: SSHConnection) -> Bool {
         if connection.temporary {
@@ -572,41 +515,10 @@ final class AppModel: ObservableObject {
         if UserDefaults.standard.string(forKey: Self.localShellButtonBarKey) == value {
             UserDefaults.standard.set("", forKey: Self.localShellButtonBarKey)
         }
-        persistWorkspace()
-    }
-
-    func persistWorkspace() {
-        guard workspaceReady, !workspaceBlocked, !readOnly,
-              UserDefaults.standard.bool(forKey: "restoreTabsOnLaunch") else { return }
-        let valid = tabs.filter { tab in
-            tab.temporary || tab.profile.connectionType == .files || profiles.contains { $0.id == tab.profile.id }
-        }
-        let indices = Dictionary(uniqueKeysWithValues: valid.enumerated().map { ($1.id, $0) })
-        let split: WorkspaceDocument.Split? = splitMode == "none" ? nil : .init(
-            mode: splitMode, slots: splitSlots.map { $0.flatMap { indices[$0] } }, activeIndex: activeSplitIndex,
-            columnFraction: splitColumnFraction, rowFraction: splitRowFraction,
-            groups: splitGroups.map { $0.tabs.compactMap { indices[$0] } }
-        )
-        let document = WorkspaceDocument(
-            tabs: valid.map { tab in
-                var snapshot = tab.profile
-                snapshot.savePassword = false
-                return .init(connectionType: tab.temporary && snapshot.connectionType == .files ? .files : nil,
-                             filesStateID: snapshot.connectionType == .files ? tab.transferQueueID : nil,
-                             temporaryProfile: tab.temporary && snapshot.connectionType != .files ? snapshot : nil,
-                             profileID: snapshot.id, name: tab.tabName,
-                             showingSFTP: tab.showingSFTP || tab.restoreSFTPOnReady,
-                             buttonBarSelection: tab.buttonBarSelection)
-            },
-            selectedIndex: selectedTab.flatMap { indices[$0] }, split: split
-        )
-        do { try workspaceStore.save(document) }
-        catch let limit as WorkspaceStore.LimitError { reportCleanupError("Could not save workspace: " + limit.localizedDescription) }
-        catch { workspaceBlocked = true; reportCleanupError("Could not save workspace: " + error.localizedDescription) }
     }
 
     func renameTab(_ tab: SSHConnection, to name: String?) {
-        tab.tabName = name; persistWorkspace()
+        tab.tabName = name
     }
 
     func makeFullBackup(includePasswords: Bool = true, progress: ((String) -> Void)? = nil) async throws -> FullBackup {
@@ -957,7 +869,6 @@ final class AppModel: ObservableObject {
         profiles = updated; selectedProfile = p.id; selectedFolder = p.folder
         if old?.buttonBarSet != p.buttonBarSet {
             for tab in tabs where !tab.temporary && tab.profile.id == p.id { tab.buttonBarSelection = nil }
-            persistWorkspace()
         }
     }
 
@@ -1196,7 +1107,6 @@ final class AppModel: ObservableObject {
               let to = tabs.firstIndex(where: { $0.id == destination }), from != to else { return }
         let tab = tabs.remove(at: from)
         tabs.insert(tab, at: to)
-        persistWorkspace()
     }
 
     func saveTemporaryProfile(_ connection: SSHConnection) {
@@ -1351,7 +1261,6 @@ final class AppModel: ObservableObject {
             guard let self, let connection else { return }
             self.noteTerminalOutput(connection)
         }
-        connection.onWorkspaceModeChanged = { [weak self] in self?.persistWorkspace() }
         connection.onSFTPReady = { [weak self, weak connection] in
             guard let self, let connection, connection.restoreSFTPOnReady else { return }
             connection.restoreSFTPOnReady = false
@@ -1421,7 +1330,6 @@ final class AppModel: ObservableObject {
                 : splitGroups[activeSplitIndex].selected
         }
         clearVisibleOutputIndicators()
-        persistWorkspace()
     }
 
     private var reconnectingTabs: Set<UUID> = []
@@ -1654,7 +1562,6 @@ final class AppModel: ObservableObject {
             folderIcons = keptIcons
             if selectedProfile.map(ids.contains) == true { selectedProfile = nil }
             if inSelectedFolder(selectedFolder) { selectedFolder = nil }
-            persistWorkspace()
             operationStatus = "Deleted \(affected.count) sessions and \(removedFolders.count) folders."
         } catch { errorMessage = error.localizedDescription }
     }
@@ -1703,7 +1610,6 @@ final class AppModel: ObservableObject {
     func shutdown(completion: @escaping ([String]) -> Void) {
         shutdownErrors = []
         reconnectingTabs.removeAll()
-        persistWorkspace()
         let connections = tabs
         connections.forEach { $0.disconnect() }
         vault.lock()

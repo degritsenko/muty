@@ -123,6 +123,8 @@ struct TunnelOnlyPane: View {
                     if manager.entries.isEmpty { Text("No forwarding rules. Add a rule in Manage Tunnels.").foregroundStyle(.secondary) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .persistentScrollIndicators()
             Text("Listening confirms the listener, not destination availability. Local destinations are reached from the SSH server; Remote destinations from this Mac. SOCKS5 must be configured in the client application.")
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -183,6 +185,8 @@ struct ActiveTunnelsView: View {
                     Text(entry.state).font(.caption).foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary).textSelection(.enabled)
                 }.padding(.vertical, 4).disabled(manager.busy || manager.ended)
             }
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .persistentScrollIndicators()
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
         }.padding(16).frame(minWidth: 660, idealWidth: 750, minHeight: 330)
         .sheetWithoutAnimation(item: $editing) { rule in

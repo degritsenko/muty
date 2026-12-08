@@ -32,6 +32,17 @@ struct MultilinePasteOptions {
         _ = label("Clipboard contents:", y: 382, width: 680)
         let scroll = NSScrollView(frame: NSRect(x: 20, y: 65, width: 680, height: 300))
         scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true
+        scroll.verticalScrollElasticity = .none
+        scroll.horizontalScrollElasticity = .none
+        scroll.scrollerStyle = .legacy
+        scroll.autohidesScrollers = true
+        if let verticalScroller = scroll.verticalScroller {
+            verticalScroller.controlSize = .small
+        }
+        if let horizontalScroller = scroll.horizontalScroller {
+            horizontalScroller.controlSize = .small
+        }
+        scroll.tile()
         scroll.borderType = .bezelBorder
         preview.frame = NSRect(x: 0, y: 0, width: 680, height: 300)
         preview.isEditable = true; preview.isSelectable = true; preview.isRichText = false
@@ -44,7 +55,7 @@ struct MultilinePasteOptions {
         preview.string = text
         preview.textContainerInset = NSSize(width: 6, height: 6)
         preview.isHorizontallyResizable = true; preview.isVerticallyResizable = true
-        preview.autoresizingMask = [.width]
+        preview.autoresizingMask = []
         preview.minSize = NSSize(width: 680, height: 300)
         preview.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         preview.textContainer?.containerSize = preview.maxSize

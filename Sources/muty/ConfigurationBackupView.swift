@@ -108,7 +108,9 @@ struct ConfigurationImportView: View {
                         if let note = plan.notes[entry.id] { Text(note).font(.caption).foregroundStyle(.secondary) }
                     }
                 }.padding(.vertical, 3)
-            }.frame(height: 300)
+            }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                .persistentScrollIndicators()
+                .frame(height: 300)
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {
                 Spacer()

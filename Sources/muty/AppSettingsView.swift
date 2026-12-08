@@ -190,11 +190,90 @@ struct AppSettingsView: View {
 private struct GeneralSettingsView: View {
     @ObservedObject var model: AppModel
     @AppStorage("checkUpdatesOnLaunch") private var checkUpdatesOnLaunch = true
-    @AppStorage("restoreTabsOnLaunch") private var restoreTabs = false
-    @AppStorage("startupSessionID") private var startupSessionID = ""
-    @AppStorage("startupEmptyAction") private var startupEmptyAction = "empty"
+    @AppStorage("sessionManagerFontSize") private var managerFontSize = 12
     @ViewState private var choosingStartup = false
     @ViewState private var startupQuery = ""
+    @ViewState private var pendingStartupIDs: [UUID] = []
+
+    private func chooseStartupSessions() {
+        startupQuery = ""
+        pendingStartupIDs = model.startupSessionIDs
+        choosingStartup = true
+    }
+
+    private func moveStartupSession(_ id: UUID, by offset: Int) {
+        guard let index = model.startupSessionIDs.firstIndex(of: id),
+              model.startupSessionIDs.indices.contains(index + offset) else { return }
+        model.startupSessionIDs.swapAt(index, index + offset)
+    }
+
+    private func startupSessionName(_ profile: SessionProfile) -> String {
+        [profile.folder, profile.name].compactMap { $0 }.joined(separator: " / ")
+    }
+
+    private var managerTextSize: CGFloat { CGFloat(min(15, max(10, managerFontSize))) }
+
+    private func startupSelectionRow(_ profile: SessionProfile) -> some View {
+        Toggle(isOn: Binding(
+            get: { pendingStartupIDs.contains(profile.id) },
+            set: { enabled in
+                if enabled {
+                    if !pendingStartupIDs.contains(profile.id) { pendingStartupIDs.append(profile.id) }
+                } else {
+                    pendingStartupIDs.removeAll { $0 == profile.id }
+                }
+            }
+        )) {
+            SessionProfileLabel(profile: profile)
+        }
+        .toggleStyle(.checkbox)
+        .frame(maxWidth: .infinity, minHeight: managerTextSize + 6, alignment: .leading)
+        .help(profile.endpoint)
+    }
+
+    private var startupList: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Startup order").font(.subheadline.weight(.semibold))
+                Spacer()
+                Button(action: chooseStartupSessions) { Label("Add…", systemImage: "plus") }
+            }
+            .padding(10)
+
+            ForEach(model.startupSessionIDs, id: \.self) { id in
+                if let profile = model.profiles.first(where: { $0.id == id }) {
+                    Divider()
+                    HStack(spacing: 8) {
+                        SessionProfileIcon(profile: profile)
+                        Text(startupSessionName(profile))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(startupSessionName(profile))
+                        Spacer(minLength: 8)
+                        Button { moveStartupSession(id, by: -1) } label: { Image(systemName: "arrow.up") }
+                            .accessibilityLabel("Move up").help("Move up")
+                            .disabled(id == model.startupSessionIDs.first)
+                        Button { moveStartupSession(id, by: 1) } label: { Image(systemName: "arrow.down") }
+                            .accessibilityLabel("Move down").help("Move down")
+                            .disabled(id == model.startupSessionIDs.last)
+                        Button { model.startupSessionIDs.removeAll { $0 == id } } label: { Image(systemName: "minus.circle") }
+                            .accessibilityLabel("Remove from startup").help("Remove from startup")
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                }
+            }
+        }
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .disabled(model.readOnly)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -208,12 +287,12 @@ private struct GeneralSettingsView: View {
                         Picker(
                             "Open",
                             selection: Binding(
-                                get: { startupSessionID.isEmpty ? startupEmptyAction : "session" },
+                                get: { model.startupAction },
                                 set: { value in
-                                    if value == "session" {
-                                        startupQuery = ""; choosingStartup = true
+                                    if value == "session", model.startupSessionIDs.isEmpty {
+                                        chooseStartupSessions()
                                     } else {
-                                        startupSessionID = ""; startupEmptyAction = value
+                                        model.startupAction = value
                                     }
                                 }
                             )
@@ -221,46 +300,41 @@ private struct GeneralSettingsView: View {
                             Text("Empty window").tag("empty")
                             Text("Local Shell").tag("localShell")
                             Text("Quick Connect").tag("quickConnect")
-                            Text("Saved session…").tag("session")
+                            Text("Saved Sessions…").tag("session")
                         }.labelsHidden()
                     }
-                    if !startupSessionID.isEmpty {
-                        GridRow {
-                            Text("Saved session").foregroundStyle(.secondary)
-                            Button(model.profiles.first { $0.id.uuidString == startupSessionID }?.name ?? "Unavailable") {
-                                startupQuery = ""; choosingStartup = true
-                            }
-                        }
-                    }
-                    GridRow {
-                        Text(""); Toggle("Restore previous tabs", isOn: $restoreTabs)
-                    }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                Text("Restored SSH tabs wait for reconnect. The selected startup session connects automatically.")
-                    .font(.caption).foregroundStyle(.secondary)
+                if model.startupAction == "session" {
+                    startupList
+                }
             }.frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
         }
+        .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+        .persistentScrollIndicators(controlSize: .small)
         .sheetWithoutAnimation(isPresented: $choosingStartup) {
-            let query = startupQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            let profiles = query.isEmpty ? model.profiles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending } : SavedSessionSearch.matches(model.profiles, query: query)
             VStack(alignment: .leading, spacing: 12) {
-                Text("Choose Startup Session").font(.headline)
+                Text("Choose Startup Sessions").font(.headline)
                 TextField("Search sessions or folders", text: $startupQuery)
-                if profiles.isEmpty {
-                    Text(query.isEmpty ? "No saved sessions" : "No matching sessions").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    List { PaneSessionBranch(parent: nil, profiles: profiles, searching: !query.isEmpty, model: model) { profile in
-                        startupSessionID = profile.id.uuidString; choosingStartup = false
-                    } }
+                SavedSessionPickerTree(model: model, search: startupQuery, row: startupSelectionRow)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { choosingStartup = false }.keyboardShortcut(.cancelAction)
+                    Button("Done") {
+                        let available = Set(model.profiles.map(\.id))
+                        model.startupSessionIDs = pendingStartupIDs.filter { available.contains($0) }
+                        if !model.startupSessionIDs.isEmpty { model.startupAction = "session" }
+                        choosingStartup = false
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.readOnly)
                 }
-                HStack { Spacer(); Button("Cancel") { choosingStartup = false }.keyboardShortcut(.cancelAction) }
             }.padding().frame(width: 420, height: 360)
         }
-        .onChange(of: restoreTabs) { _, value in model.workspacePreferenceChanged(value) }
         .onChange(of: model.profiles.map(\.id), initial: true) { _, ids in
-            guard !model.readOnly, !startupSessionID.isEmpty,
-                  !ids.contains(where: { $0.uuidString == startupSessionID }) else { return }
-            startupSessionID = ""
+            guard !model.readOnly else { return }
+            let available = Set(ids)
+            let retained = model.startupSessionIDs.filter { available.contains($0) }
+            if retained != model.startupSessionIDs { model.startupSessionIDs = retained }
         }
     }
 }
@@ -272,7 +346,6 @@ private struct TerminalSettingsView: View {
     @AppStorage("terminalScrollback") private var scrollback = 10000.0
     @AppStorage("optionAsMetaKey") private var meta = true
     @AppStorage("confirmMultilinePaste") private var confirmPaste = true
-    @ViewState private var restoringTerminalDefaults = false
 
     private var monospacedFonts: [(family: String, name: String)] {
         let manager = NSFontManager.shared
@@ -346,30 +419,17 @@ private struct TerminalSettingsView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 terminalPreview
                 Toggle("Confirm multi-line paste", isOn: $confirmPaste)
-                Toggle("Option as Meta", isOn: $meta)
+                Toggle("Use Option as Alt", isOn: $meta)
                 Text("Sends Alt/Meta shortcuts to the shell. Turn off to type macOS Option characters.")
                     .font(.caption).foregroundStyle(.secondary)
-                Button("Restore Defaults…") { restoringTerminalDefaults = true }
             }.frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
         }
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .persistentScrollIndicators(controlSize: .small)
             .onAppear {
                 let resolved = TerminalColorScheme.resolve(theme).rawValue
                 if resolved != theme { theme = resolved }
             }
-            .alert("Restore Terminal Defaults?", isPresented: $restoringTerminalDefaults) {
-                Button("Cancel", role: .cancel) {}
-                Button("Restore Defaults", role: .destructive) {
-                    size = 13
-                    font = ""
-                    theme = TerminalColorScheme.mutyDark.rawValue
-                    scrollback = 10000
-                    meta = true
-                    confirmPaste = true
-                }
-            } message: {
-                Text("This resets the settings on this page.")
-            }
-            .withoutPresentationAnimation(when: restoringTerminalDefaults)
     }
 
     private var terminalPreview: some View {
@@ -426,6 +486,8 @@ private struct KeyLibraryView: View {
                 }
             }
             .listStyle(.plain)
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .persistentScrollIndicators(controlSize: .small)
             .scrollContentBackground(.hidden)
             if let key = library.keys.first(where: { $0.id == selected }) {
                 HStack {

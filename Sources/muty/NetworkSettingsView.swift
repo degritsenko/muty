@@ -60,7 +60,9 @@ struct JumpHostPicker: View {
                             select($0.id)
                         }
                     }
-                }.frame(height: 240)
+                }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                    .persistentScrollIndicators()
+                    .frame(height: 240)
             }
         }
         .padding(12)
@@ -98,6 +100,8 @@ struct ForwardingSettingsView: View {
                             }.padding(.vertical, 3).tag(rule.id)
                         }
                     }.listStyle(.plain)
+                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                    .persistentScrollIndicators()
                     .scrollContentBackground(.hidden)
                     HStack {
                         Button { add() } label: { Image(systemName: "plus") }.help("Add forwarding rule").disabled(profile.forwards.count >= 32)

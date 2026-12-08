@@ -100,7 +100,9 @@ struct SFTPTransfersView: View {
                                         .help("Transfer this item from the beginning")
                                 }
                             }
-                        }.frame(height: 100)
+                        }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                            .persistentScrollIndicators()
+                            .frame(height: 100)
                     }
                 }
                 if let error = queue.persistenceError {

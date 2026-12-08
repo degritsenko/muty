@@ -176,6 +176,8 @@ struct KnownHostsSettingsView: View {
                 }
             }
             .listStyle(.plain)
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .persistentScrollIndicators(controlSize: .small)
             .scrollContentBackground(.hidden)
             HStack {
                 Text("\(store.entries.count) stored keys").font(.caption).foregroundStyle(.secondary)

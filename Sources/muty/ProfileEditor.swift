@@ -179,6 +179,7 @@ struct ProfileEditor: View {
                     Text("Description").font(.caption).foregroundStyle(.secondary)
                     TextEditor(text: $profile.description)
                         .font(.body)
+                        .persistentScrollIndicators()
                         .scrollContentBackground(.hidden)
                         .padding(4)
                         .background(Color(nsColor: .textBackgroundColor))
@@ -190,9 +191,17 @@ struct ProfileEditor: View {
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .padding(.vertical, 4)
         }
+        .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+        .persistentScrollIndicators()
     }
 
     var body: some View {
+        let savedType = draft.fromTemporaryTab ? nil : draft.original?.connectionType
+        let additionalHeight: CGFloat = switch savedType {
+        case .ssh: 110
+        case .localShell: 50
+        default: 0
+        }
         VStack(alignment: .leading, spacing: 14) {
             Text(title).font(.title2.bold())
             HStack(alignment: .top, spacing: 16) {
@@ -328,6 +337,8 @@ struct ProfileEditor: View {
                                     .font(.caption).foregroundStyle(.secondary)
                             }.frame(maxWidth: .infinity, alignment: .topLeading).padding(.vertical, 4)
                         }
+                        .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                        .persistentScrollIndicators()
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -362,7 +373,9 @@ struct ProfileEditor: View {
                     } catch { self.error = error.localizedDescription }
                 }.keyboardShortcut(.defaultAction)
             }
-        }.padding(22).frame(minWidth: 760, idealWidth: 820, minHeight: 440, idealHeight: 530)
+        }.padding(22).frame(minWidth: 760, idealWidth: 820,
+                            minHeight: 440 + additionalHeight,
+                            idealHeight: 530 + additionalHeight)
         .onChange(of: profile.connectionType) { previous, current in
             page = "General"; error = nil
             if previous != .ssh && current == .ssh { profile.sshEnabled = true }

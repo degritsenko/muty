@@ -352,6 +352,8 @@ struct ContentView: View {
                 .id(search)
                 .focused($managerListFocused)
                 .listStyle(.sidebar)
+                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                .persistentScrollIndicators()
                 .environment(\.defaultMinListRowHeight, CGFloat(managerTextSize + 6))
                 .font(managerTextFont)
                 .controlSize(.small)
@@ -709,11 +711,13 @@ private struct SessionPane: View {
 
     private func closeSearch() {
         searchVisible = false
+        connection.terminal.setSearchSelectionHighlight(false)
         connection.terminal.window?.makeFirstResponder(connection.terminal)
     }
 
     private func findInTerminal(backward: Bool) {
         guard !terminalQuery.isEmpty else { return }
+        connection.terminal.setSearchSelectionHighlight(true)
         matchFound = backward ? connection.terminal.findPrevious(terminalQuery) : connection.terminal.findNext(terminalQuery)
     }
 
@@ -908,8 +912,7 @@ private struct SessionRow: View {
     let textFont: Font
     var body: some View {
         HStack(spacing: 6) {
-            SessionProfileIcon(profile: profile)
-            Text(profile.name).font(textFont).lineLimit(1)
+            SessionProfileLabel(profile: profile).font(textFont)
             Spacer(minLength: 4)
             Button { model.toggleFavorite(profile) } label: {
                 Image(systemName: profile.favorite ? "star.fill" : "star")

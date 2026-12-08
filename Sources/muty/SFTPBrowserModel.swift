@@ -12,12 +12,42 @@ struct SFTPBookmark: Codable, Identifiable {
 
 @MainActor final class SFTPBookmarks: ObservableObject {
     static let shared = SFTPBookmarks()
+    static let filesDestination = "local-files"
     @Published private(set) var byDestination: [String: [SFTPBookmark]]
     private let key = "sftp-bookmarks"
 
     private init() {
-        byDestination = UserDefaults.standard.data(forKey: "sftp-bookmarks")
+        let stored = UserDefaults.standard.data(forKey: "sftp-bookmarks")
             .flatMap { try? JSONDecoder().decode([String: [SFTPBookmark]].self, from: $0) } ?? [:]
+        let migrated = Self.mergingFilesBookmarks(stored)
+        byDestination = migrated
+        if Set(migrated.keys) != Set(stored.keys),
+           let data = try? JSONEncoder().encode(migrated) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    static func mergingFilesBookmarks(_ stored: [String: [SFTPBookmark]]) -> [String: [SFTPBookmark]] {
+        var result = stored
+        var merged = stored[filesDestination] ?? []
+        let legacyKeys = stored.keys.filter { key in
+            guard key.hasSuffix("|11:Local Files") else { return false }
+            let scope = String(key.dropLast("|11:Local Files".count))
+            return scope == "quick-connect" || UUID(uuidString: scope) != nil
+        }.sorted()
+        for key in legacyKeys {
+            for bookmark in stored[key] ?? [] {
+                let path = bookmark.directoryPath ?? bookmark.localPath
+                guard !merged.contains(where: {
+                    $0.id == bookmark.id ||
+                    ($0.name == bookmark.name && ($0.directoryPath ?? $0.localPath) == path)
+                }) else { continue }
+                merged.append(bookmark)
+            }
+            result.removeValue(forKey: key)
+        }
+        if !merged.isEmpty { result[filesDestination] = merged }
+        return result
     }
 
     func save(_ bookmarks: [SFTPBookmark], for destination: String) throws {
@@ -195,8 +225,9 @@ struct SFTPBookmark: Codable, Identifiable {
         self.loginIsRoot = loginIsRoot
         self.endpoint = endpoint
         self.jumpEndpoint = jumpEndpoint
-        let bookmarkScope = temporary ? "quick-connect" : sessionID.uuidString
-        bookmarkDestination = endpoint.map { bookmarkScope + "|" + String($0.count) + ":" + $0 + (jumpEndpoint ?? "") }
+        let bookmarkScope = temporary ? "quick-connect" : (filesProfileID ?? sessionID).uuidString
+        bookmarkDestination = localOnly ? SFTPBookmarks.filesDestination
+            : endpoint.map { bookmarkScope + "|" + String($0.count) + ":" + $0 + (jumpEndpoint ?? "") }
         self.normalClient = client; self.sudoArguments = sudoArguments
         self.sudoPTYArguments = sudoPTYArguments
         self.sudoReadyMarker = sudoReadyMarker
@@ -283,17 +314,19 @@ struct SFTPBookmark: Codable, Identifiable {
         }
     }
 
+    func bookmarkDestination(remote: Bool) -> String? {
+        localOnly || !remote ? SFTPBookmarks.filesDestination : bookmarkDestination
+    }
+
     func promptForBookmark(remote: Bool = false) {
         let alert = NSAlert()
-        alert.messageText = localOnly ? "Add Folder Bookmark" : "Add SFTP Bookmark"
+        alert.messageText = localOnly || !remote ? "Add Folder Bookmark" : "Add SFTP Bookmark"
         alert.addButton(withTitle: "Add")
         alert.addButton(withTitle: "Cancel")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         field.placeholderString = "Name"
-        if localOnly {
-            let directory = remote ? remotePath : localPath
-            field.stringValue = (directory as NSString).lastPathComponent
-        }
+        let directory = remote ? remotePath : localPath
+        field.stringValue = (directory as NSString).lastPathComponent
         field.setAccessibilityLabel("Bookmark name")
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
@@ -302,7 +335,11 @@ struct SFTPBookmark: Codable, Identifiable {
 
     private func saveBookmark(named input: String, remote: Bool) {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, !disconnected, !name.isEmpty, let bookmarkDestination, !remotePath.isEmpty else { return }
+        let localBookmark = localOnly || !remote
+        let directory = remote ? remotePath : localPath
+        guard !busy, !disconnected, !name.isEmpty,
+              let bookmarkDestination = bookmarkDestination(remote: remote),
+              !(localBookmark ? directory : remotePath).isEmpty else { return }
         let store = SFTPBookmarks.shared
         let bookmarks = store.byDestination[bookmarkDestination] ?? []
         guard !bookmarks.contains(where: { $0.name.localizedCaseInsensitiveCompare(name) == .orderedSame }) else {
@@ -311,13 +348,13 @@ struct SFTPBookmark: Codable, Identifiable {
         }
         do {
             try store.save(bookmarks + [SFTPBookmark(name: name, localPath: localPath, remotePath: remotePath,
-                                                   directoryPath: localOnly ? (remote ? remotePath : localPath) : nil)],
+                                                   directoryPath: localBookmark ? directory : nil)],
                            for: bookmarkDestination)
         } catch { self.error = error.localizedDescription }
     }
 
-    func removeBookmark(_ bookmark: SFTPBookmark) {
-        guard let bookmarkDestination else { return }
+    func removeBookmark(_ bookmark: SFTPBookmark, remote: Bool) {
+        guard let bookmarkDestination = bookmarkDestination(remote: remote) else { return }
         let store = SFTPBookmarks.shared
         do {
             try store.save((store.byDestination[bookmarkDestination] ?? []).filter { $0.id != bookmark.id },
@@ -327,7 +364,7 @@ struct SFTPBookmark: Codable, Identifiable {
 
     func openBookmark(_ bookmark: SFTPBookmark, remote: Bool = false, directoryPath: String? = nil) {
         guard !busy, !disconnected else { return }
-        if localOnly {
+        if localOnly || !remote {
             let path = directoryPath ?? bookmark.directoryPath ?? bookmark.localPath
             if remote { navigateRemote(path) }
             else { navigateLocal(path) }
@@ -554,10 +591,11 @@ struct SFTPBookmark: Codable, Identifiable {
     }
 
     private func applyLocalDirectory(_ directory: (path: String, files: [BrowserFile]), historyPosition: Int? = nil) {
+        let selection = selectionAfterAscending(from: localPath, to: directory.path, files: directory.files, remote: false)
         localHistory.record(directory.path, position: historyPosition)
         localPath = directory.path; transferQueue.localPath = directory.path
         UserDefaults.standard.set(directory.path, forKey: "sftp-local-" + sessionID.uuidString)
-        localFiles = directory.files; localSelection = []; error = nil
+        localFiles = directory.files; localSelection = selection; error = nil
     }
     func localUp() { navigateLocal((localPath as NSString).deletingLastPathComponent) }
     func localHome() { navigateLocal(FileManager.default.homeDirectoryForCurrentUser.path) }
@@ -584,11 +622,19 @@ struct SFTPBookmark: Codable, Identifiable {
     }
 
     private func applyRemoteDirectory(_ directory: (path: String, listing: (files: [BrowserFile], skipped: Int)), historyPosition: Int? = nil) {
+        let selection = selectionAfterAscending(from: remotePath, to: directory.path, files: directory.listing.files, remote: true)
         remoteHistory.record(directory.path, position: historyPosition)
         remotePath = directory.path; transferQueue.remotePath = directory.path
         UserDefaults.standard.set(directory.path, forKey: "sftp-remote-" + sessionID.uuidString)
-        applyRemoteListing(directory.listing); remoteSelection = []
+        applyRemoteListing(directory.listing); remoteSelection = selection
         status = ""
+    }
+
+    private func selectionAfterAscending(from previousPath: String, to path: String, files: [BrowserFile], remote: Bool) -> Set<String> {
+        guard activePaneRemote == remote, previousPath != path, !previousPath.isEmpty,
+              (previousPath as NSString).deletingLastPathComponent == path,
+              files.contains(where: { $0.id == previousPath }) else { return [] }
+        return [previousPath]
     }
 
     private func applyRemoteListing(_ listing: (files: [BrowserFile], skipped: Int)) {

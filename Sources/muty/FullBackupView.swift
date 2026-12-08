@@ -55,6 +55,8 @@ struct FullBackupExportView: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                .persistentScrollIndicators()
                 .frame(height: min(CGFloat(externalKeySessions.count) * 22, 100))
                 .font(.caption)
             }

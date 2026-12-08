@@ -54,6 +54,8 @@ struct BackupOperationLogView: View {
                         .padding(10)
                     Color.clear.frame(height: 1).id("end")
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                .persistentScrollIndicators()
                 .frame(height: 300)
                 .background(Color(nsColor: .textBackgroundColor))
                 .onChange(of: log.entries.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }

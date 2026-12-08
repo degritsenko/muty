@@ -119,10 +119,10 @@ struct TerminalWorkspace<Pane: View>: View {
                         .contentShape(Rectangle()).offset(x: x - 3)
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mutyWorkspace")).onChanged { event in
                             model.splitColumnFraction = min(0.85, max(0.15, event.location.x / max(1, geometry.size.width)))
-                        }.onEnded { _ in model.persistWorkspace() })
+                        })
                         .onHover { inside in if inside { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() } }
                         .modifier(SplitDividerControls(label: "Resize columns", fraction: $model.splitColumnFraction,
-                                                       decrease: .leftArrow, increase: .rightArrow, save: model.persistWorkspace))
+                                                       decrease: .leftArrow, increase: .rightArrow))
                 }
                 if let y = layout.row {
                     Rectangle().fill(Color.black.opacity(0.001)).frame(maxWidth: .infinity).frame(height: 16)
@@ -131,10 +131,10 @@ struct TerminalWorkspace<Pane: View>: View {
                         .zIndex(1)
                         .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("mutyWorkspace")).onChanged { event in
                             model.splitRowFraction = min(0.85, max(0.15, event.location.y / max(1, geometry.size.height)))
-                        }.onEnded { _ in model.persistWorkspace() })
+                        })
                         .onHover { inside in if inside { NSCursor.resizeUpDown.set() } else { NSCursor.arrow.set() } }
                         .modifier(SplitDividerControls(label: "Resize rows", fraction: $model.splitRowFraction,
-                                                       decrease: .upArrow, increase: .downArrow, save: model.persistWorkspace))
+                                                       decrease: .upArrow, increase: .downArrow))
                 }
             }.sheetWithoutAnimation(isPresented: Binding(get: { sessionPickerIndex != nil }, set: { if !$0 { sessionPickerIndex = nil } })) {
                 savedSessionPicker
@@ -191,24 +191,15 @@ struct TerminalWorkspace<Pane: View>: View {
     }
 
     private var savedSessionPicker: some View {
-        let query = sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let profiles = query.isEmpty
-            ? model.profiles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            : SavedSessionSearch.matches(model.profiles, query: query)
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Open Saved Session").font(.headline)
             TextField("Search sessions or folders", text: $sessionQuery)
-            if profiles.isEmpty {
-                Text(query.isEmpty ? "No saved sessions" : "No matching sessions")
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List {
-                    PaneSessionBranch(parent: nil, profiles: profiles, searching: !query.isEmpty, model: model) { profile in
-                        guard let index = sessionPickerIndex, model.splitGroups.indices.contains(index) else { return }
-                        model.focusGroup(index)
-                        sessionPickerIndex = nil
-                        model.connect(profile)
-                    }
+            SavedSessionPickerTree(model: model, search: sessionQuery) { profile in
+                PaneSessionButton(profile: profile) { profile in
+                    guard let index = sessionPickerIndex, model.splitGroups.indices.contains(index) else { return }
+                    model.focusGroup(index)
+                    sessionPickerIndex = nil
+                    model.connect(profile)
                 }
             }
             HStack { Spacer(); Button("Cancel") { sessionPickerIndex = nil }.keyboardShortcut(.cancelAction) }
@@ -479,12 +470,72 @@ private enum TabStripFramesKey: PreferenceKey {
     }
 }
 
-struct PaneSessionBranch: View {
+struct SavedSessionPickerTree<Row: View>: View {
+    @ObservedObject var model: AppModel
+    let search: String
+    @ViewBuilder var row: (SessionProfile) -> Row
+    @AppStorage("sessionManagerFontSize") private var managerFontSize = 12
+
+    var body: some View {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profiles = query.isEmpty
+            ? model.profiles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            : SavedSessionSearch.matches(model.profiles, query: query)
+        if profiles.isEmpty {
+            Text(query.isEmpty ? "No saved sessions" : "No matching sessions")
+                .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    PaneSessionBranch(parent: nil, profiles: profiles, searching: !query.isEmpty, model: model, row: row)
+                }
+                .disclosureGroupStyle(SavedSessionDisclosureStyle())
+                .padding(.horizontal, 6)
+            }
+            .font(.system(size: CGFloat(min(15, max(10, managerFontSize)))))
+            .controlSize(.small)
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .persistentScrollIndicators()
+        }
+    }
+}
+
+private struct SavedSessionDisclosureStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                configuration.isExpanded.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    configuration.label
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(configuration.isExpanded ? "Expanded" : "Collapsed")
+            if configuration.isExpanded {
+                VStack(alignment: .leading, spacing: 0) {
+                    configuration.content
+                }
+                .disclosureGroupStyle(SavedSessionDisclosureStyle())
+                .padding(.leading, 18)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct PaneSessionBranch<Row: View>: View {
     let parent: String?
     let profiles: [SessionProfile]
     let searching: Bool
     @ObservedObject var model: AppModel
-    let select: (SessionProfile) -> Void
+    @ViewBuilder var row: (SessionProfile) -> Row
 
     private var children: [String] {
         let prefix = parent.map { $0 + "/" } ?? ""
@@ -497,47 +548,67 @@ struct PaneSessionBranch: View {
 
     var body: some View {
         ForEach(children, id: \.self) { folder in
-            PaneSessionFolder(folder: folder, profiles: profiles, model: model, select: select, searching: searching)
+            PaneSessionFolder(folder: folder, profiles: profiles, model: model, searching: searching, row: row)
         }
         ForEach(profiles.filter { $0.folder == parent }) { profile in
-            Button { select(profile) } label: {
-                HStack(spacing: 8) {
-                    SessionProfileIcon(profile: profile)
-                    VStack(alignment: .leading) {
-                        Text(profile.name)
-                        Text(profile.endpoint).font(.caption).foregroundStyle(.secondary)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }.buttonStyle(.plain)
+            row(profile)
         }
     }
 }
 
-private struct PaneSessionFolder: View {
+struct PaneSessionButton: View {
+    let profile: SessionProfile
+    let select: (SessionProfile) -> Void
+
+    var body: some View {
+        Button { select(profile) } label: {
+            HStack(spacing: 8) {
+                SessionProfileIcon(profile: profile)
+                VStack(alignment: .leading) {
+                    Text(profile.name)
+                    Text(profile.endpoint).font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.buttonStyle(.plain)
+    }
+}
+
+extension PaneSessionBranch where Row == PaneSessionButton {
+    init(parent: String?, profiles: [SessionProfile], searching: Bool, model: AppModel, select: @escaping (SessionProfile) -> Void) {
+        self.init(parent: parent, profiles: profiles, searching: searching, model: model, row: {
+            PaneSessionButton(profile: $0, select: select)
+        })
+    }
+}
+
+private struct PaneSessionFolder<Row: View>: View {
     @ObservedObject var model: AppModel
     let folder: String
     let profiles: [SessionProfile]
-    let select: (SessionProfile) -> Void
+    let row: (SessionProfile) -> Row
     let searching: Bool
     @ViewState private var expanded: Bool
 
-    init(folder: String, profiles: [SessionProfile], model: AppModel, select: @escaping (SessionProfile) -> Void, searching: Bool) {
+    init(folder: String, profiles: [SessionProfile], model: AppModel, searching: Bool, row: @escaping (SessionProfile) -> Row) {
         self.model = model
         self.folder = folder
         self.profiles = profiles
-        self.select = select
+        self.row = row
         self.searching = searching
         _expanded = State(initialValue: searching)
     }
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
-            AnyView(PaneSessionBranch(parent: folder, profiles: profiles, searching: searching, model: model, select: select))
+            AnyView(PaneSessionBranch(parent: folder, profiles: profiles, searching: searching, model: model, row: row))
         } label: {
-            Label { Text(String(folder.split(separator: "/").last ?? "")) } icon: {
+            Label { Text(String(folder.split(separator: "/").last ?? "")).foregroundStyle(.primary).lineLimit(1) } icon: {
                 FolderIconView(icon: model.folderIcon(folder), color: model.folderColor(folder).map(sessionColor) ?? .blue)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 2)
         }
+        .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
         .onChange(of: searching) { _, searching in expanded = searching }
         .onChange(of: profiles.map(\.id)) { _, _ in
             if searching { expanded = true }
@@ -554,7 +625,6 @@ private struct SplitDividerControls: ViewModifier {
     @Binding var fraction: CGFloat
     let decrease: SwiftUI.KeyEquivalent
     let increase: SwiftUI.KeyEquivalent
-    let save: () -> Void
 
     func body(content: Content) -> some View {
         content
@@ -577,7 +647,6 @@ private struct SplitDividerControls: ViewModifier {
         let next = min(0.85, max(0.15, fraction + delta))
         guard next != fraction else { return }
         fraction = next
-        save()
     }
 }
 
@@ -608,6 +677,7 @@ private struct PaneTabStrip<Content: View>: View {
                             .background(TabStripScrollLocator(scrolling: scrolling))
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
                     }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                     .scrollIndicators(.hidden)
                     .frame(minWidth: 0, maxWidth: .infinity)
                     .background {

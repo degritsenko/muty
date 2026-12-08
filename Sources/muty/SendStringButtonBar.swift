@@ -268,7 +268,6 @@ struct SendStringButtonBar: View {
                 if let connection = model.selectedConnection,
                    !model.saveButtonBarSelection(newValue?.uuidString ?? "", for: connection) { return }
                 tabSelection.wrappedValue = newValue.map(ButtonBarSelection.named) ?? .defaultSet
-                model.persistWorkspace()
             } else {
                 standaloneSelection = newValue
             }
@@ -349,6 +348,7 @@ struct SendStringButtonBar: View {
                     Spacer(minLength: 0)
                 }
             }.scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             Button { edit(nil) } label: { Image(systemName: "plus") }
                 .help("New Send String Button").disabled(store.loadError != nil)
             Divider().frame(height: 18)
@@ -371,7 +371,6 @@ struct SendStringButtonBar: View {
            !model.saveButtonBarSelection(nil, for: connection) { return }
         tabSelection?.wrappedValue = nil
         standaloneSelection = nil
-        model.persistWorkspace()
     }
     private func perform(_ action: () throws -> Void) {
         do { try action() } catch { model.errorMessage = error.localizedDescription }
@@ -452,6 +451,12 @@ private struct ConnectedSendButton: View {
         _ = label("Send string:", y: 288, width: 440)
         let scroll = NSScrollView(frame: NSRect(x: 20, y: 182, width: 440, height: 100))
         scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
+        scroll.verticalScrollElasticity = .none
+        scroll.scrollerStyle = .legacy
+        scroll.autohidesScrollers = true
+        scroll.verticalScroller?.controlSize = .small
+        scroll.horizontalScroller?.controlSize = .small
+        scroll.tile()
         string.frame = NSRect(x: 0, y: 0, width: 440, height: 100)
         string.isRichText = false; string.allowsUndo = true
         string.isAutomaticQuoteSubstitutionEnabled = false
