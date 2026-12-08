@@ -41,6 +41,7 @@ struct TerminalWorkspace<Pane: View>: View {
     private struct TabDrag {
         let id: UUID
         let translation: CGFloat
+        let location: CGPoint
     }
 
     @ObservedObject var model: AppModel
@@ -98,6 +99,20 @@ struct TerminalWorkspace<Pane: View>: View {
                             .offset(x: frame.minX, y: frame.minY)
                     }
                 }
+                if let drag = tabDrag,
+                   let target = layout.frames.indices.first(where: { $0 != groups.firstIndex(where: { $0.tabs.contains(drag.id) }) && layout.frames[$0].contains(drag.location) }) {
+                    let frame = layout.frames[target]
+                    Text("Move tab here")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                        .frame(width: frame.width, height: frame.height)
+                        .offset(x: frame.minX, y: frame.minY)
+                        .allowsHitTesting(false)
+                        .zIndex(2)
+                }
                 if let x = layout.column {
                     Rectangle().fill(Color.clear).frame(width: 7, height: geometry.size.height)
                         .overlay { Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1) }
@@ -139,7 +154,7 @@ struct TerminalWorkspace<Pane: View>: View {
             }
             Menu("Move Open Tab Here") {
                 ForEach(model.tabs.filter { !group.tabs.contains($0.id) }) { connection in
-                    Button(connection.tabName ?? connection.profile.name) {
+                    Button(model.tabTitle(connection)) {
                         model.moveTab(connection.id, to: index)
                     }
                 }
@@ -166,7 +181,7 @@ struct TerminalWorkspace<Pane: View>: View {
             if !otherTabs.isEmpty {
                 Menu("Move Open Tab Here") {
                     ForEach(otherTabs) { connection in
-                        Button(connection.tabName ?? connection.profile.name) {
+                        Button(model.tabTitle(connection)) {
                             model.moveTab(connection.id, to: index)
                         }
                     }
@@ -216,7 +231,9 @@ struct TerminalWorkspace<Pane: View>: View {
                                    dragHandle: TabDragHandle(
                                        canStart: { stripFrames[index]?.contains($0) == true },
                                        select: { model.selectTab(id) },
-                                       move: { tabDrag = TabDrag(id: id, translation: $0) },
+                                       move: { translation, location in
+                                           tabDrag = TabDrag(id: id, translation: translation, location: location)
+                                       },
                                        end: { translation, location in
                                            tabDrag = nil
                                            finishTabDrag(id: id, pane: index, layout: layout, groups: groups,
@@ -316,8 +333,7 @@ struct TerminalWorkspace<Pane: View>: View {
         if let destination = layout.frames.indices.first(where: { destination in
             guard destination != pane, groups.indices.contains(destination) else { return false }
             let frame = layout.frames[destination]
-            let dropArea = groups[destination].tabs.isEmpty ? frame
-                : CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: tabBarHeight)
+            let dropArea = frame
             return dropArea.contains(location)
         }) {
             let before = groups[destination].tabs.first {
@@ -376,7 +392,7 @@ struct TabDragHandle: NSViewRepresentable {
     var frameInWorkspace = CGRect.zero
     let canStart: (CGPoint) -> Bool
     let select: () -> Void
-    let move: (CGFloat) -> Void
+    let move: (CGFloat, CGPoint) -> Void
     let end: (CGFloat, CGPoint) -> Void
     let cancel: () -> Void
 
@@ -418,7 +434,8 @@ struct TabDragHandle: NSViewRepresentable {
             let verticalDelta = event.locationInWindow.y - start.y
             guard dragging || max(abs(delta), abs(verticalDelta)) >= 3 else { return }
             dragging = true
-            handle.move(delta)
+            handle.move(delta, CGPoint(x: startInWorkspace.x + delta,
+                                       y: startInWorkspace.y - (event.locationInWindow.y - start.y)))
         }
 
         override func mouseUp(with event: NSEvent) {

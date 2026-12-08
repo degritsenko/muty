@@ -584,7 +584,7 @@ struct SessionTab: View {
                         Text("⌘\(index + 1)").font(.system(size: 9)).foregroundStyle(.secondary)
                     }
                     if connection.isLogging { Image(systemName: "record.circle.fill").foregroundStyle(.red).help("Logging session output") }
-                    Text(connection.tabName ?? connection.profile.name)
+                    Text(model.tabTitle(connection))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if let color = (model.profiles.first(where: { $0.id == connection.profile.id }) ?? connection.profile).color {
@@ -628,6 +628,13 @@ struct SessionTab: View {
                 nameDraft = connection.tabName ?? connection.profile.name
                 renaming = true
             }
+            if let source = model.splitGroups.firstIndex(where: { $0.tabs.contains(connection.id) }),
+               model.splitGroups.count == 2 {
+                let destination = source == 0 ? 1 : 0
+                Button(moveDestinationTitle(source: source)) {
+                    model.moveTab(connection.id, to: destination)
+                }
+            }
             if connection.profile.connectionType != .files {
                 Button("Duplicate Tab") { model.duplicateTab(connection) }
                 let savedProfile = model.profiles.first { $0.id == connection.profile.id }
@@ -663,6 +670,17 @@ struct SessionTab: View {
         }
         .withoutPresentationAnimation(when: renaming)
         .help(connection.profile.endpoint)
+    }
+
+    private func moveDestinationTitle(source: Int) -> String {
+        switch model.splitMode {
+        case "right":
+            return source == 0 ? "Move to Right Pane" : "Move to Left Pane"
+        case "bottom":
+            return source == 0 ? "Move to Bottom Pane" : "Move to Top Pane"
+        default:
+            return "Move to Other Pane"
+        }
     }
 }
 

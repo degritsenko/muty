@@ -5,6 +5,9 @@ struct ProfileEditor: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var model: AppModel
     @ObservedObject private var buttonStore = SendStringButtonStore.shared
+    @AppStorage("terminalTheme") private var globalTerminalTheme = TerminalColorScheme.mutyDark.rawValue
+    @AppStorage("terminalFontSize") private var terminalFontSize = 13.0
+    @AppStorage("terminalFontName") private var terminalFontName = ""
     let draft: ProfileDraft
     var onSave: ((SessionProfile) throws -> Bool)? = nil
     @ViewState private var profile: SessionProfile
@@ -145,6 +148,14 @@ struct ProfileEditor: View {
                         }.labelsHidden()
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
+                TerminalThemePreview(
+                    scheme: TerminalColorScheme.resolve(profile.terminalTheme ?? globalTerminalTheme),
+                    fontName: terminalFontName,
+                    pointSize: CGFloat(max(9, min(30, terminalFontSize)))
+                )
+                Text(profile.terminalTheme == nil ? "Inherited from Settings" : "Session override")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if profile.connectionType == .ssh && !profile.tunnelOnly {
                     HStack(spacing: 20) {
                         Text("Open:")

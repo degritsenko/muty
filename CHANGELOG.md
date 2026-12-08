@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.11
+
+### Added
+
+- Preview the effective terminal theme in session settings, including inherited global themes and session overrides.
+- Distinguish duplicate SSH and Local Shell tabs with numbered titles.
+- Move open tabs directly between split panes from the tab context menu.
+
+### Fixed
+
+- Make the entire target split pane accept dragged tabs, while preserving tab ordering when dropping on its tab bar.
+
+### Changed
+
+- Share the terminal theme preview between global Terminal settings and session settings.
+
 ## 0.9.10
 
 ### Added

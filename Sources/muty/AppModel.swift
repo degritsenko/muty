@@ -270,6 +270,13 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
     var selectedConnection: SSHConnection? { tabs.first { $0.id == selectedTab } }
+    func tabTitle(_ connection: SSHConnection) -> String {
+        let base = connection.tabName ?? connection.profile.name
+        let siblings = tabs.filter { ($0.tabName ?? $0.profile.name) == base }
+        guard let index = siblings.firstIndex(where: { $0.id == connection.id }), index > 0 else { return base }
+        return "\(base) (\(index))"
+    }
+
     func currentFolder(for connection: SSHConnection) -> String? {
         if !connection.temporary, let profile = profiles.first(where: { $0.id == connection.profile.id }) {
             return profile.folder
