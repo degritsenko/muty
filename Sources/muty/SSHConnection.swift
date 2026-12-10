@@ -314,10 +314,12 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             guard let self else { return nil }
             if !isPassword, prompt.hasPrefix("Enter passphrase for key "), let keyID = node.keyID {
                 self.pendingKeyPassphrases[keyID] = nil
+                let generation = self.authenticationGeneration
                 let panel = NativeSSHPasswordPanel(endpoint: node.endpoint, prompt: "Passphrase:",
                                                   canSave: self.onSaveKeyPassphrase != nil, replaceSaved: false, passphrase: true)
                 defer { panel.clearSecrets() }
-                guard panel.run() == .OK, let (secret, remember) = panel.result else { return nil }
+                guard panel.run() == .OK, !self.stopping, generation == self.authenticationGeneration,
+                      let (secret, remember) = panel.result else { return nil }
                 if remember { self.pendingKeyPassphrases[keyID] = secret }
                 return secret
             }
@@ -428,6 +430,11 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         authenticationGeneration = UUID()
         discardPendingPasswords()
         broker?.stop(); broker = nil; stopJumpResources()
+        if profile.connectionType == .ssh && !transportReady {
+            disconnect()
+            status = "Settings Changed"
+            return
+        }
         if !started { stopping = true; status = "Settings Changed"; releaseTransport() }
     }
 

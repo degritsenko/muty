@@ -133,30 +133,6 @@ struct ButtonBarDocument: Codable {
         updated.folderSets = FolderPaths.moveAssignments(updated.folderSets, using: mapping)
         return updated
     }
-    func addStarterSets() throws -> UUID? {
-        let presets: [(String, [(String, String)])] = [
-            ("Linux", [("Uptime", "uptime"), ("Disk", "df -h"), ("Memory", "free -m"), ("Processes", "ps aux")]),
-            ("Cisco", [("Version", "show version"), ("Interfaces", "show interfaces"), ("IP Brief", "show ip interface brief")]),
-            ("Kubernetes", [("Pods", "kubectl get pods"), ("Services", "kubectl get services"), ("Events", "kubectl get events")])
-        ]
-        var updated = document
-        var firstAdded: UUID?
-        for (name, commands) in presets {
-            guard !updated.sets.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else { continue }
-            let set = ButtonBarSet(name: name)
-            updated.sets.append(set)
-            if firstAdded == nil { firstAdded = set.id }
-            for (title, command) in commands {
-                var button = SendStringButton()
-                button.title = title
-                button.string = command + "\\r"
-                button.setID = set.id
-                updated.buttons.append(button)
-            }
-        }
-        try replace(updated)
-        return firstAdded
-    }
     func replace(_ value: ButtonBarDocument) throws {
         if let loadError { throw MutyError(loadError) }
         let value = try value.validated()
@@ -197,8 +173,8 @@ struct ButtonBarDocument: Codable {
     func saveSet(name: String, id: UUID? = nil) throws -> UUID {
         var updated = document
         let set = ButtonBarSet(id: id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard set.name.caseInsensitiveCompare("Default") != .orderedSame else {
-            throw MutyError("Default is reserved for the built-in button set.")
+        guard set.name.caseInsensitiveCompare("General") != .orderedSame else {
+            throw MutyError("General is reserved for the built-in button set.")
         }
         if let index = updated.sets.firstIndex(where: { $0.id == set.id }) { updated.sets[index] = set }
         else { updated.sets.append(set) }
@@ -212,19 +188,7 @@ struct ButtonBarDocument: Codable {
         updated.folderSets = updated.folderSets.filter { $0.value != id }
         try replace(updated)
     }
-    func assign(_ set: UUID?, to folder: String) throws {
-        var updated = document
-        updated.folderSets[folder] = set
-        try replace(updated)
-    }
-    func assignedSet(for folder: String?) -> UUID? {
-        var path = folder
-        while let current = path {
-            if let id = document.folderSets[current] { return id }
-            path = SessionProfile.canonicalFolder((current as NSString).deletingLastPathComponent)
-        }
-        return nil
-    }
+
 }
 
 enum ButtonBarSelection: Codable, Equatable {
@@ -237,13 +201,16 @@ struct SendStringButtonBar: View {
     var tabSelection: Binding<ButtonBarSelection?>? = nil
     @ObservedObject private var store = SendStringButtonStore.shared
     @ViewState private var standaloneSelection: UUID?
+    @ViewState private var managingSets = false
+    @ViewState private var managedSet: UUID?
+    @ViewState private var choosingMoveSet = false
+    @ViewState private var managedButtonID: UUID?
+    private enum ManagerFocus: Hashable { case set(UUID?), button(UUID) }
+    @FocusState private var managerFocus: ManagerFocus?
     @ViewState private var editingSet = false
     @ViewState private var setName = ""
     @ViewState private var setToRename: UUID?
 
-    private var folder: String? {
-        model.selectedConnection.flatMap { model.currentFolder(for: $0) }
-    }
     private var selectedSet: UUID? {
         get {
             guard let tabSelection else {
@@ -260,7 +227,7 @@ struct SendStringButtonBar: View {
                     if selection.isEmpty { return nil }
                     if let id = UUID(uuidString: selection), store.document.sets.contains(where: { $0.id == id }) { return id }
                 }
-                return store.assignedSet(for: folder)
+                return nil
             }
         }
         nonmutating set {
@@ -274,55 +241,184 @@ struct SendStringButtonBar: View {
         }
     }
     private func setLabel(_ set: ButtonBarSet) -> String {
-        set.name.caseInsensitiveCompare("Default") == .orderedSame ? set.name + " (Custom)" : set.name
+        set.name.caseInsensitiveCompare("General") == .orderedSame ? set.name + " (Custom)" : set.name
     }
-    private var title: String { store.document.sets.first { $0.id == selectedSet }.map(setLabel) ?? "Default" }
+    private var title: String { store.document.sets.first { $0.id == selectedSet }.map(setLabel) ?? "General" }
     private var setPicker: some View {
-            Menu {
-                if let tabSelection {
-                    Button { followFolder() } label: {
-                        if tabSelection.wrappedValue == nil { Label("Follow Folder", systemImage: "checkmark") }
-                        else { Text("Follow Folder") }
+        Menu {
+            Button { selectedSet = nil } label: {
+                if selectedSet == nil { Label("General", systemImage: "checkmark") }
+                else { Text("General") }
+            }
+            ForEach(store.document.sets) { set in
+                Button { selectedSet = set.id } label: {
+                    if selectedSet == set.id { Label(setLabel(set), systemImage: "checkmark") }
+                    else { Text(setLabel(set)) }
+                }
+            }
+            Divider()
+            Button("New Set…") { setToRename = nil; setName = ""; editingSet = true }
+            Button("Manage Sets…") { managedSet = selectedSet; managingSets = true }
+        } label: {
+            Label(title, systemImage: "square.stack").lineLimit(1)
+        }
+        .fixedSize()
+        .disabled(store.loadError != nil)
+        .help("Button set selection is saved for this session.")
+    }
+
+    private var setManager: some View {
+        let buttons = store.document.buttons.filter { $0.setID == managedSet }
+        let selectedButton = buttons.first { $0.id == managedButtonID }
+        let setName = store.document.sets.first { $0.id == managedSet }.map(setLabel) ?? "General"
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    ScrollView {
+                        VStack(spacing: 2) {
+                            managedSetRow("General", id: nil)
+                            ForEach(store.document.sets) { set in
+                                managedSetRow(setLabel(set), id: set.id)
+                            }
+                        }.padding(8)
                     }
-                }
-                Toggle("Default", isOn: Binding(
-                    get: { selectedSet == nil }, set: { if $0 { selectedSet = nil } }
-                ))
-                ForEach(store.document.sets) { set in
-                    Toggle(setLabel(set), isOn: Binding(
-                        get: { selectedSet == set.id }, set: { if $0 { selectedSet = set.id } }
-                    ))
-                }
-                Divider()
-                Button("New Set…") { setToRename = nil; setName = ""; editingSet = true }
-                Button("Add Starter Sets") {
-                    perform { if let id = try store.addStarterSets() { selectedSet = id } }
-                }
-                if let selectedSet {
-                    Button("Rename Set…") { setToRename = selectedSet; setName = store.document.sets.first { $0.id == selectedSet }?.name ?? ""; editingSet = true }
-                    Button("Remove Set…") {
-                        guard model.confirm("Remove Button Set?", text: "Its buttons and sessions using it will switch to Default. Folder assignments for this set will be removed.", action: "Remove") else { return }
-                        perform { try model.removeButtonBarSet(selectedSet) }
-                    }
-                }
-                if let folder {
+                    .scrollBounceBehavior(.basedOnSize)
+                    .persistentScrollIndicators()
                     Divider()
-                    if let selectedSet {
-                        Button("Assign to " + folder) { perform { try store.assign(selectedSet, to: folder) } }
+                    HStack {
+                        Button {
+                            setToRename = nil
+                            self.setName = ""
+                            editingSet = true
+                        } label: { Label("New Set", systemImage: "plus").labelStyle(.iconOnly) }
+                        .help("New Set")
+                        Button {
+                            guard let id = managedSet,
+                                  model.confirm("Remove Shared Button Set?", text: "Its buttons will move to General. Sessions using it will switch to General.", action: "Remove") else { return }
+                            perform { try model.removeButtonBarSet(id); managedSet = nil }
+                        } label: { Label("Remove Set", systemImage: "minus").labelStyle(.iconOnly) }
+                        .help("Remove Set").disabled(managedSet == nil)
+                        Button {
+                            setToRename = managedSet
+                            self.setName = setName
+                            editingSet = true
+                        } label: { Label("Rename Set", systemImage: "pencil").labelStyle(.iconOnly) }
+                        .help("Rename Set").disabled(managedSet == nil)
+                        Spacer()
                     }
-                    if store.document.folderSets[folder] != nil {
-                        Button("Remove Folder Assignment") { perform { try store.assign(nil, to: folder) }; followFolder() }
+                    .padding(.horizontal, 8)
+                    .frame(height: 40)
+                }
+                .frame(width: 170)
+                .background(.regularMaterial)
+                Divider()
+                VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Buttons").font(.headline)
+                            Spacer()
+
+                        }
+                        if buttons.isEmpty {
+                            Text("No buttons in this set")
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ScrollView {
+                                VStack(spacing: 2) {
+                                    ForEach(buttons) { button in
+                                        managerRow(button.title, selected: managedButtonID == button.id, focus: .button(button.id)) {
+                                            managedButtonID = button.id
+                                        }
+                                        .simultaneousGesture(TapGesture(count: 2).onEnded {
+                                            managedButtonID = button.id
+                                            managerFocus = .button(button.id)
+                                            edit(button)
+                                        })
+                                    }
+                                }
+                            }
+                            .scrollBounceBehavior(.basedOnSize)
+                            .persistentScrollIndicators()
+                        }
                     }
+                    .padding(12)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    Divider()
+                    HStack {
+                        Button { edit(nil, in: managedSet) } label: {
+                            Label("Add Button", systemImage: "plus").labelStyle(.iconOnly)
+                        }.help("Add Button")
+                        Button {
+                            guard let selectedButton,
+                                  model.confirm("Delete Button?", text: "Remove “" + selectedButton.title + "” from this button set?", action: "Delete") else { return }
+                            perform { try store.remove(selectedButton); managedButtonID = nil }
+                        } label: { Label("Delete Button", systemImage: "minus").labelStyle(.iconOnly) }
+                        .help("Delete Button").disabled(selectedButton == nil)
+                        Button {
+                            if let selectedButton { edit(selectedButton) }
+                        } label: { Label("Edit Button", systemImage: "pencil").labelStyle(.iconOnly) }
+                        .help("Edit Button").disabled(selectedButton == nil)
+                        Button {
+                            if let selectedButton { perform { try store.duplicate(selectedButton) } }
+                        } label: { Label("Duplicate Button", systemImage: "doc.on.doc").labelStyle(.iconOnly) }
+                        .help("Duplicate Button").disabled(selectedButton == nil)
+                        Button("Move to…") { choosingMoveSet = true }
+                            .disabled(selectedButton == nil)
+                            .popover(isPresented: $choosingMoveSet) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("Move to Set").font(.headline)
+                                    Button("General") { moveManagedButton(to: nil) }.disabled(managedSet == nil)
+                                    ForEach(store.document.sets) { set in
+                                        Button(setLabel(set)) { moveManagedButton(to: set.id) }
+                                            .disabled(managedSet == set.id)
+                                    }
+                                }.padding(12)
+                            }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 40)
                 }
-            } label: { Label(title, systemImage: "square.stack").lineLimit(1) }
-                .fixedSize()
-                .overlay {
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-                .disabled(store.loadError != nil)
-                .help("Button set · folder assignments include subfolders")
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        .onChange(of: managedSet) { managedButtonID = nil }
+        .frame(width: 540, height: 350)
+    }
+
+    private func moveManagedButton(to set: UUID?) {
+        guard var button = store.document.buttons.first(where: { $0.id == managedButtonID }) else { return }
+        button.setID = set
+        perform {
+            try store.save(button)
+            managedButtonID = nil
+            choosingMoveSet = false
+        }
+    }
+
+    private func managedSetRow(_ title: String, id: UUID?) -> some View {
+        managerRow(title, selected: managedSet == id, focus: .set(id)) { managedSet = id }
+    }
+
+    private func managerRow(_ title: String, selected: Bool, focus: ManagerFocus, action: @escaping () -> Void) -> some View {
+        let highlight = managerFocus == focus ? Color.accentColor.opacity(0.23) : Color.secondary.opacity(0.16)
+        return Button {
+            managerFocus = focus
+            action()
+        } label: {
+            Text(title)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(selected ? highlight : .clear, in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($managerFocus, equals: focus)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     var body: some View {
@@ -345,6 +441,10 @@ struct SendStringButtonBar: View {
                         }
                     }
                     if let error = store.loadError { Text("Button Bar unavailable").foregroundStyle(.red).help(error) }
+                    if store.loadError == nil && !store.document.buttons.contains(where: { $0.setID == selectedSet }) {
+                        Text("No buttons in this set").foregroundStyle(.secondary)
+                        Button("Add Button…") { edit(nil) }
+                    }
                     Spacer(minLength: 0)
                 }
             }.scrollIndicators(.hidden)
@@ -358,29 +458,37 @@ struct SendStringButtonBar: View {
         .font(.system(size: 12)).controlSize(.small)
         .padding(.horizontal, 8).padding(.vertical, 4).frame(height: 32)
         .background(.bar).contentShape(Rectangle())
-        .alert(setToRename == nil ? "New Button Set" : "Rename Button Set", isPresented: $editingSet) {
-            TextField("Name", text: $setName)
-            Button("Cancel", role: .cancel) {}
-            Button("Save") { perform { selectedSet = try store.saveSet(name: setName, id: setToRename) } }
-        }
+        .background(ButtonSetsPanel(isPresented: $managingSets, content: AnyView(
+            setManager.alert(setToRename == nil ? "New Button Set" : "Rename Button Set", isPresented: $editingSet) {
+                setNameActions
+            }
+        )))
+        .alert(setToRename == nil ? "New Button Set" : "Rename Button Set", isPresented: Binding(
+            get: { editingSet && !managingSets }, set: { if !managingSets { editingSet = $0 } }
+        )) { setNameActions }
         .withoutPresentationAnimation(when: editingSet)
         .contextMenu { Button("New Button…") { edit(nil) }.disabled(store.loadError != nil) }
     }
-    private func followFolder() {
-        if let connection = model.selectedConnection,
-           !model.saveButtonBarSelection(nil, for: connection) { return }
-        tabSelection?.wrappedValue = nil
-        standaloneSelection = nil
+    @ViewBuilder private var setNameActions: some View {
+            TextField("Name", text: $setName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") { perform {
+                let id = try store.saveSet(name: setName, id: setToRename)
+                if managingSets { managedSet = id } else { selectedSet = id }
+            } }
     }
     private func perform(_ action: () throws -> Void) {
         do { try action() } catch { model.errorMessage = error.localizedDescription }
     }
     @ViewBuilder private func actions(_ button: SendStringButton) -> some View {
-        Button("New Button…") { edit(nil) }
+        Button("New Button…") { edit(nil, in: button.setID) }
         Button("Edit…") { edit(button) }
+        buttonManagementActions(button)
+    }
+    @ViewBuilder private func buttonManagementActions(_ button: SendStringButton) -> some View {
         Button("Duplicate") { perform { try store.duplicate(button) } }
         Menu("Move to Set") {
-            Button("Default") { perform { var copy = button; copy.setID = nil; try store.save(copy) } }
+            Button("General") { perform { var copy = button; copy.setID = nil; try store.save(copy) } }
             ForEach(store.document.sets) { set in
                 Button(setLabel(set)) { perform { var copy = button; copy.setID = set.id; try store.save(copy) } }
             }
@@ -391,12 +499,55 @@ struct SendStringButtonBar: View {
         }
     }
     private func edit(_ button: SendStringButton?) {
+        edit(button, in: selectedSet)
+    }
+    private func edit(_ button: SendStringButton?, in set: UUID?) {
         var value = button ?? SendStringButton()
-        if button == nil { value.setID = selectedSet }
+        if button == nil { value.setID = set }
         let panel = SendStringButtonEditor(button: value, isNew: button == nil)
         defer { panel.clearContents() }
         guard panel.run() == .OK, let result = panel.result else { return }
         perform { try store.save(result) }
+    }
+}
+
+private struct ButtonSetsPanel: NSViewRepresentable {
+    @Binding var isPresented: Bool
+    var content: AnyView
+
+    final class Coordinator {
+        var host: NSHostingView<AnyView>?
+        var panel: CancellableModalPanel?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let coordinator = context.coordinator
+        if let host = coordinator.host {
+            host.rootView = content
+            return
+        }
+        guard isPresented else { return }
+        let panel = CancellableModalPanel(title: "Manage Button Sets", width: 540, height: 350)
+        let host = NSHostingView(rootView: content)
+        panel.contentView = host
+        coordinator.panel = panel
+        coordinator.host = host
+        DispatchQueue.main.async {
+            defer {
+                coordinator.panel = nil
+                coordinator.host = nil
+                isPresented = false
+            }
+            guard isPresented, view.window != nil else { return }
+            panel.run()
+        }
+    }
+
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+        coordinator.panel?.finish(.cancel)
     }
 }
 
@@ -447,6 +598,7 @@ private struct ConnectedSendButton: View {
         name.frame = NSRect(x: 90, y: 320, width: 370, height: 24)
         name.delegate = self
         name.nextKeyView = string
+        if isNew { name.placeholderString = "Example: Uptime" }
         name.stringValue = button.title; contentView?.addSubview(name)
         _ = label("Send string:", y: 288, width: 440)
         let scroll = NSScrollView(frame: NSRect(x: 20, y: 182, width: 440, height: 100))
@@ -467,7 +619,7 @@ private struct ConnectedSendButton: View {
         string.string = button.string
         string.autoresizingMask = [.width]; string.textContainer?.widthTracksTextView = true
         scroll.documentView = string; contentView?.addSubview(scroll)
-        let hint = label("\\r = Enter · \\n = New line (LF) · \\t = Tab · \\e = Escape\n\\p = Pause 1 second · \\b = Backspace · \\\\ = backslash\n\\x03 = Ctrl+C · Example: sudo su -\\r\\p", y: 72, width: 440, height: 46)
+        let hint = label("\\r = Enter · \\n = New line (LF) · \\t = Tab · \\e = Escape\n\\p = Pause 1 second · \\b = Backspace · \\\\ = backslash\n\\x03 = Ctrl+C · Example: Uptime → uptime\\r", y: 72, width: 440, height: 46)
         hint.font = .systemFont(ofSize: 11); hint.textColor = .secondaryLabelColor
         color.frame = NSRect(x: 20, y: 140, width: 135, height: 26)
         color.addItems(withTitles: ["Default"] + SendStringButton.colors)

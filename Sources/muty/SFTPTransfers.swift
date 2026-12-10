@@ -9,7 +9,7 @@ struct SFTPTransfersView: View {
     private var failures: [UUID] { queue.items.filter { $0.state == .failed || $0.state == .cancelled }.map(\.id) }
     private var waiting: Int { queue.items.filter { $0.state == .waiting }.count }
     private var done: Int { queue.items.filter { $0.state == .done }.count }
-    private var actionsDisabled: Bool { browser.busy || browser.disconnected }
+    private var actionsDisabled: Bool { browser.busy || browser.removing || browser.disconnected }
     private var summary: String {
         let directions = Set(queue.items.map { browser.localOnly ? ($0.isUpload ? "Copy → Right" : "Copy → Left") : ($0.isUpload ? "Local → Remote" : "Remote → Local") })
         var counts = [directions.count == 1 ? directions.first! : "Transfers", "\(queue.completedFileCount)/\(queue.fileCount) " + (browser.localOnly ? "items" : "files")]
@@ -45,7 +45,7 @@ struct SFTPTransfersView: View {
                         if queue.paused { Text("Paused").font(.caption).foregroundStyle(.secondary) }
                         Spacer()
                         if queue.paused {
-                            Button("Resume") { browser.resumeTransfers() }.disabled(browser.disconnected)
+                            Button("Resume") { browser.resumeTransfers() }.disabled(browser.removing || browser.disconnected)
                         } else if queue.running {
                             Button("Pause") { browser.pauseTransfers() }.help("Pause transfers")
                                 .disabled(queue.cancelled)

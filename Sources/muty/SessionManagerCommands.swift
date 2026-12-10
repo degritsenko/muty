@@ -20,8 +20,8 @@ struct SessionManagerCommands: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(); context.coordinator.view = view
         context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak coordinator = context.coordinator] event in
-            guard let coordinator, coordinator.parent.active, event.window === coordinator.view?.window,
-                  event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command else { return event }
+            guard let coordinator, coordinator.parent.active, event.window === coordinator.view?.window else { return event }
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
             guard let table = event.window?.firstResponder as? NSTableView else { return event }
             if let expectedIdentifier = coordinator.parent.fileTableIdentifier {
                 guard table.identifier == expectedIdentifier else { return event }
@@ -29,6 +29,33 @@ struct SessionManagerCommands: NSViewRepresentable {
                 guard table.autosaveName != SFTPFileTableIdentity.name(remote: false),
                       table.autosaveName != SFTPFileTableIdentity.name(remote: true) else { return event }
             }
+            let arrow = Int(event.keyCode) == kVK_UpArrow || Int(event.keyCode) == kVK_DownArrow
+            if coordinator.parent.fileTableIdentifier != nil, arrow,
+               modifiers.isEmpty || modifiers == .command {
+                guard table.numberOfRows > 0 else { return nil }
+                let up = Int(event.keyCode) == kVK_UpArrow
+                let current = table.selectedRow
+                let row: Int
+                if modifiers == .command {
+                    row = up ? 0 : table.numberOfRows - 1
+                } else if current < 0 {
+                    row = up ? table.numberOfRows - 1 : 0
+                } else {
+                    row = min(table.numberOfRows - 1, max(0, current + (up ? -1 : 1)))
+                }
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                if let scroll = table.enclosingScrollView {
+                    let clip = scroll.contentView
+                    let rect = table.rect(ofRow: row)
+                    var origin = clip.bounds.origin
+                    if rect.minY < clip.bounds.minY { origin.y = rect.minY }
+                    else if rect.maxY > clip.bounds.maxY { origin.y = rect.maxY - clip.bounds.height }
+                    clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size)).origin)
+                    scroll.reflectScrolledClipView(clip)
+                }
+                return nil
+            }
+            guard modifiers == .command else { return event }
             switch Int(event.keyCode) {
             case kVK_ANSI_C: coordinator.parent.copy()
             case kVK_ANSI_X: coordinator.parent.cut()

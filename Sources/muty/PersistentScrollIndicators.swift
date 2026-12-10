@@ -2,22 +2,25 @@ import SwiftUI
 import AppKit
 
 extension View {
-    func persistentScrollIndicators(controlSize: NSControl.ControlSize = .small) -> some View {
-        background(PersistentScrollIndicators(controlSize: controlSize))
+    func persistentScrollIndicators(controlSize: NSControl.ControlSize = .small, stableOutlineLayout: Bool = false) -> some View {
+        background(PersistentScrollIndicators(controlSize: controlSize, stableOutlineLayout: stableOutlineLayout))
     }
 }
 
 private struct PersistentScrollIndicators: NSViewRepresentable {
     let controlSize: NSControl.ControlSize
+    let stableOutlineLayout: Bool
 
     func makeNSView(context: Context) -> Locator { Locator() }
     func updateNSView(_ view: Locator, context: Context) {
         view.controlSize = controlSize
+        view.stableOutlineLayout = stableOutlineLayout
         view.configure()
     }
 
     final class Locator: NSView {
         var controlSize: NSControl.ControlSize = .small
+        var stableOutlineLayout = false
         private var configurationPending = false
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -67,7 +70,14 @@ private struct PersistentScrollIndicators: NSViewRepresentable {
 
         private func configure(_ scroll: NSScrollView) {
             if scroll.scrollerStyle != .legacy { scroll.scrollerStyle = .legacy }
-            if !scroll.autohidesScrollers { scroll.autohidesScrollers = true }
+            if stableOutlineLayout {
+                // Keep the outline viewport width stable while SwiftUI updates its rows.
+                if scroll.autohidesScrollers { scroll.autohidesScrollers = false }
+                scroll.verticalScrollElasticity = .none
+                scroll.horizontalScrollElasticity = .none
+            } else if !scroll.autohidesScrollers {
+                scroll.autohidesScrollers = true
+            }
             var resized = false
             for scroller in [scroll.verticalScroller, scroll.horizontalScroller].compactMap({ $0 })
                 where scroller.controlSize != controlSize {

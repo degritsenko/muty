@@ -468,6 +468,11 @@ final class AppModel: ObservableObject {
         tabs.filter { authenticationIDs.contains($0.profile.id) || $0.profile.jumpHostID.map(authenticationIDs.contains) == true }
             .forEach { $0.revokeAuthentication() }
         profiles = updated
+        if changeButtonBar {
+            for tab in tabs where !tab.temporary && ids.contains(tab.profile.id) {
+                tab.buttonBarSelection = nil
+            }
+        }
     }
 
     @discardableResult
@@ -567,6 +572,7 @@ final class AppModel: ObservableObject {
         fileprivate let source: ProfileCatalog
         fileprivate let catalog: ProfileCatalog
         fileprivate let keys: Set<UUID>
+        fileprivate let vaultSource: VaultDocument?
         fileprivate let vaultChange: VaultChange?
         fileprivate let buttonBarChange: ButtonBarChange?
         fileprivate let messages: [String]
@@ -597,7 +603,12 @@ final class AppModel: ObservableObject {
         _ = try backup.validated()
         var credentialResults: [String] = []
         var prepared = backup
-        let hasSecrets = restorePasswords && (!backup.restoredPasswords.isEmpty || !backup.restoredCredentials.isEmpty)
+        let selectedSessions = backup.sessions.filter { selected.contains($0.id) }
+        let referenced = Set(selectedSessions.compactMap(\.credentialID))
+        let restoreAll = backup.sessions.allSatisfy { selected.contains($0.id) }
+        let incomingCredentials = backup.restoredCredentials.filter { restoreAll || referenced.contains($0.id) }
+        let hasSecrets = restorePasswords && (!incomingCredentials.isEmpty ||
+            selectedSessions.contains { backup.restoredPasswords[$0.id] != nil })
         var before: VaultDocument?
         var candidate: VaultDocument?
         var mapping: [UUID: UUID] = [:]
@@ -608,12 +619,20 @@ final class AppModel: ObservableObject {
         if hasSecrets {
             try vault.ensureAvailable()
             before = try vault.snapshot(); candidate = before
-            let referenced = Set(backup.sessions.filter { selected.contains($0.id) }.compactMap(\.credentialID))
-            let restoreAll = backup.sessions.allSatisfy { selected.contains($0.id) }
-            for incoming in backup.restoredCredentials where restoreAll || referenced.contains(incoming.id) {
+            let existingCredentials = before!.credentials
+            var matchedCredentialIDs = Set<UUID>()
+            for incoming in incomingCredentials {
                 processedShared += 1
                 _ = try incoming.validated()
-                if let existing = candidate!.credentials.first(where: { $0.id == incoming.id || $0.title.caseInsensitiveCompare(incoming.title) == .orderedSame }) {
+                let idMatch = existingCredentials.first { $0.id == incoming.id }
+                let nameMatch = existingCredentials.first { $0.title.caseInsensitiveCompare(incoming.title) == .orderedSame }
+                if let idMatch, let nameMatch, idMatch.id != nameMatch.id {
+                    throw MutyError("Shared credential conflict: " + incoming.title + ". UUID and name match different credentials; resolve the name conflict first.")
+                }
+                if let existing = idMatch ?? nameMatch {
+                    guard matchedCredentialIDs.insert(existing.id).inserted else {
+                        throw MutyError("Shared credential conflict: " + incoming.title + ". Multiple backup credentials match the same existing credential.")
+                    }
                     guard existing.username == incoming.username else { throw MutyError("Shared credential conflict: " + incoming.title + ". Username differs; rename or remove the existing credential first.") }
                     mapping[incoming.id] = existing.id
                     if replacePasswords { replacedPasswords += 1 } else { keptPasswords += 1 }
@@ -729,14 +748,17 @@ final class AppModel: ObservableObject {
             ConfigurationRestorePlan.ButtonBarChange(before: SendStringButtonStore.shared.checkpoint(), after: $0)
         }
         if buttonBarChange != nil { messages.append("Replaced Button Bar.") }
-        let vaultChange = before.flatMap { original in
-            candidate.map { ConfigurationRestorePlan.VaultChange(before: original, after: $0) }
+        let vaultChange: ConfigurationRestorePlan.VaultChange?
+        if let before, let candidate, candidate != before {
+            vaultChange = .init(before: before, after: candidate)
+        } else {
+            vaultChange = nil
         }
         return ConfigurationRestorePlan(
             summary: summaryLines.joined(separator: "\n\n"), source: restoreCatalog,
             catalog: ProfileCatalog(profiles: updated, folders: folders, folderColors: restoredFolderColors,
                                     folderIcons: restoredFolderIcons),
-            keys: keys, vaultChange: vaultChange, buttonBarChange: buttonBarChange, messages: messages,
+            keys: keys, vaultSource: before, vaultChange: vaultChange, buttonBarChange: buttonBarChange, messages: messages,
             result: "Import complete: \(plan.profiles.count) sessions added, \(restored) session passwords and \(processedShared) shared credentials processed.",
             passwordSummary: passwordSummary
         )
@@ -751,7 +773,7 @@ final class AppModel: ObservableObject {
               currentButtons?.loadError == plan.buttonBarChange?.before.loadError else {
             throw MutyError("Configuration changed. Review and confirm the restore again.")
         }
-        if let change = plan.vaultChange, try vault.snapshot() != change.before {
+        if let source = plan.vaultSource, try vault.snapshot() != source {
             throw MutyError("Password storage changed. Review and confirm the restore again.")
         }
         progress?("Saving restored configuration and selected credentials…")

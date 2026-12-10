@@ -149,9 +149,13 @@ final class VaultStore: ObservableObject, CredentialStore {
         publish(value)
     }
     private func writeEnvelope(_ value: VaultEnvelope) throws {
+        let data = try JSONEncoder().encode(value)
+        guard data.count <= BackupArchive.limit else {
+            throw MutyError("Password vault exceeds 64 MB. No changes were saved.")
+        }
         let directory = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try BackupArchive.write(JSONEncoder().encode(value), to: file)
+        try BackupArchive.write(data, to: file)
     }
     func snapshot() throws -> VaultDocument { try ready() }
     func replace(_ value: VaultDocument) throws {

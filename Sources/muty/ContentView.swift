@@ -23,7 +23,7 @@ struct ContentView: View {
     @GestureState private var managerDrag: CGFloat = 0
     @AppStorage("sessionManagerWidth") private var managerWidth = 280.0
     @AppStorage("sessionManagerFontSize") private var managerFontSize = 12
-    @AppStorage("showButtonBar") private var showButtonBar = true
+    @AppStorage("showButtonBar") private var showButtonBar = false
     @AppStorage("terminalFontSize") private var fontSize = 13.0
     @AppStorage("terminalScrollback") private var scrollback = 10000.0
     @AppStorage("optionAsMetaKey") private var optionAsMetaKey = true
@@ -352,8 +352,7 @@ struct ContentView: View {
                 .id(search)
                 .focused($managerListFocused)
                 .listStyle(.sidebar)
-                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                .persistentScrollIndicators()
+                .persistentScrollIndicators(stableOutlineLayout: true)
                 .environment(\.defaultMinListRowHeight, CGFloat(managerTextSize + 6))
                 .font(managerTextFont)
                 .controlSize(.small)
@@ -589,9 +588,6 @@ struct SessionTab: View {
                     Text(model.tabTitle(connection))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    if let color = (model.profiles.first(where: { $0.id == connection.profile.id }) ?? connection.profile).color {
-                        Circle().fill(sessionColor(color)).frame(width: 8, height: 8).help(color)
-                    }
                 }.padding(.vertical, 1)
             }
             .buttonStyle(.plain)
@@ -913,6 +909,7 @@ private struct SessionRow: View {
     var body: some View {
         HStack(spacing: 6) {
             SessionProfileLabel(profile: profile).font(textFont)
+                .background(SessionHostnameTooltip(text: profile.endpoint))
             Spacer(minLength: 4)
             Button { model.toggleFavorite(profile) } label: {
                 Image(systemName: profile.favorite ? "star.fill" : "star")
@@ -922,11 +919,24 @@ private struct SessionRow: View {
         }.padding(.vertical, 2).frame(maxWidth: .infinity, alignment: .leading)
             .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
             .contentShape(Rectangle()).tag(SessionRowID(profileID: profile.id, location: location))
-            .help(profile.endpoint)
             .draggable("muty-session:" + profile.id.uuidString) {
                 Label { Text(profile.name) } icon: { SessionProfileIcon(profile: profile) }
                     .padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
             }
+    }
+}
+
+private struct SessionHostnameTooltip: NSViewRepresentable {
+    let text: String
+
+    final class TooltipView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> TooltipView { TooltipView() }
+
+    func updateNSView(_ view: TooltipView, context: Context) {
+        view.toolTip = text
     }
 }
 

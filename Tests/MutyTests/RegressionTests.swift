@@ -1054,8 +1054,9 @@ final class RegressionTests {
         let store = SendStringButtonStore(defaults: defaults)
         assert(store.document.buttons.count == 1 && store.document.buttons[0].setID == nil)
         let set = try store.saveSet(name: "Linux")
-        try store.assign(set, to: "Prod")
-        assert(store.assignedSet(for: "Prod/DB") == set)
+        var legacyDocument = try store.snapshot()
+        legacyDocument.folderSets["Prod"] = set
+        try store.restore(legacyDocument)
         legacy.setID = set; legacy.confirm = true; legacy.color = "Orange"
         try store.save(legacy)
         try store.duplicate(legacy)
@@ -1070,8 +1071,8 @@ final class RegressionTests {
         assert(decoded.buttonBar?.buttons.count == 2 && decoded.buttonBar?.folderSets["Prod"] == set)
         let movedFolders = try store.movingFolders(["Prod": "Archive/Prod"])
         try store.replace(movedFolders)
-        assert(store.assignedSet(for: "Prod") == nil)
-        assert(store.assignedSet(for: "Archive/Prod/DB") == set)
+        assert(store.document.folderSets["Prod"] == nil)
+        assert(store.document.folderSets["Archive/Prod"] == set)
         let corruptData = Data("invalid-json".utf8)
         defaults.set(corruptData, forKey: "buttonBarDocument")
         let damaged = SendStringButtonStore(defaults: defaults)
@@ -1086,7 +1087,61 @@ final class RegressionTests {
         assert(reloaded.document.buttons.first?.id == copy.id)
         try store.removeSet(set)
         assert(store.document.buttons.allSatisfy { $0.setID == nil })
-        assert(store.assignedSet(for: "Prod/DB") == nil)
+        assert(store.document.folderSets.isEmpty)
+    }
+    @MainActor func testRevocationCancelsConnectingSSH() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("muty-revoke-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var profile = SessionProfile()
+        profile.host = "revocation.invalid"; profile.user = "tester"
+        let connection = SSHConnection(profile: profile, manual: true, credentials: LockedCredentials(),
+                                       knownHostsFile: directory.appendingPathComponent("known_hosts"),
+                                       sshOptions: ["-o", "ProxyCommand=/usr/bin/false"])
+        connection.start()
+        defer { connection.disconnect() }
+        assert(connection.running && !connection.transportReady)
+        connection.revokeAuthentication()
+        assert(!connection.running, "Revoked authentication left a pending SSH connection running")
+        try runSFTPTest { await connection.waitForDisconnect() }
+        assert(!connection.transportReady && !connection.authenticationReusable)
+        connection.start()
+        assert(!connection.running, "A revoked connection restarted")
+    }
+
+    @MainActor func testSFTPTransfersWaitForRemoval() throws {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: "/private/tmp/muty-transfer-removal-" + UUID().uuidString)
+        let local = root.appendingPathComponent("local")
+        let remote = root.appendingPathComponent("remote")
+        for directory in [local, remote] {
+            try FileManager.default.createDirectory(at: directory.appendingPathComponent("tree"), withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: directory.appendingPathComponent("tree/file"))
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), keychain: LockedCredentials())
+        let client = SFTPClient(executable: URL(fileURLWithPath: "/usr/libexec/sftp-server"), arguments: ["-d", remote.path])
+        let queue = SFTPTransferQueue()
+        queue.localPath = local.path
+        let session = UUID()
+        let browser = SFTPBrowserModel(client: client, app: app, sessionID: session, transferQueue: queue)
+        defer {
+            browser.disconnect()
+            for side in ["local", "remote"] { UserDefaults.standard.removeObject(forKey: "sftp-" + side + "-" + session.uuidString) }
+        }
+        browser.start()
+        try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
+        browser.remoteSelection = [remote.appendingPathComponent("tree").path]
+        DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
+        browser.removeSelection(remote: true)
+        assert(browser.removing && !browser.busy)
+        DispatchQueue.main.async {
+            if NSApp.modalWindow != nil { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
+        }
+        browser.upload([local.appendingPathComponent("tree")])
+        assert(!browser.busy && !queue.running && queue.items.isEmpty,
+               "A transfer started while its destination tree was being removed")
+        try runSFTPTest { while browser.removing || browser.busy { try await Task.sleep(for: .milliseconds(5)) } }
+        assert(!FileManager.default.fileExists(atPath: remote.appendingPathComponent("tree").path))
     }
     @MainActor func testBulkForgetPasswords() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1700,14 +1755,20 @@ final class RegressionTests {
         let credentials = LockedCredentials()
         let model = AppModel(store: store, keychain: credentials)
         let connection = SSHConnection(profile: ssh, manual: true, credentials: credentials, deferredStart: true)
+        let outsideConnection = SSHConnection(profile: other, manual: true, credentials: credentials, deferredStart: true)
+        let temporaryConnection = SSHConnection(profile: ssh, manual: true, temporary: true, credentials: credentials, deferredStart: true)
+        connection.buttonBarSelection = .defaultSet
+        outsideConnection.buttonBarSelection = .defaultSet
+        temporaryConnection.buttonBarSelection = .defaultSet
         model.profiles = [ssh, local, other]
-        model.tabs = [connection]
+        model.tabs = [connection, outsideConnection, temporaryConnection]
         model.editFolderSessions("Group")
         assert(model.bulkEditing!.profiles.count == 2)
         try model.applyBulkEdit(model.bulkEditing!, user: nil, keyID: nil, changeJump: false, jumpID: nil,
                                 changeColor: true, color: "Blue", changeTheme: true, terminalTheme: "nord",
                                 changeIcon: true, icon: SessionIcon.kubernetes.rawValue)
         assert(connection.status == "Restored")
+        assert(connection.buttonBarSelection == .defaultSet)
         assert(model.profiles[0].user == ssh.user && model.profiles[1].user == local.user)
         assert(model.profiles[0].color == "Blue" && model.profiles[1].terminalTheme == "nord")
         assert(model.profiles.prefix(2).allSatisfy { $0.icon == SessionIcon.kubernetes.rawValue })
@@ -1717,7 +1778,10 @@ final class RegressionTests {
         for item in saved { assert(model.profiles.first { $0.id == item.id } == item) }
         model.editFolderSessions("Group")
         try model.applyBulkEdit(model.bulkEditing!, user: nil, keyID: nil, changeJump: false, jumpID: nil,
-                                changeIcon: true, icon: nil)
+                                changeButtonBar: true, buttonBarSet: "", changeIcon: true, icon: nil)
+        assert(connection.buttonBarSelection == nil, "Bulk Edit left a stale tab button-set override")
+        assert(outsideConnection.buttonBarSelection == .defaultSet)
+        assert(temporaryConnection.buttonBarSelection == .defaultSet)
         assert(model.profiles.prefix(2).allSatisfy { $0.icon == nil && $0.color == "Blue" && $0.terminalTheme == "nord" })
         model.editFolderSessions("Group")
         try model.applyBulkEdit(model.bulkEditing!, user: "changed", keyID: nil, changeJump: false, jumpID: nil,
@@ -2412,6 +2476,8 @@ final class RegressionTests {
             ("files.metadataAndCancellation", tests.testLocalCopyMetadataAndCancellation),
             ("files.localPaneTransferSafety", tests.testLocalPaneTransferSafety),
             ("credentials.bulkForgetPasswords", tests.testBulkForgetPasswords),
+            ("credentials.revokeConnectingSSH", tests.testRevocationCancelsConnectingSSH),
+            ("sftp.transfersWaitForRemoval", tests.testSFTPTransfersWaitForRemoval),
             ("sftp.removeTree", tests.testSFTPRemoveTree),
             ("files.confirmedRemoval", tests.testFilesConfirmedRemoval),
             ("sftp.pipelinedTransfers", tests.testSFTPPipelinedTransfers),
@@ -2439,6 +2505,10 @@ final class RegressionTests {
             ("ui.quickAddressPasteAndColor", tests.testQuickAddressAndPasteSafety),
             ("profiles.folderCanonicalization", tests.testFolderCanonicalization),
             ("backups.legacyFolderColors", tests.testLegacyConfigurationBackupWithoutFolderColors),
+            ("backups.credentialIdentityConflicts", BackupRestoreTests.credentialIdentityConflicts),
+            ("backups.oversizedVaultPreservesOriginal", BackupRestoreTests.oversizedVaultPreservesOriginal),
+            ("backups.partialRestoreDoesNotRequireVault", BackupRestoreTests.partialRestoreDoesNotRequireVault),
+            ("backups.unchangedVaultIsNotRewritten", BackupRestoreTests.unchangedVaultIsNotRewritten),
             ("backups.importChecksJumpRoute", tests.testConfigurationImportChecksJumpRoute),
             ("backups.restoreFolderColors", tests.testConfigurationRestorePreservesFolderColors),
             ("profiles.currentFolderAndAtomicSave", tests.testCurrentFolderAndAtomicProfileSave),

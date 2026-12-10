@@ -124,11 +124,10 @@ struct ProfileEditor: View {
                     GridRow {
                         Text("Button Bar").foregroundStyle(.secondary)
                         Picker("Button Bar", selection: Binding(
-                            get: { profile.buttonBarSet ?? "inherit" },
-                            set: { profile.buttonBarSet = $0 == "inherit" ? nil : $0 }
+                            get: { profile.buttonBarSet ?? "" },
+                            set: { profile.buttonBarSet = $0 }
                         )) {
-                            Text("Inherit from Folder").tag("inherit")
-                            Text("Default").tag("")
+                            Text("General").tag("")
                             if let value = profile.buttonBarSet, !value.isEmpty,
                                !buttonStore.document.sets.contains(where: { $0.id.uuidString == value }) {
                                 Text("Unavailable").tag(value)

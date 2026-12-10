@@ -74,7 +74,7 @@ struct MutyApp: App {
     @StateObject private var updateChecker = UpdateChecker()
     @ObservedObject private var highlights = OutputHighlightStore.shared
     @ViewState private var showingSettings = false
-    @AppStorage("showButtonBar") private var showButtonBar = true
+    @AppStorage("showButtonBar") private var showButtonBar = false
     @AppStorage("showStatusBar") private var showStatusBar = true
     @AppStorage("terminalFontSize") private var fontSize = 13.0
     var body: some Scene {

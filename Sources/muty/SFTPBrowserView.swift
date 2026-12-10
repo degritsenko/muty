@@ -227,7 +227,7 @@ private struct SFTPFilePane: View {
     }
     private var selectedFiles: Set<String> { selection.wrappedValue.intersection(Set(files.map(\.id))).subtracting(creationID.map { [$0] } ?? []) }
     private var canCopyToOtherPane: Bool {
-        creationID == nil && !browser.busy && !browser.disconnected && !browser.remotePath.isEmpty && !selectedFiles.isEmpty
+        creationID == nil && !browser.busy && !browser.removing && !browser.disconnected && !browser.remotePath.isEmpty && !selectedFiles.isEmpty
     }
     private var canMoveToOtherPane: Bool {
         browser.localOnly && canCopyToOtherPane && !browser.removing && !browser.loadingLocal
@@ -405,15 +405,15 @@ private struct SFTPFilePane: View {
                             TruncatedFileName(name: file.name)
                         }
                     }
-                }.width(min: 110, ideal: 220)
+                }.width(min: 110, ideal: 300)
                 TableColumn("Size", value: \.sortSize) { file in
                     Text(file.id == creationID && renaming == nil ? "" : file.isDirectory ? "—" : file.size.map(SFTPBrowserView.bytes) ?? "—")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
-                }.width(min: 55, ideal: 70)
+                }.width(min: 55, ideal: 64, max: 80)
                 TableColumn("Modified", value: \.sortModified) { file in
                     Text(file.id == creationID && renaming == nil ? "" : file.modified?.formatted(date: .numeric, time: .shortened) ?? "—")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
-                }.width(min: 95, ideal: 120)
+                }.width(min: 95, ideal: 116, max: 132)
             } rows: {
                 ForEach(rows) { file in TableRow(file).itemProvider { file.name == ".." || creationID != nil ? nil : drag(file) } }
                     .onInsert(of: remote ? [.fileURL] : [UTType(exportedAs: Self.dragType, conformingTo: .data)]) { _, providers in _ = drop(providers) }
@@ -477,7 +477,7 @@ private struct SFTPFilePane: View {
                     Button("Paste") { browser.pasteFiles(remote: remote) }.disabled(!browser.canPasteFiles)
                     Divider()
                     Button("Copy to " + browser.copyDestinationTitle(remote: !remote)) { transfer(ids) }
-                        .disabled(ids.isEmpty || browser.busy || browser.disconnected || browser.remotePath.isEmpty)
+                        .disabled(ids.isEmpty || browser.busy || browser.removing || browser.disconnected || browser.remotePath.isEmpty)
                     Button("New File") { newItem(file: true) }.disabled(unavailable)
                     Button("New Folder") { newItem(file: false) }.disabled(unavailable)
                     Button("Rename") {
@@ -1133,7 +1133,10 @@ private struct SFTPTableConfiguration: NSViewRepresentable {
                             self.applyFocus(to: table)
                             return
                         }
-                        table.tableColumns.forEach { $0.resizingMask.insert(.userResizingMask) }
+                        table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+                        for (index, column) in table.tableColumns.enumerated() {
+                            column.resizingMask = index == 0 ? [.autoresizingMask, .userResizingMask] : .userResizingMask
+                        }
                         table.autosaveName = NSTableView.AutosaveName(self.autosaveKey)
                         table.autosaveTableColumns = true
                         if let header = table.headerView {
@@ -1148,6 +1151,7 @@ private struct SFTPTableConfiguration: NSViewRepresentable {
                             }
                             header.addSubview(handles)
                         }
+                        table.sizeToFit()
                         self.applyFocus(to: table)
                         return
                     }

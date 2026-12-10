@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.13
+
+### Added
+
+- Manage Button Bar sets and buttons in a two-pane window, with duplicate and move actions for buttons.
+- Show session endpoints in native tooltips in the session manager, favorites, and search results.
+
+### Fixed
+
+- Cancel pending SSH authentication when stored authentication is revoked, and discard late passphrase responses.
+- Prevent SFTP transfers from starting while remote removal is in progress.
+- Apply Button Bar assignments from Bulk Edit to open saved sessions.
+- Reject ambiguous shared-credential mappings during backup restore and preserve the vault when an update would exceed its readable size limit.
+- Restore selected sessions without requiring credentials used only by excluded sessions; avoid rewriting an unchanged vault and reject stale restore plans.
+- Center Password Storage relative to its owner window.
+- Keep Files and SFTP columns within their intended widths and handle arrow navigation, including Command-Up and Command-Down.
+- Stabilize session-tree scrollbar layout to mitigate a reported AttributeGraph crash; the isolated crash has not been reproduced.
+
+### Changed
+
+- Hide the Button Bar by default and rename the built-in Default set to General.
+- Use General unless another set is explicitly selected for a session or assigned through Bulk Edit; remove folder inheritance and starter-set creation.
+- Open Button Sets and New/Edit Button in separate modal windows, with immediate row selection and double-click editing.
+- Remove the extra session-color dot from tabs while retaining connection status.
+
 ## 0.9.12
 
 ### Added

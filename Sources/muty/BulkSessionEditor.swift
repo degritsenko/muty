@@ -83,8 +83,7 @@ struct BulkSessionEditor: View {
                     Toggle("Button Bar", isOn: $changeButtonBar)
                     Picker("Button Bar", selection: $buttonBarSet) {
                         if buttonBarSet == "mixed" { Text("Multiple values").tag("mixed") }
-                        Text("Inherit from Folder").tag("inherit")
-                        Text("Default").tag("")
+                        Text("General").tag("")
                         ForEach(buttonStore.document.sets) { item in
                             Text(item.name).tag(item.id.uuidString)
                         }
@@ -145,7 +144,7 @@ struct BulkSessionEditor: View {
         .onAppear {
             let icons = Set(request.profiles.map { $0.icon ?? "" })
             sessionIcon = icons.count == 1 ? icons.first! : "mixed"
-            let values = Set(request.profiles.map { $0.buttonBarSet ?? "inherit" })
+            let values = Set(request.profiles.map { $0.buttonBarSet ?? "" })
             buttonBarSet = values.count == 1 ? values.first! : "mixed"
         }
         .confirmationDialog("Forget passwords for \(sshProfiles.count) SSH/SFTP sessions?", isPresented: $confirmingForget, titleVisibility: .visible) {
@@ -167,7 +166,7 @@ struct BulkSessionEditor: View {
                         sshEnabled: hasSSH && changeModes ? sshEnabled : nil, sftpEnabled: hasSSH && changeModes ? sftpEnabled : nil,
                         changeColor: changeColor, color: color.isEmpty ? nil : color,
                         changeTheme: changeTheme, terminalTheme: terminalTheme.isEmpty ? nil : terminalTheme,
-                        changeButtonBar: changeButtonBar, buttonBarSet: buttonBarSet == "inherit" ? nil : buttonBarSet,
+                        changeButtonBar: changeButtonBar, buttonBarSet: buttonBarSet,
                         changeIcon: changeIcon, icon: sessionIcon.isEmpty ? nil : sessionIcon)
                     dismiss()
                 } catch { self.error = error.localizedDescription }

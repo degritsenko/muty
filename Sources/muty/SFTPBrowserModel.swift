@@ -1150,7 +1150,7 @@ struct SFTPBookmark: Codable, Identifiable {
         upload(localFiles.filter { localSelection.contains($0.id) }.map { URL(fileURLWithPath: $0.path) })
     }
     func upload(_ files: [URL]) {
-        guard !files.isEmpty, !busy, !disconnected, !remotePath.isEmpty else { return }
+        guard !files.isEmpty, !busy, !removing, !disconnected, !remotePath.isEmpty else { return }
         let destination = remotePath
         guard confirm(localOnly ? "Copy to Right?" : "Copy to Remote?", files.map(\.lastPathComponent).joined(separator: "\n") + "\n\nDestination: " + destination, action: "Copy") else { return }
         processTransfers(request: .upload(files, to: destination))
@@ -1159,23 +1159,24 @@ struct SFTPBookmark: Codable, Identifiable {
 
     func download(_ files: [BrowserFile]) {
         guard !loadingLocal else { return }
-        guard !files.isEmpty, !busy, !disconnected else { return }
+        guard !files.isEmpty, !busy, !removing, !disconnected else { return }
         let destination = localPath
         guard confirm(localOnly ? "Copy to Left?" : "Copy to Local?", files.map(\.name).joined(separator: "\n") + "\n\nDestination: " + destination, action: "Copy") else { return }
         processTransfers(request: .download(files, to: destination))
     }
     func pauseTransfers() { transferQueue.pause(owner: id) }
     func resumeTransfers() {
+        guard !removing, !disconnected else { return }
         transferQueue.resume(owner: id)
         processTransfers()
     }
     func startTransfers() {
-        guard !busy, !disconnected, !remotePath.isEmpty else { return }
+        guard !busy, !removing, !disconnected, !remotePath.isEmpty else { return }
         transferQueue.start(owner: id)
         processTransfers()
     }
     func retryTransfers(id: UUID? = nil) {
-        guard !busy, !disconnected, !remotePath.isEmpty else { return }
+        guard !busy, !removing, !disconnected, !remotePath.isEmpty else { return }
         let isolated = id.flatMap { id in
             transferQueue.items.first { $0.id == id && ($0.state == .interrupted || transferQueue.awaitingStart) }?.id
         }
@@ -1189,7 +1190,7 @@ struct SFTPBookmark: Codable, Identifiable {
             "These transfers were queued with different or unknown privileges:\n\n" + details.joined(separator: "\n"),
             action: "Retry as " + mode.rawValue
         ) else { return }
-        guard !busy, !disconnected, rootPrivileges == (mode == .root) else { return }
+        guard !busy, !removing, !disconnected, rootPrivileges == (mode == .root) else { return }
         transferQueue.retry(owner: self.id, id: id, approved: Set(changed.map(\.id)))
         processTransfers(only: isolated)
     }
@@ -1208,7 +1209,7 @@ struct SFTPBookmark: Codable, Identifiable {
                                       applyToAll: alert.suppressionButton?.state == .on)
     }
     private func processTransfers(request: SFTPTransferRequest? = nil, only transferID: UUID? = nil) {
-        guard !busy, !disconnected, !remotePath.isEmpty,
+        guard !busy, !removing, !disconnected, !remotePath.isEmpty,
               request != nil || (transferQueue.hasPending && !transferQueue.paused &&
                                   (!transferQueue.awaitingStart || transferID != nil)) else { return }
         busy = true; copyingFiles = true; progress = nil

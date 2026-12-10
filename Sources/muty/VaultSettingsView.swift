@@ -11,7 +11,9 @@ extension VaultStore {
         }
     }
     @MainActor @discardableResult func showAccessDialog(mode: VaultAccessMode) -> Bool {
+        let owner = NSApp.modalWindow ?? NSApp.keyWindow
         let panel = NativeVaultPanel(vault: self, mode: mode)
+        panel.positioningOwner = owner
         defer { panel.clearSecrets() }
         return panel.run() == .OK
     }

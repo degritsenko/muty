@@ -71,6 +71,31 @@ extension NSAlert {
 }
 
 @MainActor final class NativeVaultPanel: CancellableModalPanel, NSTextFieldDelegate {
+    weak var positioningOwner: NSWindow?
+
+    override func run() -> NSApplication.ModalResponse {
+        center()
+        orderFront(nil)
+        center()
+        let response = NSApp.runModal(for: self)
+        orderOut(nil)
+        return response
+    }
+
+    override func center() {
+        guard let owner = positioningOwner, owner !== self else {
+            super.center()
+            return
+        }
+        var origin = NSPoint(x: owner.frame.midX - frame.width / 2,
+                             y: owner.frame.midY - frame.height / 2)
+        if let visible = owner.screen?.visibleFrame {
+            origin.x = max(visible.minX, min(origin.x, visible.maxX - frame.width))
+            origin.y = max(visible.minY, min(origin.y, visible.maxY - frame.height))
+        }
+        setFrameOrigin(origin)
+    }
+
     private let vault: VaultStore
     private let mode: VaultAccessMode
     private let protected = NSButton(checkboxWithTitle: "Use a master password", target: nil, action: nil)
