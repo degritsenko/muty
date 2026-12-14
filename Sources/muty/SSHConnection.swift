@@ -56,6 +56,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     @Published private(set) var error: String?
     @Published private(set) var remoteTitle: String?
     @Published var hasUnreadOutput = false
+    var hasDisplayedTerminal = false
     var onTerminalOutput: (() -> Void)?
     var restoreSFTPOnReady = false
     var onSFTPReady: (() -> Void)?

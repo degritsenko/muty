@@ -286,29 +286,27 @@ struct SendStringButtonBar: View {
                     .scrollBounceBehavior(.basedOnSize)
                     .persistentScrollIndicators()
                     Divider()
-                    HStack {
+                    ManagerActionBar {
                         Button {
                             setToRename = nil
                             self.setName = ""
                             editingSet = true
-                        } label: { Label("New Set", systemImage: "plus").labelStyle(.iconOnly) }
+                        } label: { Label("New Set", systemImage: "plus") }
                         .help("New Set")
                         Button {
                             guard let id = managedSet,
                                   model.confirm("Remove Shared Button Set?", text: "Its buttons will move to General. Sessions using it will switch to General.", action: "Remove") else { return }
                             perform { try model.removeButtonBarSet(id); managedSet = nil }
-                        } label: { Label("Remove Set", systemImage: "minus").labelStyle(.iconOnly) }
+                        } label: { Label("Remove Set", systemImage: "minus") }
                         .help("Remove Set").disabled(managedSet == nil)
                         Button {
                             setToRename = managedSet
                             self.setName = setName
                             editingSet = true
-                        } label: { Label("Rename Set", systemImage: "pencil").labelStyle(.iconOnly) }
+                        } label: { Label("Rename Set", systemImage: "pencil") }
                         .help("Rename Set").disabled(managedSet == nil)
                         Spacer()
                     }
-                    .padding(.horizontal, 8)
-                    .frame(height: 40)
                 }
                 .frame(width: 170)
                 .background(.regularMaterial)
@@ -346,25 +344,28 @@ struct SendStringButtonBar: View {
                     .padding(12)
                     .frame(maxHeight: .infinity, alignment: .top)
                     Divider()
-                    HStack {
+                    ManagerActionBar {
                         Button { edit(nil, in: managedSet) } label: {
-                            Label("Add Button", systemImage: "plus").labelStyle(.iconOnly)
+                            Label("Add Button", systemImage: "plus")
                         }.help("Add Button")
                         Button {
                             guard let selectedButton,
                                   model.confirm("Delete Button?", text: "Remove “" + selectedButton.title + "” from this button set?", action: "Delete") else { return }
                             perform { try store.remove(selectedButton); managedButtonID = nil }
-                        } label: { Label("Delete Button", systemImage: "minus").labelStyle(.iconOnly) }
+                        } label: { Label("Delete Button", systemImage: "minus") }
                         .help("Delete Button").disabled(selectedButton == nil)
                         Button {
                             if let selectedButton { edit(selectedButton) }
-                        } label: { Label("Edit Button", systemImage: "pencil").labelStyle(.iconOnly) }
+                        } label: { Label("Edit Button", systemImage: "pencil") }
                         .help("Edit Button").disabled(selectedButton == nil)
                         Button {
                             if let selectedButton { perform { try store.duplicate(selectedButton) } }
-                        } label: { Label("Duplicate Button", systemImage: "doc.on.doc").labelStyle(.iconOnly) }
+                        } label: { Label("Duplicate Button", systemImage: "doc.on.doc") }
                         .help("Duplicate Button").disabled(selectedButton == nil)
-                        Button("Move to…") { choosingMoveSet = true }
+                        Button { choosingMoveSet = true } label: {
+                            Text("Move to…").frame(height: 24)
+                        }
+                            .help("Move selected button to another set")
                             .disabled(selectedButton == nil)
                             .popover(isPresented: $choosingMoveSet) {
                                 VStack(alignment: .leading, spacing: 8) {
@@ -378,8 +379,6 @@ struct SendStringButtonBar: View {
                             }
                         Spacer()
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: 40)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }

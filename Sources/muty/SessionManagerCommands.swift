@@ -50,8 +50,12 @@ struct SessionManagerCommands: NSViewRepresentable {
                     var origin = clip.bounds.origin
                     if rect.minY < clip.bounds.minY { origin.y = rect.minY }
                     else if rect.maxY > clip.bounds.maxY { origin.y = rect.maxY - clip.bounds.height }
-                    clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size)).origin)
-                    scroll.reflectScrolledClipView(clip)
+                    let constrained = clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size))
+                    // Arrow navigation must not adjust the horizontal viewport.
+                    if constrained.origin.y != clip.bounds.origin.y {
+                        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: constrained.origin.y))
+                        scroll.reflectScrolledClipView(clip)
+                    }
                 }
                 return nil
             }

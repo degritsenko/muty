@@ -242,7 +242,8 @@ struct OutputHighlightSettings: View {
     @ViewState private var restoringDefaults = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Syntax Highlighting")
             Toggle("Highlight terminal output", isOn: $store.enabled)
             Text("Highlighting applies to new terminal output.").font(.caption).foregroundStyle(.secondary)
                 .help("Matches are case-insensitive. Only foreground color changes; copied text and logs are unchanged.")
@@ -277,7 +278,7 @@ struct OutputHighlightSettings: View {
                 Spacer()
                 Button("Restore Defaults…") { restoringDefaults = true }
             }
-        }.padding(14)
+        }.padding(SettingsStyle.pageInset)
         .sheetWithoutAnimation(item: $editing) { rule in
             HighlightRuleEditor(rule: rule) { updated in
                 if let index = store.rules.firstIndex(where: { $0.id == updated.id }) { store.rules[index] = updated }

@@ -128,6 +128,63 @@ private struct KeySelectionPopup: NSViewRepresentable {
     }
 }
 
+enum SettingsStyle {
+    static let pageInset: CGFloat = 16
+    static let sectionSpacing: CGFloat = 12
+}
+
+struct SettingsPageTitle: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+    var body: some View { Text(title).font(.title2.bold()) }
+}
+
+struct SettingsSearchField: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    var focus: Binding<Bool>? = nil
+    var fontSize: CGFloat = NSFont.systemFontSize
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel(placeholder)
+        field.controlSize = .regular
+        field.font = .systemFont(ofSize: fontSize)
+        field.sendsSearchStringImmediately = true
+        field.sendsWholeSearchString = false
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text { field.stringValue = text }
+        field.font = .systemFont(ofSize: fontSize)
+        if focus?.wrappedValue == true, field.currentEditor() == nil {
+            DispatchQueue.main.async { [weak field, weak coordinator = context.coordinator] in
+                guard let field, coordinator?.parent.focus?.wrappedValue == true else { return }
+                field.window?.makeFirstResponder(field)
+            }
+        } else if focus?.wrappedValue == false, field.currentEditor() != nil {
+            field.window?.makeFirstResponder(nil)
+        }
+    }
+
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var parent: SettingsSearchField
+        init(_ parent: SettingsSearchField) { self.parent = parent }
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSSearchField else { return }
+            parent.text = field.stringValue
+        }
+        func controlTextDidBeginEditing(_ notification: Notification) { parent.focus?.wrappedValue = true }
+        func controlTextDidEndEditing(_ notification: Notification) { parent.focus?.wrappedValue = false }
+    }
+}
+
 struct AppSettingsView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var library: SSHKeyLibrary
@@ -171,7 +228,8 @@ struct AppSettingsView: View {
             }.frame(width: 170)
             Divider()
             settingsPage.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding()
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(SettingsStyle.pageInset)
+        .controlSize(.regular)
         .overlay(alignment: .bottom) { OperationStatusView(model: model) }
     }
 
@@ -276,7 +334,8 @@ private struct GeneralSettingsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+                SettingsPageTitle("General")
                 Toggle("Check for updates at startup", isOn: $checkUpdatesOnLaunch)
                 Text("Checks GitHub Releases. Updates are installed manually.").font(.caption).foregroundStyle(.secondary)
                 Divider()
@@ -307,7 +366,7 @@ private struct GeneralSettingsView: View {
                 if model.startupAction == "session" {
                     startupList
                 }
-            }.frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
+            }.frame(maxWidth: .infinity, alignment: .topLeading).padding(SettingsStyle.pageInset)
         }
         .scrollBounceBehavior(.basedOnSize, axes: .vertical)
         .persistentScrollIndicators(controlSize: .small)
@@ -372,8 +431,8 @@ private struct TerminalSettingsView: View {
             set: { font = $0 }
         )
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Terminal").font(.headline)
+            VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+                SettingsPageTitle("Terminal")
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                     GridRow {
                         Text("Font").foregroundStyle(.secondary)
@@ -422,7 +481,7 @@ private struct TerminalSettingsView: View {
                 Toggle("Use Option as Alt", isOn: $meta)
                 Text("Sends Alt/Meta shortcuts to the shell. Turn off to type macOS Option characters.")
                     .font(.caption).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, alignment: .topLeading).padding(16)
+            }.frame(maxWidth: .infinity, alignment: .topLeading).padding(SettingsStyle.pageInset)
         }
             .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             .persistentScrollIndicators(controlSize: .small)
@@ -461,9 +520,9 @@ private struct KeyLibraryView: View {
     @ViewState private var name = ""
     @ViewState private var importJob: Task<Void, Never>?
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             HStack {
-                Text("SSH Keys").font(.title2.bold()); Spacer()
+                SettingsPageTitle("SSH Keys"); Spacer()
                 Button("Link Key File…") { add(copy: false) }.help("Use the existing file at its current location.")
                 Button("Import Key Copy…") { add(copy: true) }.help("Copy the key into muty’s private storage.")
             }.disabled(library.busy)
@@ -499,7 +558,7 @@ private struct KeyLibraryView: View {
             Text("Imported files are copied unchanged into a private local directory. Removing a reference never deletes its source file.")
                 .font(.caption).foregroundStyle(.secondary)
             if let error = error ?? library.loadError { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-        }.padding().onDisappear { importJob?.cancel() }.onChange(of: selected) { _, id in name = library.keys.first { $0.id == id }?.name ?? "" }
+        }.padding(SettingsStyle.pageInset).onDisappear { importJob?.cancel() }.onChange(of: selected) { _, id in name = library.keys.first { $0.id == id }?.name ?? "" }
     }
     private func perform(_ body: () throws -> Void) {
         do { try body(); error = nil } catch { self.error = error.localizedDescription }

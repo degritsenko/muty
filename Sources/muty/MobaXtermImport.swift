@@ -91,7 +91,7 @@ extension AppModel {
         if let type = UTType(filenameExtension: "mxtsessions") { panel.allowedContentTypes = [type] }
         panel.animationBehavior = .none
         guard panel.runModal() == .OK, let file = panel.url else { return }
-        operationStatus = "Reading MobaXterm sessions…"
+        showOperationStatus("Reading MobaXterm sessions…", kind: .progress)
         Task {
             defer { operationStatus = nil }
             do {

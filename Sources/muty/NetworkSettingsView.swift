@@ -88,8 +88,9 @@ struct ForwardingSettingsView: View {
         })
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Port Forwarding").font(.headline)
+            HStack(alignment: .top, spacing: 16) {
                 VStack(spacing: 6) {
                     List(selection: $selected) {
                         ForEach(profile.forwards) { rule in
@@ -103,11 +104,12 @@ struct ForwardingSettingsView: View {
                     .scrollBounceBehavior(.basedOnSize, axes: .vertical)
                     .persistentScrollIndicators()
                     .scrollContentBackground(.hidden)
-                    HStack {
-                        Button { add() } label: { Image(systemName: "plus") }.help("Add forwarding rule").disabled(profile.forwards.count >= 32)
-                        Button { duplicate() } label: { Image(systemName: "doc.on.doc") }.help("Duplicate rule (disabled initially)").disabled(selectedRule == nil || profile.forwards.count >= 32)
+                    Divider()
+                    ManagerActionBar {
+                        Button { add() } label: { Label("Add rule", systemImage: "plus") }.help("Add forwarding rule").disabled(profile.forwards.count >= 32)
+                        Button { duplicate() } label: { Label("Duplicate rule", systemImage: "doc.on.doc") }.help("Duplicate rule (disabled initially)").disabled(selectedRule == nil || profile.forwards.count >= 32)
                         Spacer(minLength: 0)
-                        Button(role: .destructive) { remove() } label: { Image(systemName: "minus") }.help("Delete rule").disabled(selectedRule == nil)
+                        Button(role: .destructive) { remove() } label: { Label("Delete rule", systemImage: "minus") }.help("Delete rule").disabled(selectedRule == nil)
                     }
                 }.frame(width: 165)
                 Divider()

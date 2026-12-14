@@ -189,7 +189,7 @@ extension AppModel {
                                 restorePasswords: importPasswords, replacePasswords: importPasswords && replacePasswords,
                                 linkExistingCredentials: true)
         if skipped > 0 || omittedPasswords > 0 {
-            operationStatus = (operationStatus ?? "Import complete.") + " \(skipped) sessions and \(omittedPasswords) unavailable/incompatible password records skipped."
+            showOperationStatus((operationStatus ?? "Import complete.") + " \(skipped) sessions and \(omittedPasswords) unavailable/incompatible password records skipped.", kind: .warning)
         }
     }
 
@@ -211,7 +211,7 @@ extension AppModel {
         panel.animationBehavior = .none
         guard panel.runModal() == .OK, let file = panel.url else { return }
         let passphrase = passphraseField.stringValue
-        operationStatus = "Reading SecureCRT backup…"
+        showOperationStatus("Reading SecureCRT backup…", kind: .progress)
         Task {
             do {
                 let preview = try await Task.detached(priority: .userInitiated) { try SecureCRTParser.read(file, configurationPassphrase: passphrase) }.value

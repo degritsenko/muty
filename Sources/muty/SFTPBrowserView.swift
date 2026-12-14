@@ -313,34 +313,58 @@ private struct SFTPFilePane: View {
         if setUID { mode |= 0o4000 }; if setGID { mode |= 0o2000 }; if sticky { mode |= 0o1000 }
         permissions = String(format: "%04o", mode)
     }
+    private var fileActions: some View {
+        HStack(spacing: 6) {
+            Button { newItem(file: true) } label: { Label("New file", systemImage: "doc.badge.plus") }
+                .labelStyle(.iconOnly).help("New file").disabled(unavailable || !browser.canBrowse)
+            Button { newItem(file: false) } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                .labelStyle(.iconOnly).help("New folder").disabled(unavailable || !browser.canBrowse)
+            Divider().frame(height: 16)
+            Button("Copy", systemImage: remote ? "arrow.left" : "arrow.right") {
+                transfer(selection.wrappedValue)
+            }
+            .help("Copy selected items to the other pane (F5, or Fn+F5)")
+            .disabled(!canCopyToOtherPane)
+            if browser.localOnly {
+                Button("Move", systemImage: remote ? "arrow.left" : "arrow.right") {
+                    browser.moveSelection(remote: remote)
+                }
+                .help("Move selected items to the other pane (F6, or Fn+F6)")
+                .disabled(!canMoveToOtherPane)
+            }
+            if browser.bookmarkDestination(remote: remote) != nil {
+                SFTPBookmarksMenu(browser: browser, remote: remote)
+            }
+            if browser.localOnly && !remote {
+                Button { browser.showHidden.toggle() } label: {
+                    Label("Hidden files", systemImage: browser.showHidden ? "eye" : "eye.slash")
+                }
+                .labelStyle(.iconOnly)
+                .help(browser.showHidden ? "Hide hidden files" : "Show hidden files")
+                .accessibilityLabel(browser.showHidden ? "Hide hidden files" : "Show hidden files")
+            }
+        }
+        .frame(height: 24)
+    }
+
     var body: some View {
         VStack(spacing: 7) {
-            HStack {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(browser.activePaneRemote == remote ? Color.accentColor : Color.clear)
+                    .frame(width: 3, height: 18)
+                    .accessibilityHidden(true)
                 Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    .truncationMode(.middle)
                     .foregroundStyle(browser.activePaneRemote == remote ? Color.accentColor : Color.primary)
-                Spacer()
-                if browser.localOnly && !remote {
-                    Button { browser.showHidden.toggle() } label: {
-                        Image(systemName: browser.showHidden ? "eye" : "eye.slash")
-                    }
-                    .help(browser.showHidden ? "Hide hidden files" : "Show hidden files")
-                    .accessibilityLabel(browser.showHidden ? "Hide hidden files" : "Show hidden files")
-                }
-                Button("Copy · F5", systemImage: remote ? "arrow.left" : "arrow.right") {
-                    transfer(selection.wrappedValue)
-                }.help("Copy selected items to the other pane (F5, or Fn+F5)")
-                .disabled(!canCopyToOtherPane)
-                if browser.localOnly {
-                    Button("Move · F6", systemImage: remote ? "arrow.left" : "arrow.right") {
-                        browser.moveSelection(remote: remote)
-                    }
-                    .help("Move selected items to the other pane (F6, or Fn+F6)")
-                    .disabled(!canMoveToOtherPane)
-                }
-                if browser.bookmarkDestination(remote: remote) != nil {
-                    SFTPBookmarksMenu(browser: browser, remote: remote)
+                    .help(title)
+                    .frame(minWidth: 40, maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .horizontal) {
+                    fileActions.fixedSize(horizontal: true, vertical: false)
+                    fileActions.labelStyle(.iconOnly)
                 }
             }
+            .frame(height: 24)
             HStack(spacing: 6) {
                 Button { browser.navigateHistory(remote: remote, forward: false) } label: {
                     Image(systemName: "chevron.left")
@@ -356,6 +380,7 @@ private struct SFTPFilePane: View {
                 }
                 TextField(browser.localOnly ? (remote ? "Right path" : "Left path") : (remote ? "Remote path" : "Local path"), text: $path)
                     .textFieldStyle(.roundedBorder).onSubmit { navigate(path) }
+                    .frame(minWidth: 60, maxWidth: .infinity, minHeight: 24, maxHeight: 24)
                     .accessibilityLabel(browser.localOnly ? (remote ? "Right directory" : "Left directory") : (remote ? "Remote directory" : "Local directory"))
                 Menu {
                     ForEach(browser.directoryHistory(remote: remote), id: \.position) { item in
@@ -371,20 +396,21 @@ private struct SFTPFilePane: View {
                         .disabled(!browser.canSwitchSudo)
                         .help("Switch SFTP privileges. Close remote editors and finish transfers first.")
                 }
-                Button { newItem(file: true) } label: { Image(systemName: "doc.badge.plus") }.help("New file").disabled(unavailable)
-                Button { newItem(file: false) } label: { Image(systemName: "folder.badge.plus") }.help("New folder").disabled(unavailable)
-            }.disabled(!browser.canBrowse || (remote && browser.disconnected))
+            }.frame(height: 24)
+                .disabled(!browser.canBrowse || (remote && browser.disconnected))
             HStack(spacing: 6) {
                 Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
                 TextField("Filter names", text: $nameFilter)
                     .focused($filterFocused)
                     .textFieldStyle(.roundedBorder)
+                    .frame(minHeight: 24, maxHeight: 24)
                     .accessibilityLabel(browser.localOnly ? (remote ? "Filter right filenames" : "Filter left filenames") : (remote ? "Filter remote filenames" : "Filter local filenames"))
                 if !nameFilter.isEmpty {
                     Button { nameFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).help("Clear filter")
                 }
             }
+            .frame(height: 24)
             .onChange(of: nameFilter) { _, _ in
                 revealedCreatedPath = nil
                 updateFiles(remote ? browser.remoteFiles : browser.localFiles)
@@ -417,6 +443,21 @@ private struct SFTPFilePane: View {
             } rows: {
                 ForEach(rows) { file in TableRow(file).itemProvider { file.name == ".." || creationID != nil ? nil : drag(file) } }
                     .onInsert(of: remote ? [.fileURL] : [UTType(exportedAs: Self.dragType, conformingTo: .data)]) { _, providers in _ = drop(providers) }
+            }
+            .scrollIndicators(.visible, axes: .vertical)
+            .overlay {
+                if files.isEmpty, creationID == nil, renaming == nil, !directory.isEmpty,
+                   !browser.busy, (!remote || !browser.disconnected), browser.error == nil,
+                   remote || !browser.loadingLocal {
+                    VStack(spacing: 8) {
+                        Text(!nameFilter.isEmpty ? "No matching files" :
+                             (remote ? browser.remoteFiles : browser.localFiles).isEmpty ? "Folder is empty" : "No visible files")
+                            .foregroundStyle(.secondary)
+                        if !nameFilter.isEmpty {
+                            Button("Clear Filter") { nameFilter = "" }
+                        }
+                    }.padding(12)
+                }
             }
             .background(SFTPTableConfiguration(remote: remote, tableIdentifier: tableIdentifier, rowIDs: rows.map(\.id),
                                                 focusTarget: focusTarget, focusRequest: focusRequest,
@@ -1111,17 +1152,8 @@ private struct SFTPTableConfiguration: NSViewRepresentable {
                     if let table = self.findTable(in: current) {
                         table.enclosingScrollView?.horizontalScrollElasticity = .none
                         table.enclosingScrollView?.verticalScrollElasticity = .none
-                        table.enclosingScrollView?.scrollerStyle = .legacy
-                        table.enclosingScrollView?.autohidesScrollers = true
-                        if let scroll = table.enclosingScrollView {
-                            var resized = false
-                            for scroller in [scroll.verticalScroller, scroll.horizontalScroller].compactMap({ $0 })
-                                where scroller.controlSize != .small {
-                                scroller.controlSize = .small
-                                resized = true
-                            }
-                            if resized { scroll.tile() }
-                        }
+                        // SwiftUI owns scroller style and geometry; overriding them here
+                        // changes the column widths during selection updates.
                         if table.nextResponder !== self.editResponder {
                             self.detachEditResponder()
                             self.editResponder.nextResponder = table.nextResponder

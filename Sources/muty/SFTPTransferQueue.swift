@@ -72,6 +72,8 @@ final class SFTPTransferQueue: ObservableObject {
   @Published private(set) var items: [SFTPTransfer] = []
   @Published private(set) var awaitingStart = false
   @Published private(set) var persistenceError: String?
+  @Published private(set) var completionNotice: OperationNotice?
+  private var completionDismissal: Task<Void, Never>?
   let recoveryStore: SFTPTransferQueueStore?
   private let save: (([SFTPTransfer], [UUID]) throws -> Void)?
   private var pendingRemovals = Set<UUID>()
@@ -258,9 +260,28 @@ final class SFTPTransferQueue: ObservableObject {
     saveItems(removing: Array(finished))
   }
 
-  func clearSuccessful() {
-    guard !items.isEmpty, items.allSatisfy({ $0.state == .done || $0.state == .skipped }) else { return }
+  @discardableResult
+  func clearSuccessful() -> Int? {
+    guard operation == nil, !items.isEmpty,
+          items.allSatisfy({ $0.state == .done || $0.state == .skipped }) else { return nil }
+    let skipped = items.filter { $0.state == .skipped }.count
     clearFinished()
+    return skipped
+  }
+
+  func showCompletion(owner: UUID, skipped: Int, cleanupSucceeded: Bool) {
+    guard self.owner == owner, operation == nil else { return }
+    let result = skipped == 0 ? "Completed" : "Completed with skipped items (\(skipped) skipped)"
+    let message = cleanupSucceeded ? result : result + " · Cleanup incomplete"
+    completionDismissal?.cancel()
+    completionNotice = OperationNotice(message: message, kind: cleanupSucceeded && skipped == 0 ? .success : .warning)
+    completionDismissal = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(4)) }
+      catch { return }
+      guard !Task.isCancelled else { return }
+      self?.completionNotice = nil
+      self?.completionDismissal = nil
+    }
   }
 
   // A run retains its adapter, but only its current owner may publish results.
@@ -272,6 +293,9 @@ final class SFTPTransferQueue: ObservableObject {
     status: (String) -> Void = { _ in }
   ) async throws {
     guard self.owner == owner, operation == nil, let executor else { return }
+    completionDismissal?.cancel()
+    completionDismissal = nil
+    if completionNotice != nil { completionNotice = nil }
     let token = UUID()
     operation = token
     isolatedTransfer = transferID

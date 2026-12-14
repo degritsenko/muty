@@ -38,19 +38,22 @@ struct TerminalPane: NSViewRepresentable {
 
     func updateNSView(_ view: NSView, context: Context) {
         if let container = view as? Container {
-            container.freezeTerminalSize = connection.showingSFTP
+            // Hidden shells must not receive layout-driven PTY resizes: their prompt
+            // redraw would otherwise be reported as unread terminal output.
+            container.freezeTerminalSize = !visible || connection.showingSFTP
             container.needsLayout = true
         }
         let coordinator = context.coordinator
         if coordinator.requestedVisibility != visible {
             coordinator.requestedVisibility = visible
+            let connection = connection
             let terminal = connection.terminal
             let shouldShow = visible
             // AppKit can recalculate key views here. Wait until SwiftUI finishes updating.
             DispatchQueue.main.async { [weak view, weak terminal, weak coordinator] in
                 guard let view, let terminal, terminal.superview === view,
-                      coordinator?.requestedVisibility == shouldShow,
-                      terminal.isHidden == shouldShow else { return }
+                      coordinator?.requestedVisibility == shouldShow else { return }
+                if shouldShow && !connection.showingSFTP { connection.hasDisplayedTerminal = true }
                 terminal.isHidden = !shouldShow
                 if shouldShow { terminal.needsDisplay = true }
             }

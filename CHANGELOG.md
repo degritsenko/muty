@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.14
+
+### Added
+
+- Use native search fields in Session Manager, Credentials, and Host Keys.
+- Show clear actions when session searches or file filters return no matches.
+- Show full session names and endpoints in tab tooltips.
+
+### Fixed
+
+- Prevent horizontal column shifts during arrow navigation in Files and SFTP.
+- Preserve hidden terminal sizes when resizing split panes to prevent prompt redraws from triggering unread-output indicators.
+- Keep background local shells from showing unread output before their first display.
+- Keep the local file filter's empty state available after an SSH disconnect.
+- Reuse session search results for the tree and empty-state message.
+
+### Changed
+
+- Standardize settings headings, spacing, and action bars across Session Manager, Button Sets, and Port Forwarding.
+- Reorganize the session editor, align fields, and show validation messages above Save and Cancel.
+- Separate navigation from file actions in Files and SFTP and mark the active pane.
+- Distinguish the active split tab from the selected tab in the other pane, enlarge tab close targets, and simplify the merge-panes icon.
+- Distinguish import progress, success, and partial results.
+- Show transfer errors beneath their files and label retry actions for failed and cancelled transfers.
+- Clear successful transfer queues immediately and show the result for four seconds after temporary-file cleanup, including skipped items and cleanup warnings.
+
 ## 0.9.13
 
 ### Added

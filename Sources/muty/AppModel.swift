@@ -219,7 +219,14 @@ final class AppModel: ObservableObject {
     func confirmSessionSettings(_ title: String, text: String) -> Bool {
         confirmSessionSettingsChange?(title, text) ?? confirm(title, text: text)
     }
-    @Published var operationStatus: String? { didSet { scheduleStatusDismissal() } }
+    @Published private(set) var operationNotice: OperationNotice? { didSet { scheduleStatusDismissal() } }
+    var operationStatus: String? {
+        get { operationNotice?.message }
+        set { operationNotice = newValue.map { OperationNotice(message: $0, kind: .success) } }
+    }
+    func showOperationStatus(_ message: String, kind: OperationNotice.Kind) {
+        operationNotice = OperationNotice(message: message, kind: kind)
+    }
     private var statusDismissal: Task<Void, Never>?
     @Published var errorMessage: String?
     private var shutdownErrors: [String]?
@@ -308,7 +315,7 @@ final class AppModel: ObservableObject {
 
     private func scheduleStatusDismissal() {
         statusDismissal?.cancel()
-        guard operationStatus != nil else { statusDismissal = nil; return }
+        guard let notice = operationNotice, notice.kind != .progress else { statusDismissal = nil; return }
         statusDismissal = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(5)) }
             catch { return }
@@ -823,7 +830,8 @@ final class AppModel: ObservableObject {
         try saveCatalog(updated, folders: updatedFolders)
         let added = updated.count - profiles.count
         profiles = updated; emptyFolders = updatedFolders
-        operationStatus = "Import complete: \(added) sessions added, \(imported.count - added) duplicates skipped."
+        showOperationStatus("Import complete: \(added) sessions added, \(imported.count - added) duplicates skipped.",
+                            kind: added < imported.count ? .warning : .success)
     }
 
     private func validateJumpHost(_ p: SessionProfile) throws {
@@ -1264,6 +1272,8 @@ final class AppModel: ObservableObject {
     }
 
     func noteTerminalOutput(_ connection: SSHConnection) {
+        // A background local shell's initial prompt is part of opening the tab.
+        guard connection.profile.connectionType != .localShell || connection.hasDisplayedTerminal else { return }
         let visible = splitGroups.isEmpty ? selectedTab == connection.id : splitGroups.contains { $0.selected == connection.id }
         if !connection.hasUnreadOutput && !visible && tabs.contains(where: { $0.id == connection.id }) { connection.hasUnreadOutput = true }
     }

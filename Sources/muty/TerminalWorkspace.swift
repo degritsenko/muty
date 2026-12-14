@@ -218,6 +218,7 @@ struct TerminalWorkspace<Pane: View>: View {
                     if let connection = connections[id] {
                         let isDragged = drag?.id == id
                         SessionTab(connection: connection, model: model, selected: group.selected == id,
+                                   activePane: !split || model.activeSplitIndex == index,
                                    select: { model.selectTab(id) }, close: { model.close(connection) },
                                    dragHandle: TabDragHandle(
                                        canStart: { stripFrames[index]?.contains($0) == true },
@@ -292,11 +293,12 @@ struct TerminalWorkspace<Pane: View>: View {
                 Button {
                     model.split("none")
                 } label: {
-                    Image(systemName: "xmark")
+                    Image(systemName: "rectangle")
+                        .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
-                .help("Single Pane — Merge All Tabs")
-                .accessibilityLabel("Single Pane")
+                .help("Merge all tabs into a single pane")
+                .accessibilityLabel("Merge all tabs into a single pane")
                 .padding(.trailing, 8)
             } else if !group.tabs.isEmpty {
                 Menu {

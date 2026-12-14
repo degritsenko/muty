@@ -82,25 +82,46 @@ struct ProfileEditor: View {
             "Saves the session. Connection changes apply on reconnect; appearance and Button Bar apply immediately."
     }
 
+    private func fieldLabel(_ title: String) -> some View {
+        Text(title).foregroundStyle(.secondary)
+            .frame(width: 110, alignment: .leading)
+    }
+
     private var generalSettings: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                Text("Session").font(.headline)
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                     GridRow {
-                        Text("Protocol").foregroundStyle(.secondary)
+                        fieldLabel("Protocol")
                         Picker("Protocol", selection: $profile.connectionType) {
                             ForEach(ConnectionType.allCases) { Text($0.title).tag($0) }
                         }.labelsHidden()
                     }
                     GridRow {
-                        Text("Name").foregroundStyle(.secondary);
+                        fieldLabel("Name");
                         TextField("Name", text: $profile.name).accessibilityLabel("Name")
                     }
                     GridRow {
                         Text(""); Toggle("Favorite", isOn: $profile.favorite)
                     }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if profile.connectionType == .ssh && !profile.tunnelOnly {
+                    HStack(spacing: 20) {
+                        Text("Open:")
+                        Toggle("SSH", isOn: $profile.sshEnabled).disabled(profile.sshEnabled && !profile.sftpEnabled)
+                        Toggle("SFTP", isOn: $profile.sftpEnabled).disabled(profile.sftpEnabled && !profile.sshEnabled)
+                        Spacer()
+                    }.toggleStyle(.checkbox).controlSize(.regular)
+                }
+                if profile.connectionType == .localShell {
+                    Text("Starts your default login shell in your home directory.").font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
+                Text("Appearance").font(.headline)
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                     GridRow {
-                        Text("Session Color").foregroundStyle(.secondary)
+                        fieldLabel("Session Color")
                         Picker(
                             "Session Color",
                             selection: Binding(get: { profile.color ?? "" }, set: { profile.color = $0.isEmpty ? nil : $0 })
@@ -110,7 +131,7 @@ struct ProfileEditor: View {
                         }.labelsHidden()
                     }
                     GridRow {
-                        Text("Session Icon").foregroundStyle(.secondary)
+                        fieldLabel("Session Icon")
                         Picker("Session Icon", selection: Binding(
                             get: { profile.icon ?? "" },
                             set: { profile.icon = $0.isEmpty ? nil : $0 }
@@ -122,7 +143,7 @@ struct ProfileEditor: View {
                         }.labelsHidden()
                     }
                     GridRow {
-                        Text("Button Bar").foregroundStyle(.secondary)
+                        fieldLabel("Button Bar")
                         Picker("Button Bar", selection: Binding(
                             get: { profile.buttonBarSet ?? "" },
                             set: { profile.buttonBarSet = $0 }
@@ -136,7 +157,7 @@ struct ProfileEditor: View {
                         }.labelsHidden()
                     }
                     GridRow {
-                        Text("Terminal Theme").foregroundStyle(.secondary)
+                        fieldLabel("Terminal Theme")
                         Picker(
                             "Terminal Theme",
                             selection: Binding(
@@ -155,15 +176,9 @@ struct ProfileEditor: View {
                 Text(profile.terminalTheme == nil ? "Inherited from Settings" : "Session override")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if profile.connectionType == .ssh && !profile.tunnelOnly {
-                    HStack(spacing: 20) {
-                        Text("Open:")
-                        Toggle("SSH", isOn: $profile.sshEnabled).disabled(profile.sshEnabled && !profile.sftpEnabled)
-                        Toggle("SFTP", isOn: $profile.sftpEnabled).disabled(profile.sftpEnabled && !profile.sshEnabled)
-                        Spacer()
-                    }.toggleStyle(.checkbox).controlSize(.regular)
-                }
                 if profile.connectionType == .files {
+                    Divider()
+                    Text("Starting folders").font(.headline)
                     startingFolder("Left starting folder", path: $profile.filesLeftPath)
                     startingFolder("Right starting folder", path: $profile.filesRightPath)
                     Text("~/ is your home folder. These paths are used when no folder has been saved for the pane.")
@@ -171,11 +186,8 @@ struct ProfileEditor: View {
                     Toggle("Show hidden files", isOn: Binding(get: { profile.filesShowHidden ?? true }, set: { profile.filesShowHidden = $0 }))
                         .toggleStyle(.checkbox)
                 }
-                if profile.connectionType == .localShell {
-                    Text("Starts your default login shell in your home directory.").font(.caption).foregroundStyle(.secondary)
-                }
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Description").font(.caption).foregroundStyle(.secondary)
+                    Text("Description").font(.headline)
                     TextEditor(text: $profile.description)
                         .font(.body)
                         .persistentScrollIndicators()
@@ -226,42 +238,45 @@ struct ProfileEditor: View {
                                 Text("Connection").font(.headline)
                                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                                     GridRow {
-                                        Text("Host / IP").foregroundStyle(.secondary);
+                                        fieldLabel("Host / IP");
                                         TextField("Host / IP", text: $profile.host).accessibilityLabel("Host / IP")
                                     }
                                     GridRow {
-                                        Text("Port").foregroundStyle(.secondary);
-                                        TextField("Port", text: $port).accessibilityLabel("Port")
+                                        fieldLabel("Port");
+                                        HStack {
+                                            TextField("Port", text: $port).accessibilityLabel("Port").frame(width: 84)
+                                            Spacer(minLength: 0)
+                                        }
                                     }
                                     GridRow {
-                                        Text("Jump Host").foregroundStyle(.secondary);
+                                        fieldLabel("Jump Host");
                                         JumpHostPicker(selection: $profile.jumpHostID, model: model, excluding: profile.id)
                                     }
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                                 Text("Authentication").font(.headline)
                                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                                     GridRow {
-                                        Text("Method").foregroundStyle(.secondary)
+                                        fieldLabel("Method")
                                         Picker("Method", selection: $profile.authentication) {
                                             ForEach(AuthenticationMode.selectable) { Text($0.title).tag($0) }
                                         }.labelsHidden()
                                     }
                                     if profile.authentication.supportsKey && profile.authentication.supportsPassword {
                                         GridRow {
-                                            Text("SSH Key").foregroundStyle(.secondary)
+                                            fieldLabel("SSH Key")
                                             KeySelectionView(library: model.keyLibrary, keyID: $profile.keyID,
                                                              legacyPath: $profile.identityFile).labelsHidden()
                                         }
                                     }
                                     if profile.authentication.supportsPassword {
                                         GridRow {
-                                            Text("Credentials").foregroundStyle(.secondary)
+                                            fieldLabel("Credentials")
                                             CredentialSelectionView(vault: model.vault, credentialID: $profile.credentialID)
                                                 .labelsHidden()
                                         }
                                         if profile.credentialID != nil {
                                             GridRow {
-                                                Text("Username").foregroundStyle(.secondary)
+                                                fieldLabel("Username")
                                                 VStack(alignment: .leading, spacing: 3) {
                                                     Text(
                                                         model.vault.credentials.first(where: { $0.id == profile.credentialID })?
@@ -272,13 +287,13 @@ struct ProfileEditor: View {
                                             }
                                         } else {
                                             GridRow {
-                                                Text("Username").foregroundStyle(.secondary);
+                                                fieldLabel("Username");
                                                 TextField("Username", text: $profile.user).accessibilityLabel("Username")
                                             }
                                         }
                                         if profile.credentialID != nil || profile.savePassword {
                                             GridRow {
-                                                Text("Password").foregroundStyle(.secondary)
+                                                fieldLabel("Password")
                                                 SavedPasswordView(
                                                     vault: model.vault, passwordID: profile.credentialID ?? profile.id
                                                 )
@@ -300,7 +315,7 @@ struct ProfileEditor: View {
                                                 }
                                             } else {
                                                 GridRow {
-                                                    Text("Password").foregroundStyle(.secondary); Text("Ask when connecting")
+                                                    fieldLabel("Password"); Text("Ask when connecting")
                                                 }
                                             }
                                         }
@@ -308,13 +323,13 @@ struct ProfileEditor: View {
                                     if profile.authentication.supportsKey {
                                         if !profile.authentication.supportsPassword {
                                         GridRow {
-                                            Text("Username").foregroundStyle(.secondary);
+                                            fieldLabel("Username");
                                             TextField("Username", text: $profile.user).accessibilityLabel("Username")
                                         }
                                         }
                                         if !profile.authentication.supportsPassword {
                                         GridRow {
-                                            Text("SSH Key").foregroundStyle(.secondary);
+                                            fieldLabel("SSH Key");
                                             KeySelectionView(
                                                 library: model.keyLibrary, keyID: $profile.keyID,
                                                 legacyPath: $profile.identityFile
@@ -341,11 +356,13 @@ struct ProfileEditor: View {
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Divider()
             if let error { Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled) }
+            Text(saveHint).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Text(saveHint).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).fixedSize()
                 Button("Save") {
                     do {
                         var updated = profile
@@ -370,7 +387,7 @@ struct ProfileEditor: View {
                         }
                         dismiss()
                     } catch { self.error = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction)
+                }.keyboardShortcut(.defaultAction).fixedSize()
             }
         }.padding(22).frame(minWidth: 760, idealWidth: 820,
                             minHeight: 440 + additionalHeight,

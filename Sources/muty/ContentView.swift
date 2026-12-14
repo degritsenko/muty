@@ -8,7 +8,7 @@ struct ContentView: View {
     @AppStorage("sessionManagerPinned") private var sessionManagerPinned = false
     @ViewState private var outsideDismissEvent: Int?
     @ViewState private var dismissedByOutsideClick = false
-    @FocusState private var sessionSearchFocused: Bool
+    @ViewState private var sessionSearchFocused = false
     @ViewState private var selectedRows: Set<SessionRowID> = []
     @ViewState private var expandedFolders: Set<String> = []
     @FocusState private var managerListFocused: Bool
@@ -229,7 +229,7 @@ struct ContentView: View {
     private var managerToolbar: some View {
         let items = selectedRows.filter { $0.profileID != nil || $0.folderPath != nil }
         let bulkCount = model.sessionsForBulkEdit(selectedRows).count
-        return HStack(spacing: 8) {
+        return ManagerActionBar {
             Button("New Session", systemImage: "plus") {
                 var profile = SessionProfile()
                 profile.folder = pasteDestination(selectedRows)
@@ -239,7 +239,7 @@ struct ContentView: View {
                 model.selectedFolder = pasteDestination(selectedRows)
                 model.newFolderPrompt = true
             }.disabled(model.readOnly).help("New Folder")
-            Divider().frame(height: 20)
+            Divider().frame(height: 16)
             Button("Bulk Edit Selected Sessions…", systemImage: "pencil") {
                 model.editSelectedSessions(selectedRows)
             }
@@ -255,18 +255,19 @@ struct ContentView: View {
                 .disabled(items.isEmpty || model.readOnly).help("Delete Selected Items")
             Spacer(minLength: 0)
             if bulkCount > 0 {
-                Text("\(bulkCount) selected")
+                ViewThatFits(in: .horizontal) {
+                    Text("\(bulkCount) selected")
+                    Text("\(bulkCount)")
+                }
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     .help("Sessions affected by Bulk Edit; selected folders include subfolders.")
             }
         }
-        .labelStyle(.iconOnly).buttonStyle(.borderless)
-        .font(.system(size: 16, weight: .semibold))
-        .padding(.horizontal, 6).padding(.vertical, 6)
     }
 
     private var sessionManager: some View {
-            VStack(spacing: 0) {
+            let matches = search.isEmpty ? [] : SavedSessionSearch.matches(model.profiles, query: search)
+            return VStack(spacing: 0) {
                 HStack {
                     Text("Session Manager").font(.system(size: 12, weight: .semibold))
                     Spacer()
@@ -297,23 +298,14 @@ struct ContentView: View {
                 }.padding(.horizontal, 8).padding(.vertical, 6)
                 Divider()
                 managerToolbar
-                HStack {
-                    HStack(spacing: 4) {
-                        TextField("Search sessions", text: $search).textFieldStyle(.plain)
-                            .font(managerTextFont).focused($sessionSearchFocused)
-                        if !search.isEmpty {
-                            Button { search = "" } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                            }.buttonStyle(.plain).help("Clear search")
-                        }
-                    }.padding(.horizontal, 6).padding(.vertical, 4).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                }.padding(.horizontal, 6).padding(.vertical, 4)
+                SettingsSearchField(placeholder: "Search sessions", text: $search,
+                                    focus: $sessionSearchFocused, fontSize: CGFloat(managerTextSize))
+                    .frame(height: 24)
+                    .padding(.horizontal, 6).padding(.vertical, 4)
                 List(selection: $selectedRows) {
                     if !search.isEmpty {
                         DisclosureGroup(isExpanded: $sessionsExpanded) {
-                            SessionSearchBranch(parent: nil,
-                                profiles: SavedSessionSearch.matches(model.profiles, query: search),
-                                model: model, textFont: managerTextFont)
+                            SessionSearchBranch(parent: nil, profiles: matches, model: model, textFont: managerTextFont)
                         } label: {
                             Label { Text("Sessions").foregroundStyle(.primary) } icon: {
                                 Image(systemName: "folder.fill").foregroundStyle(.blue)
@@ -352,7 +344,16 @@ struct ContentView: View {
                 .id(search)
                 .focused($managerListFocused)
                 .listStyle(.sidebar)
-                .persistentScrollIndicators(stableOutlineLayout: true)
+                // Let SwiftUI own the outline's scroll geometry during selection updates.
+                .scrollIndicators(.visible)
+                .overlay {
+                    if !search.isEmpty, matches.isEmpty {
+                        VStack(spacing: 8) {
+                            Text("No matching sessions").foregroundStyle(.secondary)
+                            Button("Clear Search") { search = "" }
+                        }.padding(12)
+                    }
+                }
                 .environment(\.defaultMinListRowHeight, CGFloat(managerTextSize + 6))
                 .font(managerTextFont)
                 .controlSize(.small)
@@ -555,12 +556,14 @@ struct SessionTab: View {
     @ObservedObject var connection: SSHConnection
     @ObservedObject var model: AppModel
     let selected: Bool
+    let activePane: Bool
     let select: () -> Void
     let close: () -> Void
     let dragHandle: TabDragHandle
     @ViewState private var tunnelsVisible = false
     @ViewState private var renaming = false
     @ViewState private var nameDraft = ""
+    @ViewState private var closeHovered = false
 
     @ViewBuilder private var connectionIndicator: some View {
         if connection.profile.connectionType == .files {
@@ -598,12 +601,22 @@ struct SessionTab: View {
                         .accessibilityHidden(true)
                 }
             }
-            Button(action: close) { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
-                .buttonStyle(.borderless).help("Close tab")
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 20, height: 20)
+                    .background(closeHovered ? Color.primary.opacity(0.12) : .clear,
+                                in: RoundedRectangle(cornerRadius: 4))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { closeHovered = $0 }
+            .help("Close tab").accessibilityLabel("Close tab")
         }
         .padding(.horizontal, 9)
         .frame(minWidth: 100, maxWidth: 240)
-        .background(selected ? Color.accentColor.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+        .background(selected ? (activePane ? Color.accentColor.opacity(0.28) : Color.secondary.opacity(0.14)) : .clear,
+                    in: RoundedRectangle(cornerRadius: 7))
         .clipped()
         .contentShape(Rectangle())
         .contextMenu {
@@ -667,7 +680,7 @@ struct SessionTab: View {
             Text("Changes only this tab. Leave empty to use the session name.")
         }
         .withoutPresentationAnimation(when: renaming)
-        .help(connection.profile.endpoint)
+        .help(model.tabTitle(connection) + "\n" + connection.profile.endpoint)
     }
 
     private func moveDestinationTitle(source: Int) -> String {

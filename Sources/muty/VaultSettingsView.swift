@@ -51,9 +51,9 @@ struct CredentialsSettingsView: View {
     var body: some View {
         let visibleEntries = entries
         let selection = visibleEntries.first { $0.id == selected }
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             HStack {
-                Text("Credentials").font(.headline)
+                SettingsPageTitle("Credentials")
                 Spacer()
                 if vault.needsSetup || vault.isLocked {
                     Button(vault.needsSetup ? "Set Up…" : "Unlock…") { action { try vault.ensureAvailable() } }
@@ -82,8 +82,8 @@ struct CredentialsSettingsView: View {
             else if vault.needsSetup { Text("New local password storage. Existing Keychain passwords are not imported.").foregroundStyle(.secondary) }
             else if vault.isLocked { Text("Locked. Unlock to access saved credentials.").foregroundStyle(.secondary) }
             else {
-                TextField("Search name, username or host", text: $search)
-                    .textFieldStyle(.roundedBorder)
+                SettingsSearchField(placeholder: "Search name, username or host", text: $search)
+                    .frame(height: 24)
                 Picker("Show", selection: $filter) {
                     Text("All").tag("All")
                     Text("Sessions").tag("Sessions")
@@ -98,8 +98,8 @@ struct CredentialsSettingsView: View {
                                 Button {
                                     editing = SavedCredential(title: "", username: NSUserName(), password: "")
                                 } label: {
-                                    Image(systemName: "plus")
-                                }.buttonStyle(.borderless).disabled(model.readOnly)
+                                    Label("Add…", systemImage: "plus")
+                                }.disabled(model.readOnly)
                                     .help("Add shared credential").accessibilityLabel("Add shared credential")
                             }
                         }
@@ -171,7 +171,7 @@ struct CredentialsSettingsView: View {
                 }.frame(maxHeight: .infinity)
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
-        }.padding(16)
+        }.padding(SettingsStyle.pageInset)
         .sheetWithoutAnimation(item: $editing) { CredentialEditor(model: model, credential: $0) }
         .sheetWithoutAnimation(item: $editingSession) { ProfileEditor(model: model, draft: $0) }
         .onChange(of: search) { _, _ in selected = nil }

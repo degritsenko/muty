@@ -147,9 +147,9 @@ struct KnownHostsSettingsView: View {
         _store = StateObject(wrappedValue: KnownHostsStore(file: SSHNetworking.knownHostsFile))
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             HStack {
-                Text("Host Keys").font(.title2.bold())
+                SettingsPageTitle("Host Keys")
                 Spacer()
                 Button("Import from OpenSSH…", action: importOpenSSH).disabled(model.readOnly)
                 Button("Refresh") {
@@ -160,8 +160,8 @@ struct KnownHostsSettingsView: View {
             }
             Text("muty uses its own known_hosts file. OpenSSH files are unchanged.")
                 .font(.caption).foregroundStyle(.secondary)
-            TextField("Search host, [host]:port or fingerprint", text: $query)
-                .textFieldStyle(.roundedBorder)
+            SettingsSearchField(placeholder: "Search host, [host]:port or fingerprint", text: $query)
+                .frame(height: 24)
             List(selection: $selection) {
                 ForEach(store.entries.filter { $0.matches(query) }) { entry in
                     VStack(alignment: .leading, spacing: 3) {
@@ -189,7 +189,7 @@ struct KnownHostsSettingsView: View {
             Text("Hashed hosts can be found by their exact name. Removed entries are commented out and backed up; muty may ask to verify the server again.")
                 .font(.caption).foregroundStyle(.secondary)
             if let error = operationError ?? store.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-        }.padding()
+        }.padding(SettingsStyle.pageInset)
         .onChange(of: query) { _, _ in selection = [] }
     }
     private func importOpenSSH() {

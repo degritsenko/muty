@@ -435,8 +435,9 @@ struct SFTPBookmark: Codable, Identifiable {
         if !remaining.isEmpty { app?.reportCleanupError(Self.incompleteCleanup(remaining)) }
     }
 
-    private func cleanStagedFilesAfterTransfer() async {
-        guard !localOnly, !disconnected else { return }
+    @discardableResult
+    private func cleanStagedFilesAfterTransfer() async -> Bool {
+        guard !localOnly, !disconnected else { return true }
         let client = client
         let password = sudoPasswordInMemory
         let cleanup = Task { await client.cleanStagedFiles(cleanupPassword: password) }
@@ -447,6 +448,7 @@ struct SFTPBookmark: Codable, Identifiable {
             let warning = Self.incompleteCleanup(remaining)
             error = error.map { $0 + "\n\n" + warning } ?? warning
         }
+        return remaining.isEmpty
     }
 
     private static func incompleteCleanup(_ paths: [String]) -> String {
@@ -1221,13 +1223,17 @@ struct SFTPBookmark: Codable, Identifiable {
             }
         }
         job = Task { [self] in
+            var skippedOnCompletion: Int?
             do {
                 try await transferQueue.run(owner: id, request: request, only: transferID, resolveConflict: resolveConflict,
                     progress: { [weak self] in self?.progress = $0 }, status: { self.status = $0 })
-                transferQueue.clearSuccessful()
+                skippedOnCompletion = transferQueue.clearSuccessful()
             } catch is CancellationError { status = "Cancelled" }
             catch { self.error = error.localizedDescription; status = "Failed" }
-            await cleanStagedFilesAfterTransfer()
+            let cleanupSucceeded = await cleanStagedFilesAfterTransfer()
+            if let skippedOnCompletion, !disconnected, !Task.isCancelled {
+                transferQueue.showCompletion(owner: id, skipped: skippedOnCompletion, cleanupSucceeded: cleanupSucceeded)
+            }
             busy = false; copyingFiles = false; progress = nil; job = nil
             if removalNeedsRefresh { refreshAfterRemovalIfNeeded() }
             else if !disconnected { refresh(preservingError: true) }
