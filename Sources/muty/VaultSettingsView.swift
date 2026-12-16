@@ -197,8 +197,8 @@ private struct CredentialEditor: View {
             Text("Shared Credential").font(.title2)
             TextField("Name", text: $value.title)
             TextField("Username", text: $value.username)
-            SecureField("Password", text: $value.password)
-            SecureField("Confirm password", text: $confirmation)
+            RevealablePasswordField("Password", text: $value.password)
+            RevealablePasswordField("Confirm password", text: $confirmation)
             Text("Changes apply to all linked sessions on their next connection.").font(.caption).foregroundStyle(.secondary)
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {

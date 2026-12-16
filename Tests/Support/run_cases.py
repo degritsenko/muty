@@ -3,14 +3,16 @@
 import subprocess
 import sys
 
+from isolated_run import run
+
 binary = sys.argv[1]
-cases = subprocess.run([binary, '--list'], capture_output=True, text=True, timeout=10, check=True).stdout.splitlines()
+cases = run([binary, '--list'], capture_output=True, text=True, timeout=10, check=True).stdout.splitlines()
 if not cases or len(cases) != len(set(cases)):
     raise SystemExit('FAIL: empty or duplicate test registry')
 failed = []
 for case in cases:
     try:
-        result = subprocess.run([binary, case], capture_output=True, text=True, timeout=30)
+        result = run([binary, case], capture_output=True, text=True, timeout=30)
         if result.returncode:
             failed.append(case)
             print(f'FAIL {case}: exit {result.returncode}', flush=True)

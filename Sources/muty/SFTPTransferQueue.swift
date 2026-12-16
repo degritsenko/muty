@@ -5,6 +5,7 @@ struct SFTPProgress {
   let name: String
   let bytes: UInt64
   let total: UInt64?
+  var filesCopied: Int? = nil
 }
 
 struct SFTPTransfer: Codable, Identifiable {
@@ -34,7 +35,7 @@ struct SFTPTransfer: Codable, Identifiable {
   var isDirectory: Bool { kind == .uploadDirectory || kind == .downloadDirectory }
   var canRetry: Bool { state == .failed || state == .cancelled || state == .interrupted }
   var isFinished: Bool { state != .waiting && state != .copying && state != .interrupted }
-  var needsRecovery: Bool { state == .waiting || state == .copying || canRetry }
+  var needsRecovery: Bool { !isFinished || state == .failed }
 }
 
 enum SFTPTransferRequest {
@@ -169,7 +170,7 @@ final class SFTPTransferQueue: ObservableObject {
 
   func attach(owner: UUID, executor: any SFTPTransferExecuting, privilege: SFTPTransfer.Privilege? = nil) {
     if let previous = self.owner {
-      if previous != owner || operation != nil { detach(owner: previous) }
+      if previous != owner || operation != nil { detach(owner: previous, discardCancelled: false) }
       else { self.executor?.cancel() }
     }
     self.owner = owner
@@ -177,7 +178,7 @@ final class SFTPTransferQueue: ObservableObject {
     self.privilege = privilege
   }
 
-  func detach(owner: UUID) {
+  func detach(owner: UUID, discardCancelled: Bool = true) {
     guard self.owner == owner else { return }
     executor?.cancel()
     operation = nil
@@ -188,12 +189,18 @@ final class SFTPTransferQueue: ObservableObject {
       paused = false
     }
     let copying = items.indices.filter { items[$0].state == .copying }
-    for index in copying { items[index].state = save == nil ? .cancelled : .interrupted }
+    for index in copying { items[index].state = save == nil || cancelled ? .cancelled : .interrupted }
     saveItems(copying.map { items[$0] })
     self.owner = nil
     executor = nil
     privilege = nil
-    if let recoveryStore, persistenceError == nil, items.contains(where: { !$0.isFinished || $0.canRetry }) {
+    if discardCancelled && items.contains(where: { $0.state == .cancelled }) {
+      let discarded = items.filter { $0.state == .cancelled }.map(\.id)
+      items.removeAll { $0.state == .cancelled }
+      saveItems(removing: discarded)
+      if !items.contains(where: \.needsRecovery) { clearFinished() }
+    }
+    if let recoveryStore, persistenceError == nil, items.contains(where: \.needsRecovery) {
       recoveryStore.returnForRecovery(items)
       items.removeAll()
       awaitingStart = false
@@ -273,8 +280,13 @@ final class SFTPTransferQueue: ObservableObject {
     guard self.owner == owner, operation == nil else { return }
     let result = skipped == 0 ? "Completed" : "Completed with skipped items (\(skipped) skipped)"
     let message = cleanupSucceeded ? result : result + " · Cleanup incomplete"
+    showCompletion(owner: owner, message: message, kind: cleanupSucceeded && skipped == 0 ? .success : .warning)
+  }
+
+  func showCompletion(owner: UUID, message: String, kind: OperationNotice.Kind) {
+    guard self.owner == owner, operation == nil else { return }
     completionDismissal?.cancel()
-    completionNotice = OperationNotice(message: message, kind: cleanupSucceeded && skipped == 0 ? .success : .warning)
+    completionNotice = OperationNotice(message: message, kind: kind)
     completionDismissal = Task { [weak self] in
       do { try await Task.sleep(for: .seconds(4)) }
       catch { return }

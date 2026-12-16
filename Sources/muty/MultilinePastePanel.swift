@@ -19,6 +19,10 @@ struct MultilinePasteOptions {
 }
 
 @MainActor final class MultilinePastePanel: CancellableModalPanel, NSTextFieldDelegate {
+    private final class PasteButton: NSButton {
+        override var acceptsFirstResponder: Bool { true }
+    }
+
     private let preview = NSTextView()
     private let dontShow = NSButton(checkboxWithTitle: "Do not show this dialog again", target: nil, action: nil)
     private let delayEnabled = NSButton(checkboxWithTitle: "Override line send delay:", target: nil, action: nil)
@@ -61,7 +65,7 @@ struct MultilinePasteOptions {
         preview.textContainer?.containerSize = preview.maxSize
         preview.textContainer?.widthTracksTextView = false
         scroll.documentView = preview; contentView?.addSubview(scroll)
-        let paste = NSButton(title: "Paste", target: self, action: #selector(submit(_:)))
+        let paste = PasteButton(title: "Paste", target: self, action: #selector(submit(_:)))
         paste.bezelStyle = .rounded; paste.keyEquivalent = "\r"
         paste.frame = NSRect(x: 715, y: 336, width: 105, height: 30)
         contentView?.addSubview(paste)
@@ -85,10 +89,11 @@ struct MultilinePasteOptions {
         stepper.frame = NSRect(x: 615, y: 21, width: 19, height: 26)
         contentView?.addSubview(stepper)
         _ = label("milliseconds", x: 644, y: 23, width: 160)
-        initialFirstResponder = preview
+        initialFirstResponder = paste
         refresh(nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
     @objc private func refresh(_ sender: Any?) {
         delay.isEnabled = delayEnabled.state == .on; stepper.isEnabled = delay.isEnabled
     }

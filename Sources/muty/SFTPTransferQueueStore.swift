@@ -29,7 +29,8 @@ final class SFTPTransferQueueStore: ObservableObject {
                     try check(result, expected: SQLITE_ROW)
                     guard let bytes = sqlite3_column_blob(query, 0) else { throw MutyError("Missing transfer record.") }
                     let payload = Data(bytes: bytes, count: Int(sqlite3_column_bytes(query, 0)))
-                    recovered.append(try decoder.decode(SFTPTransfer.self, from: payload))
+                    let item = try decoder.decode(SFTPTransfer.self, from: payload)
+                    if item.state != .cancelled { recovered.append(item) }
                 }
             }
         } catch {
@@ -53,7 +54,7 @@ final class SFTPTransferQueueStore: ObservableObject {
     }
 
     func returnForRecovery(_ items: [SFTPTransfer]) {
-        recovered.append(contentsOf: items)
+        recovered.append(contentsOf: items.filter { $0.state != .cancelled })
     }
 
     private func save(updated: [SFTPTransfer], removed: [UUID]) throws {

@@ -5,6 +5,15 @@ struct SFTPTransfersView: View {
     @ObservedObject var browser: SFTPBrowserModel
     @ViewState private var expanded = false
 
+    private var canDismiss: Bool {
+        !browser.busy && !queue.running && !queue.paused && queue.items.allSatisfy(\.isFinished)
+    }
+
+    private var copyingFolder: Bool {
+        browser.localOnly && queue.running && !queue.cancelled &&
+            queue.items.contains { $0.atomicDirectory == true && $0.state == .copying }
+    }
+
     private var interrupted: [UUID] { queue.items.filter { $0.state == .interrupted }.map(\.id) }
     private var failures: [UUID] { queue.items.filter { $0.state == .failed || $0.state == .cancelled }.map(\.id) }
     private var waiting: Int { queue.items.filter { $0.state == .waiting }.count }
@@ -27,13 +36,22 @@ struct SFTPTransfersView: View {
     private var actionsDisabled: Bool { browser.busy || browser.removing || browser.disconnected }
     private var summary: String {
         let directions = Set(queue.items.map { browser.localOnly ? ($0.isUpload ? "Copy → Right" : "Copy → Left") : ($0.isUpload ? "Local → Remote" : "Remote → Local") })
-        var counts = [directions.count == 1 ? directions.first! : "Transfers", "\(queue.completedFileCount)/\(queue.fileCount) " + (browser.localOnly ? "items" : "files")]
+        var counts = [directions.count == 1 ? directions.first! : "Transfers"]
+        if copyingFolder {
+            let count = browser.progress?.filesCopied ?? 0
+            counts.append(count == 1 ? "1 file copied" : "\(count) files copied")
+        } else if browser.localOnly && queue.items.count == 1 && queue.items.first?.atomicDirectory == true {
+            counts.append("1 folder")
+        } else {
+            counts.append("\(queue.completedFileCount)/\(queue.fileCount) " + (browser.localOnly ? "items" : "files"))
+        }
         if let outcome { counts.append(outcome) }
         if queue.running && failedCount > 0 { counts.append("\(failedCount) failed") }
         if skippedCount > 0 { counts.append("\(skippedCount) skipped") }
         if waiting > 0 { counts.append("\(waiting) waiting") }
-        if cancelledCount > 1 || (cancelledCount == 1 && outcome != "Cancelled") {
-            counts.append("\(cancelledCount) cancelled")
+        let cancelledFiles = queue.items.filter { $0.countsProgress && $0.state == .cancelled }.count
+        if cancelledFiles > 1 || (cancelledFiles == 1 && outcome != "Cancelled") {
+            counts.append("\(cancelledFiles) cancelled")
         }
         if !interrupted.isEmpty { counts.append("\(interrupted.count) interrupted") }
         if let total = queue.totalFileBytes {
@@ -54,12 +72,13 @@ struct SFTPTransfersView: View {
 
     var body: some View {
         let cleaningUp = browser.copyingFiles && !browser.canCancelOperation
+        let showsItems = !queue.items.isEmpty && !browser.transferStatusDismissed
         if let store = queue.recoveryStore {
             SFTPQueueRecoveryView(store: store, queue: queue, browser: browser)
         }
-        if !queue.items.isEmpty || cleaningUp || queue.completionNotice != nil || queue.persistenceError != nil {
+        if showsItems || cleaningUp || queue.completionNotice != nil || queue.persistenceError != nil {
             VStack(spacing: 4) {
-                if !queue.items.isEmpty {
+                if showsItems {
                     HStack {
                         Text(summary).font(.caption)
                         if queue.paused { Text("Paused").font(.caption).foregroundStyle(.secondary) }
@@ -87,14 +106,21 @@ struct SFTPTransfersView: View {
                                 .help(queue.awaitingStart ? "Add these transfers to the waiting queue. Use Start Queue to run them." :
                                       "Retry these transfers now")
                         }
-                        Button(expanded ? "Hide" : "Show") { expanded.toggle() }
+                        Button(expanded ? "Hide Details" : "Details") { expanded.toggle() }
+                        if canDismiss {
+                            Button {
+                                browser.transferStatusDismissed = true
+                                expanded = false
+                            } label: { Image(systemName: "xmark") }
+                                .buttonStyle(.borderless)
+                                .help("Dismiss transfer status")
+                                .accessibilityLabel("Dismiss transfer status")
+                        }
                         if expanded {
                             Button("Clear") { queue.clearFinished(includingInterrupted: true) }.disabled(browser.busy || !queue.canClear)
                         }
                     }
-                    if browser.localOnly, queue.running, !queue.cancelled,
-                       queue.items.contains(where: { $0.atomicDirectory == true && $0.state == .copying }),
-                       let progress = browser.progress {
+                    if copyingFolder, let progress = browser.progress {
                         Text("Copying: " + (progress.name as NSString).lastPathComponent)
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)

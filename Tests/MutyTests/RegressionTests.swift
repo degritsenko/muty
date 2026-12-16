@@ -465,7 +465,7 @@ final class RegressionTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = AppModel(store: ProfileStore(directory: directory), keychain: LockedCredentials())
         var p = SessionProfile(); p.host = "example.invalid"; p.user = "tester"
-        let connection = SSHConnection(profile: p, manual: true, temporary: true)
+        let connection = SSHConnection(profile: p, manual: true, temporary: true, credentials: LockedCredentials())
         model.saveTemporaryProfile(connection)
         guard let first = model.editing?.profile else { fatalError("missing draft") }
         assert(model.editing?.fromTemporaryTab == true && model.editing?.original == nil)
@@ -591,6 +591,84 @@ final class RegressionTests {
         }
     }
 
+    @MainActor func testRestoreSavedPasswordIntoEmptyStore() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sourceStore = ProfileStore(directory: root.appendingPathComponent("source"))
+        var profile = SessionProfile()
+        profile.host = "backup.invalid"; profile.user = "tester"
+        profile.authentication = .password; profile.savePassword = true
+        try sourceStore.save([profile])
+        let sourceVault = VaultStore(directory: sourceStore.directory)
+        try sourceVault.initialize(masterPassword: nil)
+        try sourceVault.write(id: profile.id, password: "disposable-backup-password")
+        let source = AppModel(store: sourceStore)
+        let destinationStore = ProfileStore(directory: root.appendingPathComponent("destination"))
+        let destination = AppModel(store: destinationStore)
+        try destination.vault.initialize(masterPassword: nil)
+        try runSFTPTest {
+            let snapshot = try await source.makeFullBackup()
+            let archive = try BackupArchive.encode(snapshot, masterPassword: "disposable-archive-password")
+            let backup = try BackupArchive.decode(archive, masterPassword: "disposable-archive-password")
+            let plan = try destination.prepareRestore(backup, selected: [profile.id], keyBindings: [:], restorePasswords: true)
+            try destination.applyRestore(plan)
+            let restored = try destinationStore.load()
+            guard let session = restored.first, restored.count == 1, session.savePassword,
+                  try destination.vault.read(id: session.id) == "disposable-backup-password" else {
+                throw MutyError("The restored session did not retain its saved password.")
+            }
+        }
+    }
+
+    @MainActor func testSFTPUnicodeDeletion() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let fixtures = env["MUTY_TEST_FIXTURES"], let port = env["MUTY_TEST_PORT"] else {
+            throw MutyError("Unicode deletion test requires the disposable SSH server.")
+        }
+        let client = SFTPClient(arguments: [
+            "-F", "/dev/null", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + fixtures + "/known_hosts",
+            "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-p", port, "-i", fixtures + "/client", "-s", "tester@127.0.0.1", "sftp"
+        ])
+        defer { client.shutdown() }
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture".utf8).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let prefix = UUID().uuidString
+        let first = "/tmp/" + prefix + "-caf\u{e9}"
+        let second = "/tmp/" + prefix + "-cafe\u{301}"
+        try runSFTPTest {
+            try await client.perform { sftp in
+                for path in [first, second] {
+                    try sftp.upload(source, to: path, replace: false) { _, _, _ in }
+                }
+                let selected = Set([BrowserFile.selectionID(first)])
+                let matches = try sftp.list("/tmp").filter { selected.contains($0.id) }
+                guard matches.count == 1 else { throw MutyError("SFTP selection matched both Unicode forms.") }
+                try sftp.removeTree(matches[0].path)
+                guard try sftp.attributes(first) == nil, try sftp.attributes(second) != nil else {
+                    throw MutyError("SFTP deletion removed the wrong Unicode filename.")
+                }
+            }
+        }
+    }
+
+    @MainActor func testUnreadableBookmarks() throws {
+        let key = "sftp-bookmarks"
+        let defaults = UserDefaults.standard
+        let broken = Data("{".utf8)
+        defaults.set(broken, forKey: key)
+        defer { defaults.removeObject(forKey: key) }
+        let store = SFTPBookmarks.shared
+        assert(store.loadError != nil)
+        do {
+            try store.save([], for: SFTPBookmarks.filesDestination)
+            preconditionFailure("Overwrote unreadable bookmarks")
+        } catch is MutyError {
+            assert(defaults.data(forKey: key) == broken)
+        }
+    }
+
     func testRealVaultRoundTrip() throws {
         let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("muty-vault-check-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -620,7 +698,7 @@ final class RegressionTests {
         let view = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         let observer = PTYObserver(); view.processDelegate = observer
         view.startProcess(executable: "/usr/bin/ssh", args: [
-            "-F", "/dev/null", "-tt", "-p", port, "-i", fixtures + "/client",
+            "-F", "/dev/null", "-o", "GlobalKnownHostsFile=/dev/null", "-tt", "-p", port, "-i", fixtures + "/client",
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
             "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + fixtures + "/known_hosts",
             "tester@127.0.0.1", "test -t 0 && stty size && printf 'MUTY_PTY_OK Привет\\n'"
@@ -677,7 +755,7 @@ final class RegressionTests {
             var target = jump
             target.id = UUID(); target.sftpEnabled = true
             if throughJump { target.port = 22; target.jumpHostID = jump.id }
-            let connection = SSHConnection(profile: target, manual: false, knownHostsFile: file, sshOptions: ["-v"])
+            let connection = SSHConnection(profile: target, manual: false, credentials: LockedCredentials(), knownHostsFile: file, sshOptions: ["-v"])
             connection.resolveJumpProfile = { _ in jump }
             defer {
                 connection.disconnect()
@@ -817,7 +895,7 @@ final class RegressionTests {
         var connections: [SSHConnection] = []
         defer { connections.forEach { $0.disconnect() } }
         for _ in 0..<12 {
-            let c = SSHConnection(profile: profile, manual: false,
+            let c = SSHConnection(profile: profile, manual: false, credentials: LockedCredentials(),
                 knownHostsFile: URL(fileURLWithPath: fixtures + "/known_hosts"))
             connections.append(c)
             c.start()
@@ -843,10 +921,10 @@ final class RegressionTests {
         var profile = SessionProfile()
         profile.host = "127.0.0.1"; profile.port = port; profile.user = "tester"
         profile.authentication = .password
-        let waiting = SSHConnection(profile: profile, manual: true, knownHostsFile: knownHosts)
+        let waiting = SSHConnection(profile: profile, manual: true, credentials: LockedCredentials(), knownHostsFile: knownHosts)
         profile.authentication = .identityFile; profile.identityFile = fixtures + "/client"
-        let first = SSHConnection(profile: profile, manual: false, knownHostsFile: knownHosts)
-        let second = SSHConnection(profile: profile, manual: false, knownHostsFile: knownHosts)
+        let first = SSHConnection(profile: profile, manual: false, credentials: LockedCredentials(), knownHostsFile: knownHosts)
+        let second = SSHConnection(profile: profile, manual: false, credentials: LockedCredentials(), knownHostsFile: knownHosts)
         let all = [waiting, first, second]
         defer { all.forEach { $0.disconnect() } }
         all.forEach { $0.start() }
@@ -924,7 +1002,7 @@ final class RegressionTests {
         var profile = SessionProfile()
         profile.host = "127.0.0.1"; profile.port = port; profile.user = "tester"
         profile.authentication = .identityFile; profile.identityFile = fixtures + "/client"
-        let c = SSHConnection(profile: profile, manual: false,
+        let c = SSHConnection(profile: profile, manual: false, credentials: LockedCredentials(),
             knownHostsFile: URL(fileURLWithPath: fixtures + "/known_hosts"),
             sshOptions: ["-o", "ServerAliveInterval=1", "-o", "ServerAliveCountMax=2"])
         defer { c.disconnect() }
@@ -963,14 +1041,15 @@ final class RegressionTests {
         generate.arguments = ["-q", "-t", "ed25519", "-N", "throwaway-test-passphrase", "-f", source.path]
         try generate.run(); generate.waitUntilExit(); assert(generate.terminationStatus == 0)
         let original = try Data(contentsOf: source)
-        let library = SSHKeyLibrary(directory: directory.appendingPathComponent("library"))
+        let vault = VaultStore(directory: directory)
+        let library = SSHKeyLibrary(directory: directory.appendingPathComponent("library"), vault: vault)
         let imported = try library.add(file: source, copy: true)
         let stored = try library.path(for: imported.id)
         let actual = try Data(contentsOf: URL(fileURLWithPath: stored))
         assert(actual == original)
         let mode = try FileManager.default.attributesOfItem(atPath: stored)[.posixPermissions] as! NSNumber
         assert(mode.intValue == 0o600)
-        let reloaded = SSHKeyLibrary(directory: library.directory)
+        let reloaded = SSHKeyLibrary(directory: library.directory, vault: vault)
         assert(reloaded.keys.count == 1 && reloaded.keys[0].fingerprint.hasPrefix("SHA256:"))
         var profile = SessionProfile(); profile.host = "example.invalid"; profile.user = "qa"
         profile.authentication = .identityFile; profile.keyID = imported.id
@@ -1700,8 +1779,8 @@ final class RegressionTests {
         let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent("muty-activity-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = AppModel(store: ProfileStore(directory: directory))
-        let a = SSHConnection(profile: SessionProfile(), manual: true, deferredStart: true)
-        let b = SSHConnection(profile: SessionProfile(), manual: true, deferredStart: true)
+        let a = SSHConnection(profile: SessionProfile(), manual: true, credentials: LockedCredentials(), deferredStart: true)
+        let b = SSHConnection(profile: SessionProfile(), manual: true, credentials: LockedCredentials(), deferredStart: true)
         model.tabs = [a, b]; model.selectedTab = a.id
         model.noteTerminalOutput(a); assert(!a.hasUnreadOutput)
         a.showingSFTP = true; model.noteTerminalOutput(a); assert(!a.hasUnreadOutput)
@@ -1832,7 +1911,7 @@ final class RegressionTests {
         }
         var profile = SessionProfile()
         profile.connectionType = .localShell; profile.name = "Local Shell"
-        let connection = SSHConnection(profile: profile, manual: true, temporary: true, deferredStart: true)
+        let connection = SSHConnection(profile: profile, manual: true, temporary: true, credentials: LockedCredentials(), deferredStart: true)
         connection.tabName = "slowhands.local"
         model.tabs = [connection]
         var appearance = profile; appearance.color = "Blue"; appearance.terminalTheme = "nord"
@@ -1846,7 +1925,7 @@ final class RegressionTests {
         model.confirmSessionSettingsChange = { _, _ in false }
         try model.updateTemporaryTab(connection, profile: changedTransport)
         assert(model.tabs.first === connection && connection.profile.connectionType == .localShell)
-        let sibling = SSHConnection(profile: profile, manual: true, temporary: true, deferredStart: true)
+        let sibling = SSHConnection(profile: profile, manual: true, temporary: true, credentials: LockedCredentials(), deferredStart: true)
         model.tabs.append(sibling)
         model.selectedTab = connection.id
         model.split("right", secondary: sibling.id)
@@ -1936,7 +2015,7 @@ final class RegressionTests {
         assert(manager.reconnectOverrides(for: []) == [:])
 
         model.profiles = [tunnelProfile]
-        let tunnelConnection = SSHConnection(profile: tunnelProfile, manual: false, deferredStart: true)
+        let tunnelConnection = SSHConnection(profile: tunnelProfile, manual: false, credentials: LockedCredentials(), deferredStart: true)
         tunnelConnection.initialTunnelStartOverrides = manager.reconnectOverrides(for: tunnelProfile.forwards)
         model.tabs = [tunnelConnection]; model.selectedTab = tunnelConnection.id
         model.reconnect(tunnelConnection)
@@ -1954,7 +2033,7 @@ final class RegressionTests {
         profile.host = "example.invalid"; profile.user = "tester"; profile.folder = "Prod"
         try store.save([profile])
         let model = AppModel(store: store, keychain: LockedCredentials())
-        let connection = SSHConnection(profile: profile, manual: true, deferredStart: true)
+        let connection = SSHConnection(profile: profile, manual: true, credentials: LockedCredentials(), deferredStart: true)
         model.move(profile, to: nil)
         assert(model.currentFolder(for: connection) == nil)
         model.move(profile, to: "Archive/Prod")
@@ -2096,8 +2175,8 @@ final class RegressionTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = AppModel(store: ProfileStore(directory: directory), keychain: LockedCredentials())
-        let first = SSHConnection(profile: SessionProfile(), manual: false, deferredStart: true)
-        let second = SSHConnection(profile: SessionProfile(), manual: false, deferredStart: true)
+        let first = SSHConnection(profile: SessionProfile(), manual: false, credentials: LockedCredentials(), deferredStart: true)
+        let second = SSHConnection(profile: SessionProfile(), manual: false, credentials: LockedCredentials(), deferredStart: true)
         model.tabs = [first, second]
         model.selectTab(first.id)
         model.split("right", secondary: second.id)
@@ -2465,13 +2544,29 @@ final class RegressionTests {
 
 @main struct Runner {
     @MainActor static func main() throws {
+        let env = ProcessInfo.processInfo.environment
+        let root = URL(fileURLWithPath: env["MUTY_TEST_HOME"] ?? "/").resolvingSymlinksInPath().path
+        guard let home = env["MUTY_TEST_HOME"], home.hasPrefix("/private/tmp/muty-case-"),
+              env["HOME"] == home, env["CFFIXED_USER_HOME"] == home, env["SSH_AUTH_SOCK"] == nil,
+              FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path == root,
+              URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path == root,
+              ProfileStore().directory.resolvingSymlinksInPath().path == root + "/Library/Application Support/muty",
+              SSHNetworking.knownHostsFile.resolvingSymlinksInPath().path == root + "/Library/Application Support/muty/known_hosts"
+        else { throw MutyError("Test home isolation failed. Run via Tests/Support/isolated_run.py.") }
         let tests = RegressionTests()
         if CommandLine.arguments.dropFirst().first == "integration.isolatedHostKeys" {
             try tests.testIsolatedHostKeyConnections()
             print("PASS isolated host keys: direct/jump SSH and SFTP, changed target/jump rejection")
             return
         }
+        if CommandLine.arguments.dropFirst().first == "integration.sftpUnicodeDeletion" {
+            try tests.testSFTPUnicodeDeletion()
+            return
+        }
         let cases: [(String, () throws -> Void)] = [
+            ("backups.restoreSavedPasswordIntoEmptyStore", tests.testRestoreSavedPasswordIntoEmptyStore),
+            ("integration.realVault", tests.testRealVaultRoundTrip),
+            ("files.unreadableBookmarks", tests.testUnreadableBookmarks),
             ("files.browserCopyEntryPoint", tests.testFilesBrowserCopyEntryPoint),
             ("files.metadataAndCancellation", tests.testLocalCopyMetadataAndCancellation),
             ("files.localPaneTransferSafety", tests.testLocalPaneTransferSafety),
@@ -2555,9 +2650,6 @@ final class RegressionTests {
         }
         if CommandLine.arguments.dropFirst().first == "integration.ptySSH" {
             try tests.testPTYSSH(); return
-        }
-        if CommandLine.arguments.dropFirst().first == "integration.realVault" {
-            try tests.testRealVaultRoundTrip(); print("PASS isolated password-vault CRUD"); return
         }
         if CommandLine.arguments.dropFirst().first == "--list" {
             cases.forEach { print($0.0) }; return

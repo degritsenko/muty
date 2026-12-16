@@ -2,8 +2,10 @@
 
 muty does not require an account and does not include telemetry, analytics, advertising or a muty-operated cloud service.
 
-Data such as sessions, preferences, credentials, backups, terminal logs and transfer history is processed locally. Network connections are initiated only for user-requested SSH/SFTP sessions, tunnels and related host-key checks performed by the system OpenSSH client.
+Data such as sessions, preferences, credentials, backups, terminal logs and transfer history is processed locally. muty uses OpenSSH for SSH/SFTP sessions, tunnels and host-key checks.
 
-Passwords may be stored in the local muty vault. Private SSH keys remain at their selected filesystem paths and are not included in muty backups. Plain backups that include passwords contain readable secrets and require explicit acknowledgement.
+By default, muty requests the latest release from the GitHub API at startup. You can turn off “Check for updates at startup” in Settings or check manually. GitHub receives your IP address and the request headers, including the user agent `muty`. The update check sends no session details or credentials.
+
+Passwords may be stored in the local muty vault. muty can reference a private SSH key at its original path or store a local copy in its key library when you choose to import a copy. muty backups exclude private key files. Plain backups that include passwords contain readable secrets and require explicit acknowledgement.
 
 Terminal output logging is opt-in. Log files may contain sensitive remote output and are created with mode `0600`.

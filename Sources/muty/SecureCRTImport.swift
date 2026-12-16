@@ -200,7 +200,7 @@ extension AppModel {
         let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 76))
         let label = NSTextField(labelWithString: "Configuration Passphrase (optional)")
         label.frame = NSRect(x: 0, y: 54, width: 440, height: 18)
-        let passphraseField = NSSecureTextField(frame: NSRect(x: 0, y: 25, width: 440, height: 24))
+        let passphraseField = PasswordInput(frame: NSRect(x: 0, y: 25, width: 440, height: 24))
         passphraseField.placeholderString = "Leave blank if not set in SecureCRT"
         let hint = NSTextField(labelWithString: "Used only to decrypt this XML; never saved in muty.")
         hint.font = .systemFont(ofSize: 11); hint.textColor = .secondaryLabelColor

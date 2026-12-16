@@ -3,11 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 configuration="${CONFIGURATION:-release}"
 read -r version build < VERSION
+[[ "$build" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid build number.' >&2; exit 1; }
 if [[ -n "${MUTY_RELEASE_VERSION:-}" ]]; then
     version="$MUTY_RELEASE_VERSION"
     build="$((build + 1))"
 fi
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { printf '%s\n' 'Invalid release version.' >&2; exit 1; }
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]] || { printf '%s\n' 'Invalid release version.' >&2; exit 1; }
 swift build --build-system native -c "$configuration"
 bin="$(swift build --build-system native -c "$configuration" --show-bin-path)"
 app="$PWD/dist/muty.app"
@@ -46,7 +47,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></array>
 </dict></plist>
 PLIST
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version%-rc.*}" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :MutyReleaseVersion string $version" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$app/Contents/Info.plist"
 identity="${SIGN_IDENTITY:--}"
 codesign --force --sign "$identity" --identifier local.muty.askpass "$app/Contents/MacOS/muty-askpass"

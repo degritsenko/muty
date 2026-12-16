@@ -20,8 +20,11 @@ final class SSHKeyLibrary: ObservableObject {
     let directory: URL
     private var catalog: URL { directory.appendingPathComponent("keys.json") }
 
-    init(directory: URL? = nil) {
-        self.directory = directory ?? ProfileStore().directory.appendingPathComponent("SSHKeys", isDirectory: true)
+    private let vault: VaultStore
+
+    init(directory: URL, vault: VaultStore) {
+        self.vault = vault
+        self.directory = directory
         do {
             if FileManager.default.fileExists(atPath: catalog.path) {
                 keys = try JSONDecoder().decode([SSHKeyRecord].self, from: Data(contentsOf: catalog))
@@ -82,9 +85,9 @@ final class SSHKeyLibrary: ObservableObject {
         var passphrase = try await verifyKey(prepared)
         defer { passphrase = nil }
         if let passphrase {
-            try VaultStore.shared.ensureAvailable()
+            try vault.ensureAvailable()
             let secretID = UUID()
-            try VaultStore.shared.write(id: secretID, password: passphrase)
+            try vault.write(id: secretID, password: passphrase)
             key.passphraseID = secretID
         }
         do {
@@ -92,7 +95,7 @@ final class SSHKeyLibrary: ObservableObject {
             registered = true
             return result
         } catch {
-            if let secretID = key.passphraseID { try VaultStore.shared.delete(id: secretID) }
+            if let secretID = key.passphraseID { try vault.delete(id: secretID) }
             throw error
         }
     }
@@ -103,7 +106,7 @@ final class SSHKeyLibrary: ObservableObject {
         guard let helper, FileManager.default.isExecutableFile(atPath: helper.path) else {
             throw MutyError("ASKPASS helper is missing.")
         }
-        let broker = AskpassBroker()
+        let broker = AskpassBroker(credentials: vault)
         let auth = try broker.start(connectionID: UUID(), profileID: key.id)
         defer { broker.stop() }
         broker.useSavedPassword = false
@@ -210,15 +213,15 @@ final class SSHKeyLibrary: ObservableObject {
         guard !busy, let index = keys.firstIndex(where: { $0.id == id && $0.pendingDeletion != true }) else {
             throw MutyError("SSH key is unavailable or the key library is busy.")
         }
-        try VaultStore.shared.ensureAvailable()
+        try vault.ensureAvailable()
         let secretID = keys[index].passphraseID ?? UUID()
-        try VaultStore.shared.write(id: secretID, password: secret)
+        try vault.write(id: secretID, password: secret)
         if keys[index].passphraseID == nil {
             var updated = keys
             updated[index].passphraseID = secretID
             do { try save(updated) }
             catch {
-                try VaultStore.shared.delete(id: secretID)
+                try vault.delete(id: secretID)
                 throw error
             }
         }
@@ -237,7 +240,7 @@ final class SSHKeyLibrary: ObservableObject {
     func remove(_ key: SSHKeyRecord) throws {
         guard !busy else { throw MutyError("Key import is in progress.") }
         guard let current = keys.first(where: { $0.id == key.id }) else { return }
-        if current.passphraseID != nil { try VaultStore.shared.ensureAvailable() }
+        if current.passphraseID != nil { try vault.ensureAvailable() }
         // Keep a retryable record until file and secret cleanup both finish.
         var pending = keys
         if let index = pending.firstIndex(where: { $0.id == current.id }) {
@@ -249,7 +252,7 @@ final class SSHKeyLibrary: ObservableObject {
             if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
         }
         if let secretID = current.passphraseID {
-            try VaultStore.shared.delete(id: secretID)
+            try vault.delete(id: secretID)
         }
         try save(keys.filter { $0.id != current.id })
     }

@@ -196,9 +196,18 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
         }
       }
       if localOnly {
+        let copyingFolder = transfer.atomicDirectory == true
+        var filesCopied = 0
+        if copyingFolder { sink.update(name: transfer.source, bytes: 0, total: nil, filesCopied: 0) }
         try client.upload(URL(fileURLWithPath: transfer.source), to: target, replace: replace, beforeCommit: {
           if replace { try DispatchQueue.main.sync { try validateDestination?(target) } }
-        }, progress: report)
+        }, localFileCopied: { path, bytes in
+          guard copyingFolder else { return }
+          filesCopied += 1
+          sink.update(name: path, bytes: bytes, total: nil, filesCopied: filesCopied, force: true)
+        }, progress: { name, bytes, total in
+          sink.update(name: name, bytes: bytes, total: total, filesCopied: copyingFolder ? filesCopied : nil)
+        })
         return
       }
       switch transfer.kind {
@@ -238,11 +247,11 @@ final class SFTPProgressSink: @unchecked Sendable {
   private var last = Date.distantPast
   private let publish: @MainActor (SFTPProgress) -> Void
   init(publish: @escaping @MainActor (SFTPProgress) -> Void) { self.publish = publish }
-  func update(name: String, bytes: UInt64, total: UInt64?) {
-    guard bytes == 0 || bytes == total || Date().timeIntervalSince(last) >= 0.05 else { return }
+  func update(name: String, bytes: UInt64, total: UInt64?, filesCopied: Int? = nil, force: Bool = false) {
+    guard force || bytes == 0 || bytes == total || Date().timeIntervalSince(last) >= 0.05 else { return }
     last = Date()
     DispatchQueue.main.async { [publish] in
-      publish(SFTPProgress(name: name, bytes: bytes, total: total))
+      publish(SFTPProgress(name: name, bytes: bytes, total: total, filesCopied: filesCopied))
     }
   }
 }

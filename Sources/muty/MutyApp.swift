@@ -86,6 +86,14 @@ struct MutyApp: App {
         .windowToolbarStyle(.unifiedCompact)
         .defaultSize(width: 1150, height: 740)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About muty") {
+                    NSApp.orderFrontStandardAboutPanel(options: [
+                        .applicationVersion: Bundle.main.mutyReleaseVersion ?? "",
+                        .version: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+                    ])
+                }
+            }
             CommandGroup(after: .appInfo) {
                 Button(updateChecker.checking ? "Checking for Updates…" : "Check for Updates…") {
                     updateChecker.check()

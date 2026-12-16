@@ -220,7 +220,7 @@ extension NSAlert {
 }
 
 @MainActor final class NativeSSHPasswordPanel: CancellableModalPanel {
-    private let password = NSSecureTextField()
+    private let password = PasswordInput(frame: .zero)
     private let remember: NSButton
     private let canSave: Bool
     private(set) var result: (String, Bool)?

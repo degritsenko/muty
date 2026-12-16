@@ -118,8 +118,12 @@ private struct SFTPBookmarksMenu: View {
 
     var body: some View {
         Menu("Bookmarks", systemImage: "bookmark") {
-            Button(browser.localOnly || !remote ? "Add Current Folder…" : "Add Current Directories…") {
-                browser.promptForBookmark(remote: remote)
+            if let error = bookmarks.loadError {
+                Text(error)
+            } else {
+                Button(browser.localOnly || !remote ? "Add Current Folder…" : "Add Current Directories…") {
+                    browser.promptForBookmark(remote: remote)
+                }
             }
             if !destinationBookmarks.isEmpty {
                 Divider()
@@ -230,7 +234,7 @@ private struct SFTPFilePane: View {
         creationID == nil && !browser.busy && !browser.removing && !browser.disconnected && !browser.remotePath.isEmpty && !selectedFiles.isEmpty
     }
     private var canMoveToOtherPane: Bool {
-        browser.localOnly && canCopyToOtherPane && !browser.removing && !browser.loadingLocal
+        canCopyToOtherPane && !browser.loadingLocal && browser.moveCleanupNotice == nil
     }
     private var selection: Binding<Set<String>> { remote ? $browser.remoteSelection : $browser.localSelection }
     private var directory: String { remote ? browser.remotePath : browser.localPath }
@@ -320,20 +324,25 @@ private struct SFTPFilePane: View {
             Button { newItem(file: false) } label: { Label("New folder", systemImage: "folder.badge.plus") }
                 .labelStyle(.iconOnly).help("New folder").disabled(unavailable || !browser.canBrowse)
             Divider().frame(height: 16)
-            Button("Copy", systemImage: remote ? "arrow.left" : "arrow.right") {
+            Button("Copy · F5", systemImage: remote ? "arrow.left" : "arrow.right") {
                 transfer(selection.wrappedValue)
             }
             .help("Copy selected items to the other pane (F5, or Fn+F5)")
             .disabled(!canCopyToOtherPane)
-            if browser.localOnly {
-                Button("Move", systemImage: remote ? "arrow.left" : "arrow.right") {
-                    browser.moveSelection(remote: remote)
-                }
-                .help("Move selected items to the other pane (F6, or Fn+F6)")
-                .disabled(!canMoveToOtherPane)
+            Button("Move · F6", systemImage: remote ? "arrow.left" : "arrow.right") {
+                browser.moveSelection(remote: remote)
             }
+            .help("Move selected items to the other pane (F6, or Fn+F6)")
+            .disabled(!canMoveToOtherPane)
             if browser.bookmarkDestination(remote: remote) != nil {
                 SFTPBookmarksMenu(browser: browser, remote: remote)
+            }
+            if remote && browser.transferStatusDismissed && !queue.items.isEmpty {
+                Button { browser.transferStatusDismissed = false } label: {
+                    Label("Show Transfers", systemImage: "list.bullet")
+                }
+                .labelStyle(.iconOnly)
+                .help("Show transfers")
             }
             if browser.localOnly && !remote {
                 Button { browser.showHidden.toggle() } label: {
@@ -347,24 +356,36 @@ private struct SFTPFilePane: View {
         .frame(height: 24)
     }
 
+    private var paneHeading: some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(browser.activePaneRemote == remote ? Color.accentColor : Color.clear)
+                .frame(width: 3, height: 18)
+                .accessibilityHidden(true)
+            Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(browser.activePaneRemote == remote ? Color.accentColor : Color.primary)
+                .help(title)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 7) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(browser.activePaneRemote == remote ? Color.accentColor : Color.clear)
-                    .frame(width: 3, height: 18)
-                    .accessibilityHidden(true)
-                Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    .truncationMode(.middle)
-                    .foregroundStyle(browser.activePaneRemote == remote ? Color.accentColor : Color.primary)
-                    .help(title)
-                    .frame(minWidth: 40, maxWidth: .infinity, alignment: .leading)
-                ViewThatFits(in: .horizontal) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    paneHeading.frame(minWidth: 48, maxWidth: .infinity, alignment: .leading)
                     fileActions.fixedSize(horizontal: true, vertical: false)
-                    fileActions.labelStyle(.iconOnly)
                 }
+                VStack(alignment: .leading, spacing: 4) {
+                    paneHeading
+                    ScrollView(.horizontal) {
+                        fileActions.fixedSize(horizontal: true, vertical: false)
+                    }
+                    .scrollIndicators(.hidden)
+                    .frame(height: 24)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(height: 24)
             HStack(spacing: 6) {
                 Button { browser.navigateHistory(remote: remote, forward: false) } label: {
                     Image(systemName: "chevron.left")
@@ -598,9 +619,9 @@ private struct SFTPFilePane: View {
             if browser.activePaneRemote == remote { filterFocused = true }
         }
         .onChange(of: selection.wrappedValue) { previous, values in
-            let createdPath = try? BrowserFile.join(directory, creationName)
+            let createdPath = (try? BrowserFile.join(directory, creationName)).map(BrowserFile.selectionID)
             let createdSelection = values.count == 1 &&
-                (values.first == revealedCreatedPath || (creating && values.first == createdPath))
+                (values.first == revealedCreatedPath.map(BrowserFile.selectionID) || (creating && values.first == createdPath))
             if !values.isSubset(of: previous), !createdSelection { browser.activePaneRemote = remote }
             if creating, values != Set(creationID.map { [$0] } ?? []), values != Set(createdPath.map { [$0] } ?? []) {
                 returnFocusAfterCreation = false
@@ -883,8 +904,9 @@ private struct SFTPFilePane: View {
                 clearCreation()
                 revealedCreatedPath = created
                 updateFiles(remote ? browser.remoteFiles : browser.localFiles)
-                selection.wrappedValue = [created]
-                if focus { focusTarget = created; focusRequest = UUID() }
+                let createdID = BrowserFile.selectionID(created)
+                selection.wrappedValue = [createdID]
+                if focus { focusTarget = createdID; focusRequest = UUID() }
             } catch {
                 guard creationID == id, directory == expectedDirectory else { return }
                 creating = false

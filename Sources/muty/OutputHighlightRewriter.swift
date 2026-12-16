@@ -286,7 +286,7 @@ enum OutputHighlightSegment {
 
 /// Rewrites a terminal output stream so that keyword matches are drawn in a different
 /// foreground colour, without changing the background, the character attributes, the bytes
-/// kept for copy and the raw output written to session logs.
+/// kept for copy and the original output sent to the session log parser.
 ///
 /// SwiftTerm 1.20 has no public per-cell text-colour hook (`draw` is not `open` and
 /// `Attribute` has no public initializer), so MobaXterm-style foreground highlighting is
@@ -303,7 +303,7 @@ enum OutputHighlightSegment {
 /// - under inverse video (SGR 7) the terminal renders the injected foreground as the cell
 ///   background, so the match appears as a colour band there.
 struct OutputHighlightTransformer {
-    private enum ParserState {
+    enum ParserState {
         case ground
         case escape
         case escapeIntermediate
@@ -410,7 +410,7 @@ struct OutputHighlightTransformer {
         rawBytes.removeAll(keepingCapacity: true)
     }
 
-    private static func advanceSequence(_ state: inout ParserState, _ byte: UInt8) {
+    static func advanceSequence(_ state: inout ParserState, _ byte: UInt8) {
         switch state {
         case .ground:
             return

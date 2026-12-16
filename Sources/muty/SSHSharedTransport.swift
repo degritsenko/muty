@@ -92,8 +92,10 @@ final class SSHSharedTransport: LocalProcessDelegate {
         return incoming == outgoing ? incoming : "↓ \(incoming) · ↑ \(outgoing)"
     }
     var diagnosticOutput: String {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent("transport.log")) else { return "" }
-        return String(decoding: data.prefix(131072), as: UTF8.self)
+        guard let file = try? FileHandle(forReadingFrom: directory.appendingPathComponent("transport.log")) else { return "" }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 128 * 1024) else { return "" }
+        return String(decoding: data, as: UTF8.self)
             .components(separatedBy: "\n").filter { !$0.hasPrefix("debug") && !$0.hasPrefix("Authenticated to ") }.joined(separator: "\r\n")
     }
     func close(completion: (@Sendable () -> Void)? = nil) {

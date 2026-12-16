@@ -54,7 +54,6 @@ private struct VaultEnvelope: Codable {
 
 // UI and SSH callbacks access this store on the main thread. No Keychain APIs are used.
 final class VaultStore: ObservableObject, CredentialStore {
-    static let shared = VaultStore()
     @Published private(set) var needsSetup = true
     @Published private(set) var isLocked = false
     @Published private(set) var isProtected = false

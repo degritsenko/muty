@@ -68,11 +68,11 @@ struct FullBackupExportView: View {
                     .font(.callout).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Backup password").font(.callout)
-                    SecureField("Backup password", text: $password).labelsHidden()
+                    RevealablePasswordField("Backup password", text: $password).labelsHidden()
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Confirm backup password").font(.callout)
-                    SecureField("Confirm backup password", text: $confirmation).labelsHidden()
+                    RevealablePasswordField("Confirm backup password", text: $confirmation).labelsHidden()
                 }
                 Text("Keep this password separately. Without it, the backup cannot be restored.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -137,7 +137,7 @@ struct BackupUnlockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Unlock Backup").font(.title2)
-            SecureField("Backup password", text: $password)
+            RevealablePasswordField("Backup password", text: $password)
             if busy { ProgressView("Decrypting…") }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {

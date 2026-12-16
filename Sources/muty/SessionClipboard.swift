@@ -29,6 +29,7 @@ struct SessionClipboard {
     let roots: [String]
     let folders: [String]
     let cut: Bool
+    var jumpProfiles: [SessionProfile] = []
     var folderIcons: [String: String] = [:]
     struct Plan {
         var profiles: [SessionProfile]
@@ -45,6 +46,20 @@ struct SessionClipboard {
         if cut {
             guard sourceIDs.isSubset(of: Set(current.map(\.id))), roots.allSatisfy(currentFolders.contains) else {
                 throw MutyError("Some cut items no longer exist. Select them again.")
+            }
+        }
+        if !cut {
+            let currentByID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+            for source in profiles where source.savePassword || source.credentialID != nil {
+                guard currentByID[source.id]?.canReuseSSHAuthentication(from: source) == true else {
+                    throw MutyError("Session settings changed. Copy the sessions again.")
+                }
+                if let id = source.jumpHostID {
+                    guard let jump = jumpProfiles.first(where: { $0.id == id }),
+                          currentByID[id]?.canReuseSSHAuthentication(from: jump) == true else {
+                        throw MutyError("Jump host changed. Copy the sessions again.")
+                    }
+                }
             }
         }
         // A cut uses current settings and includes newly created descendants.
@@ -78,7 +93,12 @@ struct SessionClipboard {
             result.append(copy)
             if !cut { added.append((source.id, copy)) }
         }
-        return Plan(profiles: result, folders: names.sorted(), added: added, movedFolders: cut ? mappedRoots : [:], copiedFolders: cut ? [:] : mappedRoots)
+        if cut {
+            let movedByID = Dictionary(uniqueKeysWithValues: result.map { ($0.id, $0) })
+            result = current.map { movedByID[$0.id] ?? $0 }
+        }
+        let resultFolders = cut && names == Set(currentFolders) ? currentFolders : names.sorted()
+        return Plan(profiles: result, folders: resultFolders, added: added, movedFolders: cut ? mappedRoots : [:], copiedFolders: cut ? [:] : mappedRoots)
     }
     private func contained(_ path: String?) -> Bool {
         guard let path else { return false }

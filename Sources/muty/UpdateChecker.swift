@@ -1,6 +1,13 @@
 import AppKit
 import Foundation
 
+extension Bundle {
+    var mutyReleaseVersion: String? {
+        object(forInfoDictionaryKey: "MutyReleaseVersion") as? String
+            ?? object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
+}
+
 @MainActor
 final class UpdateChecker: ObservableObject {
     @Published private(set) var checking = false
@@ -49,12 +56,13 @@ final class UpdateChecker: ObservableObject {
                 let latest = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
                 guard !release.draft, !release.prerelease,
                       let remote = Self.version(latest),
-                      let currentString = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-                      let current = Self.version(currentString) else {
+                      let baseVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                      let current = Self.version(baseVersion),
+                      let currentString = Bundle.main.mutyReleaseVersion else {
                     throw MutyError("Could not determine the release version.")
                 }
                 let alert = NSAlert()
-                if current.lexicographicallyPrecedes(remote) {
+                if current.lexicographicallyPrecedes(remote) || (current == remote && currentString.hasPrefix(baseVersion + "-rc.")) {
                     if automatically {
                         checking = false
                         while !NSApp.isActive || NSApp.modalWindow != nil || NSApp.keyWindow?.attachedSheet != nil {

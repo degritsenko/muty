@@ -39,7 +39,7 @@ final class AskpassBroker {
     var onError: ((String) -> Void)?
     private let credentials: any CredentialStore
 
-    init(credentials: any CredentialStore = VaultStore.shared) {
+    init(credentials: any CredentialStore) {
         self.credentials = credentials
     }
 

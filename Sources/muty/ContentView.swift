@@ -9,6 +9,7 @@ struct ContentView: View {
     @ViewState private var outsideDismissEvent: Int?
     @ViewState private var dismissedByOutsideClick = false
     @ViewState private var sessionSearchFocused = false
+    @ViewState private var pasteNotice: (id: UUID, message: String)?
     @ViewState private var selectedRows: Set<SessionRowID> = []
     @ViewState private var expandedFolders: Set<String> = []
     @FocusState private var managerListFocused: Bool
@@ -96,6 +97,7 @@ struct ContentView: View {
         .onChange(of: sessionManagerVisible) { _, visible in
             if visible { sessionSearchFocused = true }
             else {
+                pasteNotice = nil
                 sessionSearchFocused = false
                 if !dismissedByOutsideClick {
                     DispatchQueue.main.async {
@@ -249,7 +251,7 @@ struct ContentView: View {
                 .disabled(items.isEmpty || model.readOnly).help("Cut")
             Button("Copy", systemImage: "doc.on.doc") { model.copySessionItems(items, cut: false) }
                 .disabled(items.isEmpty || model.readOnly).help("Copy")
-            Button("Paste", systemImage: "clipboard") { model.pasteSessionItems(into: pasteDestination(selectedRows)) }
+            Button("Paste", systemImage: "clipboard") { pasteIntoSessionManager(selectedRows) }
                 .disabled(model.sessionClipboard == nil || model.readOnly).help("Paste")
             Button("Delete Selected Items", systemImage: "trash") { deleteFromManager(items) }
                 .disabled(items.isEmpty || model.readOnly).help("Delete Selected Items")
@@ -360,7 +362,7 @@ struct ContentView: View {
                 .background(SessionManagerCommands(active: sessionManagerVisible,
                     copy: { model.copySessionItems(selectedRows, cut: false) },
                     cut: { model.copySessionItems(selectedRows, cut: true) },
-                    paste: { model.pasteSessionItems(into: pasteDestination(selectedRows)) }))
+                    paste: { pasteIntoSessionManager(selectedRows) }))
                 .contextMenu(forSelectionType: SessionRowID.self) { ids in
                     let canCopy = ids.contains { $0.profileID != nil || $0.folderPath != nil }
                     let profile = ids.count == 1 ? model.profiles.first { $0.id == ids.first?.profileID } : nil
@@ -417,7 +419,7 @@ struct ContentView: View {
                     if !ids.isEmpty { Divider() }
                     Button("Cut") { model.copySessionItems(ids, cut: true) }.disabled(!canCopy || model.readOnly)
                     Button("Copy") { model.copySessionItems(ids, cut: false) }.disabled(!canCopy || model.readOnly)
-                    Button("Paste") { model.pasteSessionItems(into: pasteDestination(ids)) }.disabled(model.sessionClipboard == nil || model.readOnly)
+                    Button("Paste") { pasteIntoSessionManager(ids) }.disabled(model.sessionClipboard == nil || model.readOnly)
                     if let profile {
                         Divider()
                         Button("Delete Session", role: .destructive) {
@@ -434,7 +436,25 @@ struct ContentView: View {
                         connectFromManager([profile])
                     }
                 }
+                if let notice = pasteNotice {
+                    Text(notice.message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .task(id: notice.id) {
+                            do { try await Task.sleep(for: .seconds(3)) }
+                            catch { return }
+                            if pasteNotice?.id == notice.id { pasteNotice = nil }
+                        }
+                }
             }
+    }
+
+    private func pasteIntoSessionManager(_ rows: Set<SessionRowID>) {
+        pasteNotice = model.pasteSessionItems(into: pasteDestination(rows)).map { (UUID(), $0) }
     }
 
     private func pasteDestination(_ rows: Set<SessionRowID>) -> String? {
@@ -587,7 +607,8 @@ struct SessionTab: View {
                     if let index = model.tabs.firstIndex(where: { $0.id == connection.id }), index < 9 {
                         Text("⌘\(index + 1)").font(.system(size: 9)).foregroundStyle(.secondary)
                     }
-                    if connection.isLogging { Image(systemName: "record.circle.fill").foregroundStyle(.red).help("Logging session output") }
+                    if connection.isLogging { Image(systemName: "record.circle.fill").foregroundStyle(.red).accessibilityLabel("Recording session") }
+                    if connection.finishingLog { ProgressView().controlSize(.mini).accessibilityLabel("Saving log") }
                     Text(model.tabTitle(connection))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -628,7 +649,7 @@ struct SessionTab: View {
                         Button("Enter Password Again…") { model.reconnect(connection, promptForPassword: true) }
                     }
                     Divider()
-                    SessionLoggingMenu(connection: connection)
+                    SessionLoggingMenu(connection: connection, model: model)
                     Divider()
                 }
                 if connection.activeTunnels != nil {
@@ -680,7 +701,7 @@ struct SessionTab: View {
             Text("Changes only this tab. Leave empty to use the session name.")
         }
         .withoutPresentationAnimation(when: renaming)
-        .help(model.tabTitle(connection) + "\n" + connection.profile.endpoint)
+        .modifier(SessionTabHelp(connection: connection, title: model.tabTitle(connection) + "\n" + connection.profile.endpoint))
     }
 
     private func moveDestinationTitle(source: Int) -> String {

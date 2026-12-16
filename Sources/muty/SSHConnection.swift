@@ -64,7 +64,11 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     @Published private(set) var isLogging = false
     @Published private(set) var logURL: URL?
     private var outputLog: SessionOutputLog?
-    private var finishingLog = false
+    @Published private(set) var finishingLog = false
+    var onLogNotice: ((String, URL?) -> Void)?
+    private var lastLogOutput = ContinuousClock.now
+    private var logDrain: Task<Void, Never>?
+
     private let startTime = Date()
     let terminal = ReconnectTerminalView(frame: .zero)
     private var broker: AskpassBroker?
@@ -76,6 +80,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private var authenticationGeneration = UUID()
     private var childPID: pid_t = 0
     private var statusTimer: Timer?
+    var keyLibrary: SSHKeyLibrary?
     private let credentials: any CredentialStore
     private let sshOptions: [String]
     private let knownHostsFile: URL
@@ -83,7 +88,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private var shellExtraArguments = ["-x"]
 
     init(profile: SessionProfile, manual: Bool, temporary: Bool = false,
-         credentials: any CredentialStore = VaultStore.shared, knownHostsFile: URL = SSHNetworking.knownHostsFile, sshOptions: [String] = [], deferredStart: Bool = false, ignoreSavedPassword: Bool = false, transferQueueID: UUID = UUID(),
+         credentials: any CredentialStore, knownHostsFile: URL = SSHNetworking.knownHostsFile, sshOptions: [String] = [], deferredStart: Bool = false, ignoreSavedPassword: Bool = false, transferQueueID: UUID = UUID(),
          transport: SSHSharedTransport? = nil) {
         self.transferQueueID = transferQueueID
         self.credentials = credentials
@@ -102,8 +107,10 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         terminal.onOutput = { [weak self] data in
             guard let self, !data.isEmpty else { return }
             guard let log = self.outputLog else { return }
-            do { try log.write(data) }
-            catch { self.stopLogging(); self.error = "Logging stopped: " + error.localizedDescription }
+            self.lastLogOutput = .now
+            let terminal = self.terminal.getTerminal()
+            do { try log.write(data, columns: terminal.cols, rows: terminal.rows) }
+            catch { self.stopLogging(reason: error.localizedDescription) }
         }
         terminal.onVisibleOutput = { [weak self] in self?.onTerminalOutput?() }
         // Avoid SwiftTerm's implicit link regex on the main thread.
@@ -133,7 +140,8 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
                 return
             }
             if p.authentication.supportsKey, let keyID = p.keyID {
-                p.identityFile = try SSHKeyLibrary().path(for: keyID)
+                guard let keyLibrary else { throw MutyError("SSH key library unavailable.") }
+                p.identityFile = try keyLibrary.path(for: keyID)
             }
             try KnownHostsStore.prepare(file: knownHostsFile)
             var args = sshOptions + (try SSHNetworking.transportArguments(p, knownHostsFile: knownHostsFile))
@@ -166,7 +174,8 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
                 }
                 connectedJumpProfile = jump
                 if jump.authentication.supportsKey, let keyID = jump.keyID {
-                    jump.identityFile = try SSHKeyLibrary().path(for: keyID)
+                    guard let keyLibrary else { throw MutyError("SSH key library unavailable.") }
+                    jump.identityFile = try keyLibrary.path(for: keyID)
                 }
                 let jumpAuth = try askpassEnvironment(for: jump, jump: true)
                 let destination = PortForward.address(p.host) + ":" + String(p.port)
@@ -282,12 +291,14 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         let destination = ["-p", String(profile.port), "-l", profile.user, "--", profile.host]
         let sudoArgs = transport.clientArguments() + ["-T"] + destination + [sudoScript(pty: false)]
         let sudoPTYArgs = transport.clientArguments() + ["-tt", "-e", "none"] + destination + [sudoScript(pty: true)]
-        return SFTPBrowserModel(sudoArguments: profile.user == "root" ? nil : sudoArgs,
+        let browser = SFTPBrowserModel(sudoArguments: profile.user == "root" ? nil : sudoArgs,
                                       sudoPTYArguments: profile.user == "root" ? nil : sudoPTYArgs,
                                       sudoReadyMarker: sudoReadyMarker, loginIsRoot: profile.user == "root",
                                       client: SFTPClient(arguments: args), app: app, sessionID: profile.id,
                                       transferQueue: queue, endpoint: profile.endpoint,
                                       jumpEndpoint: connectedJumpProfile?.endpoint, temporary: temporary)
+        browser.serverRemovalArguments = transport.clientArguments() + ["-T"] + destination
+        return browser
     }
 
     private func releaseTransport() {
@@ -308,7 +319,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         let server = AskpassBroker(credentials: credentials)
         let extra = try server.start(connectionID: jump ? UUID() : id, profileID: node.credentialID ?? node.id)
         if let keyID = node.keyID, node.authentication.supportsKey {
-            server.keyPassphraseID = SSHKeyLibrary().keys.first { $0.id == keyID }?.passphraseID
+            server.keyPassphraseID = keyLibrary?.keys.first { $0.id == keyID }?.passphraseID
         }
         server.useSavedPassword = node.authentication.supportsPassword && (node.savePassword || node.credentialID != nil) && !ignoreSavedPassword
         server.interactivePrompt = { [weak self] prompt, isPassword, replacingSavedPassword, passwordRejected in
@@ -439,6 +450,12 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         if !started { stopping = true; status = "Settings Changed"; releaseTransport() }
     }
 
+    private func isForegroundSSH(_ group: pid_t) -> Bool {
+        var name = [CChar](repeating: 0, count: 64)
+        guard proc_name(group, &name, UInt32(name.count)) > 0 else { return false }
+        return String(cString: name) == "ssh"
+    }
+
     func disconnect(preservingLocalBrowser: Bool = false) {
         if profile.connectionType != .ssh, !preservingLocalBrowser, let browser = fileBrowser {
             browser.disconnect(preserveCleanupPassword: true)
@@ -449,13 +466,14 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         guard !disconnectCleanupPending else { return }
         stopping = true
         if running { error = nil }
-        stopLogging()
+        if logDrain == nil { stopLogging() }
         terminal.cancelPendingPaste()
         statusTimer?.invalidate(); statusTimer = nil
         canOpenSFTP = false
         let foreground = profile.connectionType == .localShell && running
             ? tcgetpgrp(terminal.process.childfd) : -1
-        if foreground > 0, foreground != childPID {
+        // Interactive ssh forwards Ctrl+C to the remote PTY and keeps the local session open.
+        if foreground > 0, foreground != childPID, !isForegroundSSH(foreground) {
             // Let the terminal deliver Ctrl+C to the foreground job, including
             // sudo's signal forwarding, before tearing down the shell's PTY.
             disconnectCleanupPending = true
@@ -554,50 +572,90 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     }
 
     func startLogging() {
-        guard running, !isLogging else { return }
+        guard running, !isLogging, !finishingLog else { return }
         let panel = NSSavePanel()
         panel.title = "Start Session Logging"
         let name = (tabName ?? profile.name).map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? String($0) : "_" }.joined()
-        let timestamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        panel.nameFieldStringValue = String(name.prefix(80)) + "-" + timestamp + ".log"
-        panel.message = "Records terminal output from now on, including ANSI escape sequences."
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let timestamp = formatter.string(from: Date())
+        panel.nameFieldStringValue = String(name.prefix(80)) + "_" + timestamp + ".log"
+        panel.message = "Records new terminal output as plain text. Output may contain sensitive information."
         panel.animationBehavior = .none
         guard panel.runModal() == .OK, let url = panel.url, running else { return }
         do { try beginLogging(to: url) }
-        catch { self.error = "Cannot start logging: " + error.localizedDescription }
+        catch { onLogError?("Cannot start logging: " + error.localizedDescription) }
     }
     func beginLogging(to url: URL) throws {
         guard running, !isLogging else { throw MutyError("Start a session before enabling logging.") }
         guard !finishingLog else { throw MutyError("The previous session log is still being saved.") }
-        outputLog = try SessionOutputLog(url: url) { [weak self] error in
-            DispatchQueue.main.async {
-                guard let self, self.isLogging else { return }
-                self.stopLogging()
-                self.error = "Logging stopped: " + error.localizedDescription
-            }
+        let alternate = terminal.getTerminal().isCurrentBufferAlternate
+        outputLog = try SessionOutputLog(url: url, alternate: alternate) { [weak self] _ in
+            DispatchQueue.main.async { self?.stopLogging() }
         }
-        logURL = url; isLogging = true
+        logURL = url
+        isLogging = true
+        onLogNotice?("Logging started · " + url.lastPathComponent, nil)
     }
-    func stopLogging() {
-        guard let log = outputLog else { return }
-        let reportError = onLogError
-        let path = log.url.path
-        outputLog = nil
-        isLogging = false
-        finishingLog = true
+
+    // SwiftTerm may still deliver queued bytes after the process exit callback.
+    // Wait for a quiet interval, bounded in case a descendant keeps the PTY open.
+    private func drainLogAfterExit() {
+        guard outputLog != nil, logDrain == nil else { return }
+        lastLogOutput = .now
+        let deadline = lastLogOutput.advanced(by: .seconds(3))
+        let completion = disconnectCompletion
+        completion.enter()
         Self.cleanup.enter()
+        logDrain = Task { [self] in
+            defer { completion.leave(); Self.cleanup.leave() }
+            while !Task.isCancelled {
+                let until = min(deadline, lastLogOutput.advanced(by: .milliseconds(300)))
+                if until <= .now { break }
+                do { try await Task.sleep(until: until, clock: .continuous) }
+                catch { return }
+            }
+            if !Task.isCancelled { stopLogging() }
+        }
+    }
+
+    func stopLogging(reason: String? = nil) {
+        guard let log = outputLog else { return }
+        logDrain?.cancel()
+        logDrain = nil
+        let reportError = onLogError
+        let notice = onLogNotice
+        outputLog = nil
+        finishingLog = true
+        isLogging = false
+        Self.cleanup.enter()
+        let completion = disconnectCompletion
+        completion.enter()
         log.finish { [weak self] error in
             DispatchQueue.main.async {
+                defer { completion.leave(); Self.cleanup.leave() }
                 self?.finishingLog = false
-                if let error {
-                    let message = "Cannot finish logging to " + path + ": " + error.localizedDescription
-                    self?.error = message
-                    reportError?(message)
+                if let failure = error?.localizedDescription ?? reason {
+                    reportError?("Logging stopped · " + log.url.lastPathComponent + "\n" + failure)
+                } else {
+                    let size = ByteCountFormatter.string(fromByteCount: log.byteCount, countStyle: .file)
+                    notice?("Log saved · " + log.url.lastPathComponent + " · " + size, log.url)
                 }
-                Self.cleanup.leave()
             }
         }
     }
+
+    func inheritLastLog(from connection: SSHConnection) { logURL = connection.logURL }
+
+    var logTooltip: String {
+        guard let log = outputLog else { return finishingLog ? "\nSaving log…" : "" }
+        let seconds = max(0, Int(Date().timeIntervalSince(log.started)))
+        let duration = String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        let size = ByteCountFormatter.string(fromByteCount: log.byteCount, countStyle: .file)
+        return "\nRecording · " + log.url.lastPathComponent + "\n" + duration + " · " + size
+    }
+
     func showLogFile() { if let logURL { NSWorkspace.shared.activateFileViewerSelecting([logURL]) } }
 
     func showFind() {
@@ -650,7 +708,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         let sftpAvailable = profile.sftpEnabled && !profile.tunnelOnly && ready
         if canOpenSFTP != sftpAvailable { canOpenSFTP = sftpAvailable }
         if ready {
-            terminal.onTransportInput = nil
+            if terminal.onTransportInput != nil { terminal.onTransportInput = nil }
             if profile.sshEnabled, !profile.tunnelOnly, childPID == 0,
                let transport = sharedTransport {
                 let arguments = transport.clientArguments() + shellExtraArguments + ["-tt", "-p", String(profile.port), "-l", profile.user, "--", profile.host]
@@ -685,8 +743,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             if !diagnostics.isEmpty { terminal.feedOutput(Array(diagnostics.utf8)[...]) }
         }
         negotiatedCipher = nil
-        // Keep the writer until Stop/Disconnect/tab close: SwiftTerm may deliver
-        // queued PTY output after the child exit notification.
+        drainLogAfterExit()
         terminal.cancelPendingPaste()
         if !stopping { commitAuthenticatedPasswords() }
         discardPendingPasswords()
@@ -707,7 +764,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
 }
 
 final class ReconnectTerminalView: LocalProcessTerminalView {
-    var onTransportInput: ((ArraySlice<UInt8>) -> Void)?
+    var onTransportInput: ((ArraySlice<UInt8>) -> Void)? { didSet { cancelPendingPaste() } }
     var onConsoleInput: ((String) -> Void)?
     var onConsolePaste: ((String, MultilinePasteOptions) -> Void)?
 
@@ -886,6 +943,32 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
         setSearchSelectionHighlight(false)
         onTerminalClick?()
         super.mouseDown(with: event)
+        // SwiftTerm selects runs of unused cells on double-click and whole rows on triple-click.
+        guard event.clickCount >= 2 else { return }
+        let terminal = getTerminal()
+        let shiftBypassesMouse = event.modifierFlags.contains(.shift) && !terminal.mouseShiftCapture
+        guard !allowMouseReporting || terminal.mouseMode == .off || shiftBypassesMouse,
+              let selection, selection.active else { return }
+        if selection.selectionMode == .row {
+            let start = selection.start
+            guard let line = terminal.bufferLine(atRow: start.row) else { return }
+            for col in (0..<min(line.count, terminal.cols)).reversed() {
+                let cell = line[col]
+                let character = terminal.getCharacter(for: cell)
+                guard cell.width > 0, character != "\0", !character.isWhitespace else { continue }
+                let end = Position(col: col + Int(cell.width), row: start.row)
+                // SwiftTerm includes the last column for forward selections ending there.
+                if end.col == terminal.cols - 1 {
+                    selection.setSelection(start: end, end: start)
+                } else {
+                    selection.setSelection(start: start, end: end)
+                }
+                return
+            }
+            selectNone()
+        } else if let text = getSelection(), text.allSatisfy({ $0.isWhitespace || $0 == "\0" }) {
+            selectNone()
+        }
     }
     override func menu(for event: NSEvent) -> NSMenu? {
         let existingMenu = super.menu(for: event)
@@ -964,17 +1047,12 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
         pasteBracketPID = nil
     }
     override func paste(_ sender: Any) {
-        if let onTransportInput {
-            if let text = NSPasteboard.general.string(forType: .string) {
-                onTransportInput(Array(text.utf8)[...])
-            }
-            return
-        }
-        guard process.running || onConsolePaste != nil,
+        guard process.running || onConsolePaste != nil || onTransportInput != nil,
               let text = NSPasteboard.general.string(forType: .string) else { return }
         cancelPendingPaste()
         guard PasteSafety.needsConfirmation(text) else {
-            if let onConsolePaste { onConsolePaste(text, MultilinePasteOptions.load()) }
+            if let onTransportInput { onTransportInput(Array(text.utf8)[...]) }
+            else if let onConsolePaste { onConsolePaste(text, MultilinePasteOptions.load()) }
             else { super.paste(sender) }
             return
         }
@@ -991,6 +1069,10 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
             options.save()
         }
         guard pasteGeneration == generation else { return }
+        if let onTransportInput {
+            sendTransportPaste(pastedText, options: options, send: onTransportInput)
+            return
+        }
         if let onConsolePaste {
             onConsolePaste(pastedText, options)
             return
@@ -999,6 +1081,27 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
         guard process.running, process.shellPid == pid else { return }
         sendConfirmedPaste(pastedText, options: options)
     }
+    private func sendTransportPaste(_ text: String, options: MultilinePasteOptions,
+                                    send: @escaping (ArraySlice<UInt8>) -> Void) {
+        guard options.delayEnabled && options.delayMilliseconds > 0 else {
+            send(Array(text.utf8)[...])
+            return
+        }
+        let chunks = PasteSafety.lineChunks(text)
+        let generation = pasteGeneration
+        pasteTask = Task { [weak self] in
+            defer { if self?.pasteGeneration == generation { self?.cancelPendingPaste() } }
+            for (index, chunk) in chunks.enumerated() {
+                guard !Task.isCancelled, self?.pasteGeneration == generation else { return }
+                send(Array(chunk.utf8)[...])
+                if index + 1 < chunks.count {
+                    do { try await Task.sleep(nanoseconds: UInt64(options.delayMilliseconds) * 1_000_000) }
+                    catch { return }
+                }
+            }
+        }
+    }
+
     func sendConfirmedPaste(_ text: String, options: MultilinePasteOptions) {
         cancelPendingPaste()
         guard process.running, !text.isEmpty else { return }

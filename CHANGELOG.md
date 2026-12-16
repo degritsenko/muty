@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.0.0-rc.4
+
+### Added
+
+- Start and stop session logging from the session tab. Open the last log or reveal it in Finder from the same menu.
+- Show a recording indicator in the tab and the log name, duration, and size in its tooltip. Show when the log is being saved and offer to open it once it is ready.
+- Move files and folders between local and remote SFTP panes with the Move button or F6.
+- Show or hide passwords in backup and restore, shared credentials, SSH and key authentication, SFTP sudo, and SecureCRT import dialogs.
+
+### Fixed
+
+- Preserve the end of the session log when SSH exits.
+- Clean up temporary SFTP uploads after cancelling a move or transfer. Keep the saved destination copy if the move has already reached source cleanup.
+- Keep cancelled transfers out of the recovered queue after reconnecting.
+- Preserve distinct Unicode filenames when selecting and deleting remote items.
+- Export sessions and saved credentials from a consistent backup snapshot.
+
+### Changed
+
+- Reworked multiline terminal paste. The confirmation opens with Paste focused, so Return confirms immediately. The editable preview and optional delay between lines also apply while SSH is connecting.
+- Reworked session logs as readable terminal transcripts. The recorder handles screen updates from pagers such as `less` and keeps the original terminal output independent of display highlighting.
+- Use one Remove action for remote folders. It removes folders on the server when SSH execution is available, including sudo configurations that require a TTY, with SFTP as the fallback when the preliminary check fails.
+- Show running file counts when copying folders in Files and separate copied and moved counts during SFTP moves. Show the final moved count when the operation completes.
+- Label Copy and Move with F5 and F6 in Files and SFTP, and keep the labels visible when a pane gets narrow.
+- Collapse transfer details or dismiss the finished transfer status directly from the status bar.
+- Copy saved SSH passwords with copied sessions. Show a brief result after pasting sessions or folders in Session Manager.
+- Show how many sessions outside the restore selection will be affected before replacing a shared credential password.
+- Simplify the remote Remove confirmation to the selected names and confirmation buttons.
+
 ## 0.9.14
 
 ### Added
