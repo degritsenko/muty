@@ -140,13 +140,15 @@ struct MobaXtermImportView: View {
         let ready = candidates.filter { occupied.insert(SessionName($0)).inserted }
         let readyIDs = Set(ready.map(\.id))
 
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("Import MobaXterm Sessions").font(.title2.bold())
-            Text("\(ready.count) ready · \(candidates.count - ready.count) duplicate names in the same folder · \(preview.skipped) invalid or unsupported")
-            if missingUsernames > 0 {
-                TextField("Username for \(missingUsernames) sessions", text: $username)
-                Text(validFallback ? "Leave blank to skip sessions without a username." : "Enter a valid SSH username.")
-                    .font(.caption).foregroundStyle(validFallback ? Color.secondary : .red)
+        return VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Import MobaXterm Sessions")
+            SettingsSection {
+                Text("\(ready.count) ready · \(candidates.count - ready.count) duplicate names in the same folder · \(preview.skipped) invalid or unsupported")
+                if missingUsernames > 0 {
+                    TextField("Username for \(missingUsernames) sessions", text: $username)
+                    Text(validFallback ? "Leave blank to skip sessions without a username." : "Enter a valid SSH username.")
+                        .font(.caption).foregroundStyle(validFallback ? Color.secondary : .red)
+                }
             }
             List(preview.sessions) { profile in
                 VStack(alignment: .leading) {
@@ -155,9 +157,9 @@ struct MobaXtermImportView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .foregroundStyle(readyIDs.contains(profile.id) ? Color.primary : .secondary)
-            }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                .persistentScrollIndicators()
-                .frame(height: 300)
+            }
+            .settingsList()
+            .frame(minHeight: 140, idealHeight: SettingsStyle.previewHeight, maxHeight: SettingsStyle.previewHeight)
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Spacer()
@@ -173,6 +175,6 @@ struct MobaXtermImportView: View {
                     } catch { self.error = error.localizedDescription }
                 }.disabled(model.readOnly || !validFallback || (ready.isEmpty && preview.folders.isEmpty))
             }
-        }.padding(24).frame(width: 640)
+        }.padding(SettingsStyle.pageInset).frame(width: 640)
     }
 }

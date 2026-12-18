@@ -146,6 +146,12 @@ final class KnownHostsStore {
 struct KnownHostsSettingsView: View {
     let model: AppModel
     @ViewState private var store: KnownHostsStore
+    private struct ResultNotice: Identifiable {
+        let id = UUID()
+        let message: String
+        var backup: URL? = nil
+    }
+    @ViewState private var notice: ResultNotice?
     @ViewState private var operationError: String?
     @ViewState private var query = ""
     @ViewState private var selection = Set<Int>()
@@ -162,6 +168,7 @@ struct KnownHostsSettingsView: View {
                 Button("Refresh") {
                     selection = []
                     operationError = nil
+                    notice = nil
                     store.reload()
                 }
             }
@@ -183,10 +190,7 @@ struct KnownHostsSettingsView: View {
                     }.tag(entry.id)
                 }
             }
-            .listStyle(.plain)
-            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .persistentScrollIndicators(controlSize: .small)
-            .scrollContentBackground(.hidden)
+            .settingsList()
             HStack {
                 Text("\(store.entries.count) stored keys").font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -194,9 +198,26 @@ struct KnownHostsSettingsView: View {
                 Button("Remove Selected…", role: .destructive, action: remove)
                     .disabled(selection.isEmpty || model.readOnly || store.error != nil)
             }
-            Text("Hashed hosts can be found by their exact name. Removed entries are commented out and backed up; muty may ask to verify the server again.")
-                .font(.caption).foregroundStyle(.secondary)
-            if let error = operationError ?? store.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
+            if let error = operationError ?? store.error {
+                Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            } else if let notice {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Text(notice.message)
+                    if let backup = notice.backup {
+                        Button("Show Backup") { NSWorkspace.shared.activateFileViewerSelecting([backup]) }
+                            .buttonStyle(.link).help(backup.path)
+                    }
+                }
+                .font(.caption)
+                .task(id: notice.id) {
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                    if self.notice?.id == notice.id { self.notice = nil }
+                }
+            } else {
+                Text("Hashed hosts can be found by their exact name. Removed entries are commented out and backed up; muty may ask to verify the server again.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }.padding(SettingsStyle.pageInset)
         .onAppear { selection = []; store.reload(file: SSHNetworking.knownHostsFile) }
         .onChange(of: query) { _, _ in selection = [] }
@@ -210,16 +231,17 @@ struct KnownHostsSettingsView: View {
             let count = try store.importFrom(source)
             selection = []
             operationError = nil
-            model.operationStatus = "\(count) host keys imported into muty."
+            notice = ResultNotice(message: count == 1 ? "1 host key imported." : "\(count) host keys imported.")
         } catch { operationError = error.localizedDescription }
     }
     private func remove() {
         guard !model.readOnly, model.confirm("Remove Stored Host Keys?", text: "Remove \(selection.count) entries from muty? Verify the server fingerprint before trusting a replacement key. A backup of the current file will be saved. OpenSSH files are unchanged.", action: "Remove") else { return }
         do {
+            let count = selection.count
             let backup = try store.remove(selection)
             selection = []
             operationError = nil
-            model.operationStatus = "Host keys removed. Backup: " + backup.path
+            notice = ResultNotice(message: count == 1 ? "1 host key removed." : "\(count) host keys removed.", backup: backup)
         } catch { operationError = error.localizedDescription }
     }
 }

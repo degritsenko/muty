@@ -247,8 +247,9 @@ struct OutputHighlightSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             SettingsPageTitle("Syntax Highlighting")
-            Toggle("Highlight terminal output", isOn: $store.enabled)
-            Text("Highlighting applies to new terminal output.").font(.caption).foregroundStyle(.secondary)
+            SettingsSwitch("Highlight terminal output", isOn: $store.enabled,
+                           hint: "Highlighting applies to new terminal output.")
+                .settingsGroup()
                 .help("Matches are case-insensitive. Only foreground color changes; copied text and logs are unchanged.")
             List {
                 ForEach($store.rules) { $rule in
@@ -269,10 +270,7 @@ struct OutputHighlightSettings: View {
                     }
                 }
             }
-            .listStyle(.plain)
-            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .persistentScrollIndicators(controlSize: .small)
-            .scrollContentBackground(.hidden)
+            .settingsList()
             HStack {
                 Button("Add Rule") { editing = OutputHighlightRule(pattern: "") }.disabled(store.rules.count >= OutputHighlightStore.maxRules)
                 Button("Add Expanded Rules") {
@@ -334,23 +332,27 @@ private struct HighlightRuleEditor: View {
         return result
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Highlight Rule").font(.headline)
-            TextField("Pattern", text: $rule.pattern)
-            if let regexError { Text(regexError).font(.caption).foregroundStyle(.red) }
-            Picker("Match", selection: Binding(get: { rule.isRegex == true }, set: { rule.isRegex = $0; if $0 { rule.wholeWord = false } })) {
-                Text("Text").tag(false); Text("Regular expression").tag(true)
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Highlight Rule")
+            SettingsSection {
+                TextField("Pattern", text: $rule.pattern)
+                if let regexError { Text(regexError).font(.caption).foregroundStyle(.red) }
+                Picker("Match", selection: Binding(get: { rule.isRegex == true }, set: { rule.isRegex = $0; if $0 { rule.wholeWord = false } })) {
+                    Text("Text").tag(false); Text("Regular expression").tag(true)
+                }
+                SettingsSwitch("Whole word", isOn: Binding(get: { rule.wholeWord == true }, set: { rule.wholeWord = $0 })).disabled(rule.isRegex == true)
+                Picker("Color", selection: $rule.color) {
+                    ForEach(["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Purple", "Orange"], id: \.self) { Text($0).tag($0) }
+                }
+                SettingsSwitch("Enabled", isOn: $rule.enabled)
             }
-            Toggle("Whole word", isOn: Binding(get: { rule.wholeWord == true }, set: { rule.wholeWord = $0 })).disabled(rule.isRegex == true)
-            Picker("Color", selection: $rule.color) {
-                ForEach(["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Purple", "Orange"], id: \.self) { Text($0).tag($0) }
+            SettingsSection {
+                TextField("Preview text", text: $previewText)
+                Text(preview).font(.system(.body, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: SettingsStyle.cornerRadius))
             }
-            Toggle("Enabled", isOn: $rule.enabled)
-            TextField("Preview text", text: $previewText)
-            Text(preview).font(.system(.body, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
             HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") { save(rule); dismiss() }.keyboardShortcut(.defaultAction).disabled(rule.pattern.isEmpty || regexError != nil)
             }
-        }.padding(20).frame(width: 460)
+        }.padding(SettingsStyle.pageInset).frame(width: 460)
     }
 }

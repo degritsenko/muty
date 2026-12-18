@@ -47,7 +47,8 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     private(set) var authenticationMethod: String?
     private(set) var negotiatedMAC: String?
     private(set) var negotiatedKex: String?
-    private(set) var tcpMetrics: (rttMilliseconds: UInt32, rx: UInt64, tx: UInt64)?
+    private(set) var sshRTTMilliseconds: Int?
+    private(set) var tcpTraffic: (rx: UInt64, tx: UInt64)?
     @ObservationIgnored private var wakeObserver: AnyCancellable?
     var transportReady: Bool { connectedAt != nil && nativeDriver != nil }
     private(set) var connectedAt: ContinuousClock.Instant?
@@ -238,8 +239,10 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
                 self.canOpenSFTP = node.sftpEnabled && !node.tunnelOnly
             case .output(let bytes):
                 self.terminal.dataReceived(slice: bytes[...])
-            case .metrics(let rtt, let rx, let tx):
-                self.tcpMetrics = (rtt, rx, tx)
+            case .roundTrip(let milliseconds):
+                self.sshRTTMilliseconds = milliseconds
+            case .traffic(let rx, let tx):
+                self.tcpTraffic = (rx, tx)
             case .ended(let reason):
                 guard !self.stopping else { return }
                 self.drainLogAfterExit()
@@ -339,7 +342,8 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
             negotiatedMAC = nil
             negotiatedKex = nil
             wakeObserver = nil
-            tcpMetrics = nil
+            sshRTTMilliseconds = nil
+            tcpTraffic = nil
             let completion = disconnectCompletion
             completion.enter()
             Self.cleanup.enter()

@@ -131,6 +131,78 @@ private struct KeySelectionPopup: NSViewRepresentable {
 enum SettingsStyle {
     static let pageInset: CGFloat = 16
     static let sectionSpacing: CGFloat = 12
+    static let rowSpacing: CGFloat = 9
+    static let columnSpacing: CGFloat = 14
+    static let groupInset: CGFloat = 10
+    static let cornerRadius: CGFloat = 8
+    static let previewHeight: CGFloat = 300
+    static let portWidth: CGFloat = 76
+    static let labelWidth: CGFloat = 110
+}
+
+extension View {
+    func settingsGroup(padding: CGFloat = SettingsStyle.groupInset) -> some View {
+        let shape = RoundedRectangle(cornerRadius: SettingsStyle.cornerRadius)
+        return frame(maxWidth: .infinity, alignment: .leading)
+            .padding(padding)
+            .background(Color.primary.opacity(0.035), in: shape)
+            .overlay(shape.strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5).allowsHitTesting(false))
+    }
+}
+
+struct SettingsSection<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SettingsStyle.rowSpacing) { content }
+            .settingsGroup()
+    }
+}
+
+extension View {
+    func settingsList() -> some View {
+        listStyle(.inset)
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .persistentScrollIndicators(controlSize: .small)
+            .scrollContentBackground(.hidden)
+            .settingsGroup(padding: 4)
+    }
+}
+
+struct SettingsSwitch: View {
+    let title: String
+    @Binding var isOn: Bool
+    let hint: String?
+
+    init(_ title: String, isOn: Binding<Bool>, hint: String? = nil) {
+        self.title = title
+        self._isOn = isOn
+        self.hint = hint
+    }
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                if let hint {
+                    Text(hint).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.switch)
+    }
+}
+
+struct SettingsFieldLabel: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+
+    var body: some View {
+        Text(title).foregroundStyle(.secondary)
+            .frame(width: SettingsStyle.labelWidth, alignment: .leading)
+    }
 }
 
 struct SettingsPageTitle: View {
@@ -323,12 +395,7 @@ private struct GeneralSettingsView: View {
                 }
             }
         }
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
+        .settingsGroup(padding: 0)
         .disabled(model.readOnly)
     }
 
@@ -336,11 +403,11 @@ private struct GeneralSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
                 SettingsPageTitle("General")
-                Toggle("Check for updates at startup", isOn: $checkUpdatesOnLaunch)
-                Text("Checks GitHub Releases. Updates are installed manually.").font(.caption).foregroundStyle(.secondary)
-                Divider()
+                SettingsSwitch("Check for updates at startup", isOn: $checkUpdatesOnLaunch,
+                               hint: "Checks GitHub Releases. Updates are installed manually.")
+                    .settingsGroup()
                 Text("On launch").font(.headline)
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
+                Grid(alignment: .leading, horizontalSpacing: SettingsStyle.columnSpacing, verticalSpacing: SettingsStyle.rowSpacing) {
                     GridRow {
                         Text("Open").foregroundStyle(.secondary)
                         Picker(
@@ -362,7 +429,8 @@ private struct GeneralSettingsView: View {
                             Text("Saved Sessions…").tag("session")
                         }.labelsHidden()
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .settingsGroup()
                 if model.startupAction == "session" {
                     startupList
                 }
@@ -433,54 +501,60 @@ private struct TerminalSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
                 SettingsPageTitle("Terminal")
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
-                    GridRow {
-                        Text("Font").foregroundStyle(.secondary)
-                        Picker("Font", selection: fontSelection) {
-                            Text("System Monospaced").tag("")
-                            ForEach(fonts, id: \.name) { option in
-                                Text(option.family).tag(option.name)
-                            }
-                        }.labelsHidden()
-                    }
-                    GridRow {
-                        Text("Font size").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            TextField("Font size", value: boundedInteger($size, range: 9...30, fallback: 13),
-                                      format: .number.grouping(.never))
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 72)
-                            Stepper("Font size", value: boundedInteger($size, range: 9...30, fallback: 13), in: 9...30)
-                                .labelsHidden()
-                            Text("pt").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+                    Grid(alignment: .leading, horizontalSpacing: SettingsStyle.columnSpacing, verticalSpacing: SettingsStyle.rowSpacing) {
+                        GridRow {
+                            Text("Font").foregroundStyle(.secondary)
+                            Picker("Font", selection: fontSelection) {
+                                Text("System Monospaced").tag("")
+                                ForEach(fonts, id: \.name) { option in
+                                    Text(option.family).tag(option.name)
+                                }
+                            }.labelsHidden()
                         }
-                    }
-                    GridRow {
-                        Text("Color scheme").foregroundStyle(.secondary)
-                        Picker("Color scheme", selection: $theme) {
-                            ForEach(TerminalColorScheme.allCases) { scheme in
-                                Text(scheme.name).tag(scheme.rawValue)
+                        GridRow {
+                            Text("Font size").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                TextField("Font size", value: boundedInteger($size, range: 9...30, fallback: 13),
+                                          format: .number.grouping(.never))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 72)
+                                Stepper("Font size", value: boundedInteger($size, range: 9...30, fallback: 13), in: 9...30)
+                                    .labelsHidden()
+                                Text("pt").foregroundStyle(.secondary)
                             }
-                        }.labelsHidden()
-                    }
-                    GridRow {
-                        Text("Scrollback").foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            TextField("Scrollback", value: boundedInteger($scrollback, range: 1000...50000, fallback: 10000),
-                                      format: .number.grouping(.never))
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 100)
-                            Text("lines").foregroundStyle(.secondary)
                         }
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-                terminalPreview
-                Toggle("Confirm multi-line paste", isOn: $confirmPaste)
-                Toggle("Use Option as Alt", isOn: $meta)
-                Text("Sends Alt/Meta shortcuts to the shell. Turn off to type macOS Option characters.")
-                    .font(.caption).foregroundStyle(.secondary)
+                        GridRow {
+                            Text("Color scheme").foregroundStyle(.secondary)
+                            Picker("Color scheme", selection: $theme) {
+                                ForEach(TerminalColorScheme.allCases) { scheme in
+                                    Text(scheme.name).tag(scheme.rawValue)
+                                }
+                            }.labelsHidden()
+                        }
+                        GridRow {
+                            Text("Scrollback").foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                TextField("Scrollback", value: boundedInteger($scrollback, range: 1000...50000, fallback: 10000),
+                                          format: .number.grouping(.never))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 100)
+                                Text("lines").foregroundStyle(.secondary)
+                            }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    terminalPreview
+                }
+                .settingsGroup()
+                VStack(spacing: 8) {
+                    SettingsSwitch("Confirm multi-line paste", isOn: $confirmPaste)
+                    Divider()
+                    SettingsSwitch("Use Option as Alt", isOn: $meta,
+                                   hint: "Sends Alt/Meta shortcuts to the shell. Turn off to type macOS Option characters.")
+                }
+                .settingsGroup()
             }.frame(maxWidth: .infinity, alignment: .topLeading).padding(SettingsStyle.pageInset)
         }
             .scrollBounceBehavior(.basedOnSize, axes: .vertical)
@@ -532,34 +606,229 @@ private struct KeyLibraryView: View {
                     Button("Cancel") { importJob?.cancel() }
                 }
             }
-            List(selection: $selected) {
-                ForEach(library.keys) { key in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(key.name).font(.headline)
-                        if key.pendingDeletion == true {
-                            Text("Deletion pending — retry Remove").font(.caption).foregroundStyle(.orange)
-                        }
-                        Text(key.fingerprint).font(.caption.monospaced()).textSelection(.enabled)
-                        Text(key.imported ? "Stored in muty" : key.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }.tag(key.id)
+            Table(keyRows, selection: $selected) {
+                TableColumn("Name") { row in
+                    Text(row.key.name).lineLimit(1).truncationMode(.middle)
+                }
+                TableColumn("Type") { row in
+                    Text(row.info?.type ?? "—")
+                }.width(94)
+                TableColumn("Storage") { row in
+                    Text(row.key.imported ? "Imported" : "Linked")
+                }.width(78)
+                TableColumn("Passphrase") { row in
+                    status(row)
+                }.width(118)
+            }
+            .contextMenu(forSelectionType: UUID.self) { ids in
+                if ids.count == 1, let key = library.keys.first(where: { ids.contains($0.id) }) {
+                    actions(key)
                 }
             }
-            .listStyle(.plain)
-            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .persistentScrollIndicators(controlSize: .small)
-            .scrollContentBackground(.hidden)
-            if let key = library.keys.first(where: { $0.id == selected }) {
-                HStack {
-                    TextField("Key name", text: $name)
-                    Button("Rename") { perform { try library.rename(key, to: name) } }
-                    Button("Remove…", role: .destructive) { remove(key) }
-                }.disabled(library.busy)
+            .frame(minHeight: 105)
+            .settingsGroup(padding: 4)
+            .overlay {
+                if library.keys.isEmpty { Text("No SSH keys").foregroundStyle(.secondary) }
             }
-            Text("Imported files are copied unchanged into a private local directory. Removing a reference never deletes its source file.")
+            .task(id: library.keys.map(\.id)) {
+                let records = library.keys
+                details = details.filter { id, _ in records.contains { $0.id == id } }
+                failedInspections.removeAll()
+                for record in records where record.pendingDeletion != true {
+                    let file = library.fileURL(for: record)
+                    let info = await Task.detached(priority: .utility) { try? SSHKeyLibrary.inspect(file) }.value
+                    guard !Task.isCancelled else { return }
+                    if info == nil { failedInspections.insert(record.id) }
+                    details[record.id] = info
+                }
+            }
+            if let key = library.keys.first(where: { $0.id == selected }) {
+                keyDetails(key)
+            }
+            Text("Imported keys are independent copies. Removing a linked key leaves the original file in place.")
                 .font(.caption).foregroundStyle(.secondary)
             if let error = error ?? library.loadError { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
-        }.padding(SettingsStyle.pageInset).onDisappear { importJob?.cancel() }.onChange(of: selected) { _, id in name = library.keys.first { $0.id == id }?.name ?? "" }
+        }
+        .padding(SettingsStyle.pageInset)
+        .onDisappear { importJob?.cancel() }
+        .alert("Rename SSH Key", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Key name", text: $name)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") {
+                if let key = renaming { perform { try library.rename(key, to: name) } }
+            }
+        }
     }
+
+    @ViewState private var details: [UUID: SSHKeyLibrary.Details] = [:]
+    @ViewState private var renaming: SSHKeyRecord?
+
+    @ViewState private var failedInspections: Set<UUID> = []
+
+    private struct KeyRow: Identifiable {
+        let key: SSHKeyRecord
+        let info: SSHKeyLibrary.Details?
+        let failed: Bool
+        var id: UUID { key.id }
+    }
+
+    // Include inspection results in the table input even when no row is selected.
+    private var keyRows: [KeyRow] {
+        library.keys.map { KeyRow(key: $0, info: details[$0.id], failed: failedInspections.contains($0.id)) }
+    }
+
+    @ViewBuilder private func status(_ row: KeyRow) -> some View {
+        if row.key.pendingDeletion == true { Text("Retry removal").foregroundStyle(.orange) }
+        else if let info = row.info {
+            if row.key.passphraseID != nil { Label("Saved", systemImage: "lock.fill") }
+            else if info.protected { Label("Protected", systemImage: "lock") }
+            else { Text("None").foregroundStyle(.secondary) }
+        } else { Text(row.failed ? "Unavailable" : "Checking…").foregroundStyle(.secondary) }
+    }
+
+    private func keyDetails(_ key: SSHKeyRecord) -> some View {
+        let info = details[key.id]
+        let path = library.fileURL(for: key).path
+        let sessions = model.profiles.filter { $0.authentication.supportsKey && $0.keyID == key.id }
+            .map(\.name).sorted().joined(separator: ", ")
+        return VStack(alignment: .leading, spacing: 10) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                GridRow {
+                    Text("Fingerprint").foregroundStyle(.secondary)
+                    if let fingerprint = info?.fingerprint {
+                        Text(fingerprint).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(fingerprint).textSelection(.enabled)
+                    } else if info?.protected == true {
+                        Button("Unlock to View…") { unlock(key, save: false) }.disabled(library.busy)
+                    } else { Text(failedInspections.contains(key.id) || key.pendingDeletion == true ? "Unavailable" : "Checking…") }
+                    keyIcon("Copy Fingerprint", "doc.on.doc") { copyValue(key, publicKey: false) }
+                        .disabled(info == nil || library.busy || key.pendingDeletion == true)
+                }
+                GridRow {
+                    Text("Location").foregroundStyle(.secondary)
+                    Text(path).lineLimit(1).truncationMode(.middle).help(path).textSelection(.enabled)
+                    keyIcon("Show in Finder", "folder") { showInFinder(key) }
+                        .disabled(key.pendingDeletion == true)
+                }
+                GridRow {
+                    Text("Used by").foregroundStyle(.secondary)
+                    Text(sessions.isEmpty ? "No sessions" : sessions).lineLimit(2).help(sessions).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }.font(.callout)
+            Divider()
+            HStack(spacing: 6) {
+                if key.pendingDeletion != true {
+                    Button("Copy Public Key") { copyValue(key, publicKey: true) }.disabled(info == nil)
+                    if info != nil || key.passphraseID != nil {
+                        Menu("Passphrase") { protectionActions(key) }.fixedSize()
+                    }
+                    Spacer()
+                    keyIcon("Rename…", "pencil") { beginRename(key) }
+                    keyIcon("Remove…", "trash") { remove(key) }
+                } else {
+                    Button("Retry Removal…", role: .destructive) { remove(key) }
+                }
+            }.controlSize(.small).disabled(library.busy)
+        }
+        .settingsGroup()
+    }
+
+    private func keyIcon(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Label(title, systemImage: symbol) }
+            .labelStyle(.iconOnly).buttonStyle(PanelIconStyle()).help(title)
+    }
+
+    private func showInFinder(_ key: SSHKeyRecord) {
+        NSWorkspace.shared.activateFileViewerSelecting([library.fileURL(for: key)])
+    }
+
+    private func beginRename(_ key: SSHKeyRecord) {
+        name = key.name
+        renaming = key
+    }
+
+    @ViewBuilder private func passphraseAction(_ key: SSHKeyRecord) -> some View {
+        if key.passphraseID != nil {
+            Button("Forget Passphrase…") {
+                guard model.confirm("Forget Passphrase?", text: "Remove the saved passphrase for “\(key.name)” from the vault? The key file will not change.", action: "Forget") else { return }
+                perform { try library.forgetPassphrase(for: key.id) }
+            }
+        } else if details[key.id]?.protected == true {
+            Button("Save Passphrase…") { unlock(key, save: true) }
+        }
+    }
+
+    @ViewBuilder private func protectionActions(_ key: SSHKeyRecord) -> some View {
+        passphraseAction(key).disabled(library.busy)
+        if let info = details[key.id] {
+            Button(info.protected ? "Change Passphrase…" : "Set Passphrase…") {
+                editProtection(key, info: info, remove: false)
+            }.disabled(library.busy)
+            if info.protected {
+                Button("Remove Passphrase…", role: .destructive) {
+                    editProtection(key, info: info, remove: true)
+                }.disabled(library.busy)
+            }
+        }
+    }
+
+    @ViewBuilder private func actions(_ key: SSHKeyRecord) -> some View {
+        if key.pendingDeletion != true {
+            Button("Copy Public Key") { copyValue(key, publicKey: true) }.disabled(details[key.id] == nil || library.busy)
+            Button("Copy Fingerprint") { copyValue(key, publicKey: false) }.disabled(details[key.id] == nil || library.busy)
+            Button("Show in Finder") { showInFinder(key) }
+            Divider()
+            if details[key.id] != nil || key.passphraseID != nil {
+                protectionActions(key)
+                Divider()
+            }
+            Button("Rename…") { beginRename(key) }.disabled(library.busy)
+        }
+        Button("Remove…", role: .destructive) { remove(key) }.disabled(library.busy)
+    }
+
+    private func editProtection(_ key: SSHKeyRecord, info: SSHKeyLibrary.Details, remove: Bool) {
+        error = nil
+        let panel = KeyPassphrasePanel(key: key, path: library.fileURL(for: key).path,
+                                       protected: info.protected, remove: remove)
+        guard let (oldSecret, newSecret) = panel.prompt() else { return }
+        importJob = Task {
+            do {
+                let result = try await library.changeProtection(of: key, expected: info, current: oldSecret, new: newSecret)
+                let file = library.fileURL(for: key).resolvingSymlinksInPath()
+                for item in library.keys where library.fileURL(for: item).resolvingSymlinksInPath() == file {
+                    details[item.id] = result
+                }
+                error = nil
+            } catch is CancellationError {
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func copyValue(_ key: SSHKeyRecord, publicKey: Bool) {
+        let value = publicKey ? details[key.id]?.publicKey : details[key.id]?.fingerprint
+        if let value { copy(value) }
+        else { unlock(key, save: false, copyPublicKey: publicKey) }
+    }
+
+    private func copy(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    private func unlock(_ key: SSHKeyRecord, save: Bool, copyPublicKey: Bool? = nil) {
+        error = nil
+        importJob = Task {
+            do {
+                let info = try await library.unlockDetails(for: key, saveSecret: save)
+                details[key.id] = info
+                if let copyPublicKey, let value = copyPublicKey ? info.publicKey : info.fingerprint { copy(value) }
+                error = nil
+            } catch is CancellationError {
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
     private func perform(_ body: () throws -> Void) {
         do { try body(); error = nil } catch { self.error = error.localizedDescription }
     }

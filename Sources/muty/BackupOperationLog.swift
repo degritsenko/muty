@@ -41,8 +41,8 @@ struct BackupOperationLogView: View {
     let close: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(log.title).font(.title2.bold())
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle(log.title)
             if let path = log.path {
                 Text(path).font(.caption).textSelection(.enabled)
                     .lineLimit(2).truncationMode(.middle)
@@ -58,8 +58,8 @@ struct BackupOperationLogView: View {
                 }
                 .scrollBounceBehavior(.basedOnSize, axes: .vertical)
                 .persistentScrollIndicators()
-                .frame(height: 300)
-                .background(Color(nsColor: .textBackgroundColor))
+                .frame(height: SettingsStyle.previewHeight)
+                .settingsGroup(padding: 0)
                 .onChange(of: log.entries.count) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
             }
             HStack {
@@ -80,7 +80,7 @@ struct BackupOperationLogView: View {
                 Button("Close", action: close).keyboardShortcut(.cancelAction).disabled(log.running)
             }.font(.callout)
         }
-        .padding(22).frame(width: 680)
+        .padding(SettingsStyle.pageInset).frame(width: 680)
         .interactiveDismissDisabled(log.running)
     }
 }

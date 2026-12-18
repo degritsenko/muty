@@ -41,6 +41,49 @@ extension NSAlert {
         orderOut(nil)
         return result
     }
+    var passwordFields: [PasswordInput] { [] }
+
+    override func sendEvent(_ event: NSEvent) {
+        let fields = passwordFields
+        if event.type == .keyDown, event.keyCode == 48,
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           let index = fields.firstIndex(where: { $0.isEditing }) {
+            let step = event.modifierFlags.contains(.shift) ? -1 : 1
+            makeFirstResponder(fields[(index + step + fields.count) % fields.count])
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    private var checking = false
+
+    func verifyPassphrase(_ field: PasswordInput, file: URL, warning: NSTextField,
+                          accepted: @escaping @MainActor () -> Void) {
+        guard !checking else { return }
+        let secret = field.stringValue
+        checking = true
+        warning.stringValue = "Checking passphrase…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let valid = !secret.isEmpty && SSHKeyLibrary.canImportPrivateKey(file, passphrase: secret)
+            RunLoop.main.perform(inModes: [.modalPanel, .default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.finished else { return }
+                    self.checking = false
+                    guard field.stringValue.utf8.elementsEqual(secret.utf8) else {
+                        warning.stringValue = ""
+                        return
+                    }
+                    if valid { accepted() }
+                    else {
+                        warning.stringValue = "Incorrect passphrase. Try again."
+                        field.stringValue = ""
+                        self.makeFirstResponder(field)
+                    }
+                }
+            }
+        }
+    }
+
     func finish(_ response: NSApplication.ModalResponse) {
         guard !finished else { return }
         finished = true
@@ -220,6 +263,8 @@ extension NSAlert {
 }
 
 @MainActor final class NativeSSHPasswordPanel: CancellableModalPanel {
+    var validationFile: URL?
+    private var promptLabel: NSTextField!
     private let password = PasswordInput(frame: .zero)
     private let remember: NSButton
     private let canSave: Bool
@@ -235,7 +280,7 @@ extension NSAlert {
             let warning = label("Authentication failed. Check your password and try again.", y: 148, width: 340, height: 28)
             warning.font = .systemFont(ofSize: 12); warning.textColor = .systemOrange
         }
-        _ = label(prompt, y: 119, width: 340)
+        promptLabel = label(prompt, y: 119, width: 340)
         password.frame = NSRect(x: 20, y: 86, width: 340, height: 26)
         contentView?.addSubview(password)
         remember.frame = NSRect(x: 20, y: 52, width: 340, height: 24)
@@ -250,9 +295,178 @@ extension NSAlert {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     @objc private func submit(_ sender: Any?) {
+        if let validationFile {
+            promptLabel.textColor = .systemOrange
+            verifyPassphrase(password, file: validationFile, warning: promptLabel) { [weak self] in self?.complete() }
+        } else { complete() }
+    }
+    private func complete() {
         result = (password.stringValue, canSave && remember.state == .on)
         password.stringValue = ""
         finish(.OK)
     }
     func clearSecrets() { password.stringValue = "" }
+}
+
+@MainActor final class SessionPasswordPanel: CancellableModalPanel {
+    private let password = PasswordInput(frame: .zero)
+    private let confirmation = PasswordInput(frame: .zero)
+    private let warning = NSTextField(wrappingLabelWithString: "")
+    private let save: (String) throws -> Void
+    override var passwordFields: [PasswordInput] { [password, confirmation] }
+
+    init(profile: SessionProfile, save: @escaping (String) throws -> Void) {
+        self.save = save
+        super.init(title: "Change Password", width: 380, height: 246)
+        let heading = label(profile.name, y: 207, width: 340)
+        heading.font = .systemFont(ofSize: 13, weight: .semibold)
+        let endpoint = label(profile.endpoint, y: 187, width: 340)
+        for field in [heading, endpoint] {
+            field.maximumNumberOfLines = 1
+            field.lineBreakMode = .byTruncatingMiddle
+            field.toolTip = field.stringValue
+        }
+        let hint = label("Updates only the password saved in muty.", y: 166, width: 340)
+        hint.font = .systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        password.placeholderString = "New password"
+        confirmation.placeholderString = "Confirm new password"
+        for (index, field) in passwordFields.enumerated() {
+            field.frame = NSRect(x: 20, y: 132 - CGFloat(index * 34), width: 340, height: 26)
+            contentView?.addSubview(field)
+        }
+        warning.frame = NSRect(x: 20, y: 48, width: 340, height: 42)
+        warning.font = .systemFont(ofSize: 11)
+        warning.textColor = .systemOrange
+        contentView?.addSubview(warning)
+        cancelButton(x: 170)
+        let submit = NSButton(title: "Save", target: self, action: #selector(accept))
+        submit.bezelStyle = .rounded
+        submit.keyEquivalent = "\r"
+        submit.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
+        contentView?.addSubview(submit)
+        initialFirstResponder = password
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    @discardableResult override func run() -> NSApplication.ModalResponse {
+        defer { passwordFields.forEach { $0.stringValue = "" } }
+        return super.run()
+    }
+
+    @objc private func accept() {
+        guard !password.stringValue.isEmpty else {
+            warning.stringValue = "Enter a new password."
+            makeFirstResponder(password)
+            return
+        }
+        guard password.stringValue.utf8.elementsEqual(confirmation.stringValue.utf8) else {
+            warning.stringValue = "Passwords do not match."
+            makeFirstResponder(confirmation)
+            return
+        }
+        do {
+            try save(password.stringValue)
+            finish(.OK)
+        } catch { warning.stringValue = error.localizedDescription }
+    }
+}
+
+@MainActor final class KeyPassphrasePanel: CancellableModalPanel {
+    private let fields: [PasswordInput]
+    private let file: URL
+    private let remove: Bool
+    private let warning = NSTextField(labelWithString: "")
+    private let details = NSPopover()
+
+    init(key: SSHKeyRecord, path: String, protected: Bool, remove: Bool) {
+        self.remove = remove
+        self.file = URL(fileURLWithPath: path)
+        let action = remove ? "Remove" : protected ? "Change" : "Set"
+        let prompts = (protected ? ["Current passphrase"] : []) +
+            (remove ? [] : ["New passphrase", "Confirm new passphrase"])
+        fields = prompts.map { prompt in
+            let field = PasswordInput(frame: .zero)
+            field.placeholderString = prompt
+            return field
+        }
+        let top = CGFloat(74 + fields.count * 34)
+        super.init(title: action + " Passphrase", width: 380, height: top + (remove ? 86 : 66))
+        let heading = label(key.name, y: top + (remove ? 50 : 30), width: 340)
+        heading.font = .systemFont(ofSize: 13, weight: .semibold)
+        heading.maximumNumberOfLines = 1
+        heading.lineBreakMode = .byTruncatingMiddle
+        let location = label(key.imported ? "Changes only the copy in muty" : "Modifies original: " + path,
+                             y: top + (remove ? 30 : 10), width: 340)
+        location.maximumNumberOfLines = 1
+        location.lineBreakMode = .byTruncatingMiddle
+        location.font = .systemFont(ofSize: 11)
+        location.textColor = key.imported ? .secondaryLabelColor : .systemOrange
+        location.toolTip = path
+        if remove {
+            let notice = label("The key will be stored without encryption.", y: top + 10, width: 340)
+            notice.font = .systemFont(ofSize: 12, weight: .medium)
+            notice.textColor = .systemOrange
+        }
+        for (index, field) in fields.enumerated() {
+            field.frame = NSRect(x: 20, y: top - CGFloat(index + 1) * 34, width: 340, height: 26)
+            contentView?.addSubview(field)
+        }
+        warning.frame = NSRect(x: 20, y: 48, width: 340, height: 19)
+        warning.font = .systemFont(ofSize: 11)
+        warning.textColor = .systemOrange
+        contentView?.addSubview(warning)
+        let help = NSButton(title: "Details", target: self, action: #selector(showDetails(_:)))
+        help.bezelStyle = .inline
+        help.frame = NSRect(x: 16, y: 19, width: 62, height: 22)
+        contentView?.addSubview(help)
+        cancelButton(x: 170)
+        let submit = NSButton(title: action, target: self, action: #selector(accept))
+        submit.bezelStyle = .rounded
+        submit.keyEquivalent = "\r"
+        submit.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
+        contentView?.addSubview(submit)
+        initialFirstResponder = fields.first
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func prompt() -> (String?, String?)? {
+        defer { fields.forEach { $0.stringValue = "" } }
+        guard run() == .OK else { return nil }
+        return (fields.count == 2 ? nil : fields[0].stringValue, remove ? nil : fields[fields.count - 2].stringValue)
+    }
+
+    override var passwordFields: [PasswordInput] { fields }
+
+    @objc private func accept() {
+        if let empty = fields.first(where: { $0.stringValue.isEmpty }) {
+            warning.stringValue = "Complete all fields."
+            makeFirstResponder(empty)
+        } else if !remove, !fields[fields.count - 2].stringValue.utf8.elementsEqual(fields.last!.stringValue.utf8) {
+            warning.stringValue = "New passphrases do not match."
+            makeFirstResponder(fields.last)
+        } else if fields.count != 2 {
+            let values = fields.map { $0.stringValue }
+            verifyPassphrase(fields[0], file: file, warning: warning) { [weak self] in
+                guard let self else { return }
+                guard zip(fields, values).allSatisfy({ $0.stringValue.utf8.elementsEqual($1.utf8) }) else {
+                    warning.stringValue = ""
+                    return
+                }
+                finish(.OK)
+            }
+        } else {
+            finish(.OK)
+        }
+    }
+
+    @objc private func showDetails(_ sender: NSButton) {
+        if details.isShown { details.close(); return }
+        var text = "OpenSSH comments are preserved. PEM keys are written as PKCS#8."
+        if !remove { text += fields.count == 2 ? " New OpenSSH protection uses 32 bcrypt rounds." : " OpenSSH keeps its existing bcrypt rounds." }
+        text += remove ? "\n\nSaved passphrases for this file will be deleted." : "\n\nOnly previously saved passphrases will be updated."
+        details.contentViewController = NSHostingController(rootView: Text(text).font(.callout).frame(width: 260).fixedSize(horizontal: false, vertical: true).padding(12))
+        details.behavior = .transient
+        details.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
 }

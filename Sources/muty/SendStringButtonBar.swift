@@ -256,9 +256,6 @@ struct SendStringButtonBar: View {
     @ViewState private var managedButtonID: UUID?
     private enum ManagerFocus: Hashable { case set(UUID?), button(UUID) }
     @FocusState private var managerFocus: ManagerFocus?
-    @ViewState private var editingSet = false
-    @ViewState private var setName = ""
-    @ViewState private var setToRename: UUID?
 
     private var selectedSet: UUID? {
         get {
@@ -306,7 +303,7 @@ struct SendStringButtonBar: View {
                 }
             }
             Divider()
-            Button("New Set…") { setToRename = nil; setName = ""; editingSet = true }
+            Button("New Set…") { editSet() }
             Button("Manage Sets…") { managedSet = selectedSet; managingSets = true }
         } label: {
             Label(title, systemImage: "square.stack").lineLimit(1)
@@ -330,11 +327,9 @@ struct SendStringButtonBar: View {
                 }
                 Spacer()
             }
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
+            .font(.headline)
             .padding(.horizontal, 16)
             .frame(height: 32)
-            .background(Color.primary.opacity(commands ? 0.045 : 0))
             Divider()
             ScrollViewReader { proxy in
                 ScrollView {
@@ -383,7 +378,7 @@ struct SendStringButtonBar: View {
         let setName = store.document.sets.first { $0.id == managedSet }.map(setLabel) ?? "General"
 
         return VStack(spacing: 0) {
-            HStack(spacing: 0) {
+            HStack(spacing: SettingsStyle.sectionSpacing) {
                 VStack(spacing: 0) {
                     managerList(ids: store.document.sets.map(\.id), selection: managedSet) {
                         managedSetRow("General", id: nil)
@@ -394,9 +389,7 @@ struct SendStringButtonBar: View {
                     Divider()
                     ManagerActionBar {
                         Button {
-                            setToRename = nil
-                            self.setName = ""
-                            editingSet = true
+                            editSet()
                         } label: { Label("New Set", systemImage: "plus") }
                         .help("New Set")
                         Button {
@@ -406,33 +399,21 @@ struct SendStringButtonBar: View {
                         } label: { Label("Remove Set", systemImage: "minus") }
                         .help("Remove Set").disabled(managedSet == nil)
                         Button {
-                            setToRename = managedSet
-                            self.setName = setName
-                            editingSet = true
+                            editSet(managedSet, name: setName)
                         } label: { Label("Rename Set", systemImage: "pencil") }
                         .help("Rename Set").disabled(managedSet == nil)
                         orderControls(managedSet, ids: store.document.sets.map(\.id), sets: true)
                         Spacer()
                     }
                 }
-                .frame(width: 194)
-                .background(.regularMaterial)
-                Divider()
+                .settingsGroup(padding: 0)
+                .frame(width: 184)
                 VStack(spacing: 0) {
                     managerList(ids: buttons.map(\.id), selection: managedButtonID, commands: true) {
                         ForEach(buttons) { button in
                             managedButtonRow(button)
-                                .overlay(alignment: .bottom) {
-                                    if button.id != buttons.last?.id && managedButtonID != button.id {
-                                        Divider().padding(.horizontal, 8).offset(y: 1)
-                                    }
-                                }
                         }
                     }
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
-                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.separator))
-                    .padding(12)
                     .overlay {
                         if buttons.isEmpty {
                             Text("No buttons in this set").foregroundStyle(.secondary)
@@ -478,11 +459,13 @@ struct SendStringButtonBar: View {
                                 }.padding(12)
                             }
                     }
-                    .background(.bar)
                 }
+                .settingsGroup(padding: 0)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
+        .padding(SettingsStyle.pageInset)
+        .controlSize(.regular)
         .onChange(of: managedSet) { managedButtonID = nil }
         .frame(minWidth: 600, minHeight: 300, maxHeight: .infinity)
     }
@@ -501,12 +484,12 @@ struct SendStringButtonBar: View {
         let count = store.document.buttons.filter { $0.setID == id }.count
         return managerRow(selected: managedSet == id, focus: .set(id), action: { managedSet = id }) {
             Image(systemName: id == nil ? "square.grid.2x2.fill" : "square.stack.fill")
-                .foregroundStyle(managedSet == id && managerFocus == .set(id) ? Color.white : Color.accentColor)
+                .foregroundStyle(managedSet == id && managerFocus == .set(id) ? Color(nsColor: .alternateSelectedControlTextColor) : Color.accentColor)
                 .frame(width: 16)
             Text(verbatim: title)
             Spacer(minLength: 4)
             Text(String(count))
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .font(.caption.weight(.medium).monospacedDigit())
                 .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 16)
                 .background(.primary.opacity(0.12), in: Capsule())
                 .fixedSize()
@@ -523,17 +506,16 @@ struct SendStringButtonBar: View {
         return managerRow(selected: managedButtonID == button.id, focus: .button(button.id),
                           action: { managedButtonID = button.id }) {
             Text(verbatim: button.title)
-                .font(.system(size: 12, weight: .medium))
+                .font(.callout.weight(.medium))
                 .foregroundStyle(tint ?? Color.primary)
                 .padding(.horizontal, 9)
                 .frame(height: 22)
                 .background(Color(nsColor: .controlBackgroundColor), in: shape)
-                .shadow(color: .black.opacity(0.14), radius: 1, y: 1)
                 .overlay(shape.fill((tint ?? Color.primary).opacity(tint == nil ? 0.08 : 0.15)))
                 .overlay(shape.strokeBorder((tint ?? Color.primary).opacity(tint == nil ? 0.12 : 0.4)))
                 .frame(width: Self.buttonColumnWidth, alignment: .leading)
             Text(verbatim: preview)
-                .font(.system(size: 11, design: .monospaced)).opacity(0.7)
+                .font(.system(.caption, design: .monospaced)).opacity(0.8)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .simultaneousGesture(TapGesture(count: 2).onEnded {
@@ -644,25 +626,16 @@ struct SendStringButtonBar: View {
                 .accessibilityHidden(true)
             }
         }
-        .background(ButtonSetsPanel(isPresented: $managingSets, content: AnyView(
-            setManager.alert(setToRename == nil ? "New Button Set" : "Rename Button Set", isPresented: $editingSet) {
-                setNameActions
-            }
-        )))
-        .alert(setToRename == nil ? "New Button Set" : "Rename Button Set", isPresented: Binding(
-            get: { editingSet && !managingSets }, set: { if !managingSets { editingSet = $0 } }
-        )) { setNameActions }
-        .withoutPresentationAnimation(when: editingSet)
+        .background(ButtonSetsPanel(isPresented: $managingSets, content: AnyView(setManager)))
         .contextMenu { Button("New Button…") { edit(nil) }.disabled(store.loadError != nil) }
     }
-    @ViewBuilder private var setNameActions: some View {
-            TextField("Name", text: $setName)
-            Button("Cancel", role: .cancel) {}
-            Button("Save") { perform {
-                let id = try store.saveSet(name: setName, id: setToRename)
-                if managingSets { managedSet = id } else { selectedSet = id }
-            } }
+    private func editSet(_ id: UUID? = nil, name: String = "") {
+        ButtonBarEditor.present(title: id == nil ? "New Button Set" : "Rename Button Set", name: name) { name, _ in
+            let saved = try store.saveSet(name: name, id: id)
+            if managingSets { managedSet = saved } else { selectedSet = saved }
+        }
     }
+
     private func perform(_ action: () throws -> Void) {
         do { try action() } catch { model.errorMessage = error.localizedDescription }
     }
@@ -690,10 +663,10 @@ struct SendStringButtonBar: View {
     private func edit(_ button: SendStringButton?, in set: UUID?) {
         var value = button ?? SendStringButton()
         if button == nil { value.setID = set }
-        let panel = SendStringButtonEditor(button: value, isNew: button == nil)
-        defer { panel.clearContents() }
-        guard panel.run() == .OK, let result = panel.result else { return }
-        perform { try store.save(result) }
+        ButtonBarEditor.present(title: button == nil ? "New Button" : "Edit Button",
+                                name: value.title, button: value) { _, edited in
+            if let edited { try store.save(edited.validated()) }
+        }
     }
 }
 
@@ -771,70 +744,114 @@ private struct ConnectedSendButton: View {
     }
 }
 
-@MainActor private final class SendStringButtonEditor: CancellableModalPanel, NSTextFieldDelegate {
-    private var button: SendStringButton
-    private let name = NSTextField()
-    private let color = NSPopUpButton()
-    private let confirm = NSButton(checkboxWithTitle: "Confirm before sending", target: nil, action: nil)
-    private let string = NSTextView()
-    private var error: NSTextField!
-    private(set) var result: SendStringButton?
-    init(button: SendStringButton, isNew: Bool) {
-        self.button = button
-        super.init(title: isNew ? "New Button" : "Edit Button", width: 480, height: 360)
-        _ = label("Name:", y: 322, width: 70)
-        name.frame = NSRect(x: 90, y: 320, width: 370, height: 24)
-        name.delegate = self
-        name.nextKeyView = string
-        if isNew { name.placeholderString = "Example: Uptime" }
-        name.stringValue = button.title; contentView?.addSubview(name)
-        _ = label("Send string:", y: 288, width: 440)
-        let scroll = NSScrollView(frame: NSRect(x: 20, y: 182, width: 440, height: 100))
-        scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
-        scroll.verticalScrollElasticity = .none
-        scroll.scrollerStyle = .legacy
+private struct ButtonBarEditor: View {
+    @ViewState var name: String
+    @ViewState var color: String
+    @ViewState var confirm: Bool
+    @ViewState private var error: String?
+    @FocusState private var naming: Bool
+    let command: NSTextView?
+    let save: (String, String, Bool) throws -> Void
+    let cancel: () -> Void
+
+    static func present(title: String, name: String, button: SendStringButton? = nil,
+                        submit: @escaping (String, SendStringButton?) throws -> Void) {
+        let panel = CancellableModalPanel(title: title, width: 480, height: 360)
+        let command = button.map { CommandField.makeEditor($0.string) }
+        let editor = Self(name: name, color: button?.color ?? "Default", confirm: button?.confirm == true,
+                          command: command, save: { [weak panel] name, color, confirm in
+            var edited = button
+            edited?.title = name
+            edited?.string = command?.string ?? ""
+            edited?.color = color == "Default" ? nil : color
+            edited?.confirm = confirm
+            try submit(name, edited)
+            panel?.finish(.OK)
+        }, cancel: { [weak panel] in panel?.finish(.cancel) })
+        let host = NSHostingView(rootView: editor)
+        panel.contentView = host
+        panel.setContentSize(host.fittingSize)
+        panel.run()
+        command?.string = ""
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Name").foregroundStyle(.secondary)
+                    TextField("Name", text: $name).focused($naming)
+                        .onKeyPress(keys: [.tab]) { key in
+                            guard key.modifiers.isEmpty, let command,
+                                  command.window?.makeFirstResponder(command) == true else { return .ignored }
+                            return .handled
+                        }
+                }
+                if let command {
+                    Text("Send string").font(.headline)
+                    CommandField(editor: command)
+                        .frame(height: 100)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
+                    Text("\\r = Enter · \\n = New line (LF) · \\t = Tab · \\e = Escape\n\\p = Pause 1 second · \\b = Backspace · \\\\ = backslash\n\\x03 = Ctrl+C · Example: Uptime → uptime\\r")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    HStack(spacing: 16) {
+                        Picker("Color", selection: $color) {
+                            ForEach(["Default"] + SendStringButton.colors, id: \.self) { Text($0) }
+                        }.fixedSize()
+                        SettingsSwitch("Confirm before sending", isOn: $confirm)
+                    }
+                }
+            }
+            .settingsGroup()
+            HStack {
+                if let error {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                        .lineLimit(2).help(error)
+                }
+                Spacer()
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    do { try save(name, color, confirm) }
+                    catch { self.error = error.localizedDescription }
+                }.keyboardShortcut(.defaultAction)
+            }
+            .frame(minHeight: 32)
+        }
+        .padding(SettingsStyle.pageInset)
+        .frame(width: command == nil ? 380 : 480)
+        .onAppear { naming = true }
+    }
+}
+
+private struct CommandField: NSViewRepresentable {
+    let editor: NSTextView
+
+    static func makeEditor(_ value: String) -> NSTextView {
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 100))
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        editor.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        editor.textContainerInset = NSSize(width: 4, height: 6)
+        editor.string = value
+        editor.autoresizingMask = [.width]
+        editor.textContainer?.widthTracksTextView = true
+        return editor
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.verticalScroller?.controlSize = .small
-        scroll.horizontalScroller?.controlSize = .small
-        scroll.tile()
-        string.frame = NSRect(x: 0, y: 0, width: 440, height: 100)
-        string.isRichText = false; string.allowsUndo = true
-        string.isAutomaticQuoteSubstitutionEnabled = false
-        string.isAutomaticDashSubstitutionEnabled = false
-        string.isAutomaticTextReplacementEnabled = false
-        string.isAutomaticSpellingCorrectionEnabled = false
-        string.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        string.string = button.string
-        string.autoresizingMask = [.width]; string.textContainer?.widthTracksTextView = true
-        scroll.documentView = string; contentView?.addSubview(scroll)
-        let hint = label("\\r = Enter · \\n = New line (LF) · \\t = Tab · \\e = Escape\n\\p = Pause 1 second · \\b = Backspace · \\\\ = backslash\n\\x03 = Ctrl+C · Example: Uptime → uptime\\r", y: 72, width: 440, height: 46)
-        hint.font = .systemFont(ofSize: 11); hint.textColor = .secondaryLabelColor
-        color.frame = NSRect(x: 20, y: 140, width: 135, height: 26)
-        color.addItems(withTitles: ["Default"] + SendStringButton.colors)
-        color.selectItem(withTitle: button.color ?? "Default")
-        contentView?.addSubview(color)
-        confirm.frame = NSRect(x: 170, y: 140, width: 290, height: 26)
-        confirm.state = button.confirm == true ? .on : .off
-        contentView?.addSubview(confirm)
-        error = label("", y: 49, width: 440, height: 25); error.textColor = .systemRed; error.font = .systemFont(ofSize: 11)
-        cancelButton(x: 270)
-        let save = NSButton(title: "Save", target: self, action: #selector(submit(_:)))
-        save.bezelStyle = .rounded; save.keyEquivalent = "\r"
-        save.frame = NSRect(x: 370, y: 16, width: 90, height: 28)
-        contentView?.addSubview(save); initialFirstResponder = name
+        scroll.verticalScrollElasticity = .none
+        scroll.documentView = editor
+        return scroll
     }
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        guard control === name, commandSelector == #selector(NSResponder.insertTab(_:)) else { return false }
-        makeFirstResponder(string)
-        return true
-    }
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-    @objc private func submit(_ sender: Any?) {
-        button.title = name.stringValue; button.string = string.string
-        button.color = color.titleOfSelectedItem == "Default" ? nil : color.titleOfSelectedItem
-        button.confirm = confirm.state == .on
-        do { result = try button.validated(); finish(.OK) }
-        catch { self.error.stringValue = error.localizedDescription }
-    }
-    func clearContents() { string.string = ""; result = nil }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {}
 }

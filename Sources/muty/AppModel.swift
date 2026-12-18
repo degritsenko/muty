@@ -1560,6 +1560,20 @@ final class AppModel {
             .forEach { $0.revokeAuthentication() }
     }
 
+    func replaceSavedPassword(for original: SessionProfile, with password: String) throws {
+        guard !readOnly else { throw MutyError("Profiles are read-only.") }
+        try VaultStore.validatePassword(password)
+        try preparePasswordStorage()
+        guard let profile = profiles.first(where: { $0.id == original.id }),
+              profile.connectionType.usesSSH, profile.authentication.supportsPassword,
+              profile.savePassword, profile.credentialID == nil, original.credentialID == nil,
+              profile.sameDestination(as: original) else {
+            throw MutyError("Session settings changed. Reopen the session and try again.")
+        }
+        try passwordStore.write(id: profile.id, password: password, name: profile.name, endpoint: profile.endpoint)
+        revokeAuthentication(for: [profile.id])
+    }
+
     @discardableResult
     func forgetSavedPassword(_ value: SessionProfile) -> Bool {
         guard !readOnly, let index = profiles.firstIndex(where: { $0.id == value.id }) else { return false }

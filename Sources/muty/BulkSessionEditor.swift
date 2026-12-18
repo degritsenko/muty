@@ -48,11 +48,12 @@ struct BulkSessionEditor: View {
         && (!hasSSH || !assignCredential || (credentialID != nil && !changeKey && !changeUser))
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Bulk Edit Sessions").font(.title2)
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Bulk Edit Sessions")
             Text("\(request.folder ?? "Sessions") · \(request.profiles.count) sessions\(request.includesSubfolders ? ", including subfolders" : "")")
                 .foregroundStyle(.secondary)
-            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 14) {
+            Grid(alignment: .leading, horizontalSpacing: SettingsStyle.columnSpacing, verticalSpacing: SettingsStyle.rowSpacing) {
+                Text("Appearance").font(.headline).gridCellColumns(2)
                 GridRow {
                     Toggle("Session Color", isOn: $changeColor)
                         Picker("Session Color", selection: $color) {
@@ -90,6 +91,7 @@ struct BulkSessionEditor: View {
                     }.labelsHidden().disabled(!changeButtonBar)
                 }
                 Divider().gridCellColumns(2)
+                Text("Connection").font(.headline).gridCellColumns(2)
                 GridRow {
                     Toggle("SSH / SFTP", isOn: $changeModes).disabled(!hasSSH)
                         HStack(spacing: 20) {
@@ -127,9 +129,7 @@ struct BulkSessionEditor: View {
                 }
             }
             .toggleStyle(.checkbox)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 8)
-            Divider()
+            .settingsGroup()
             Text("Only checked fields change. Appearance applies to all selected sessions. Connection fields apply to SSH and SFTP sessions. Terminal themes apply immediately. Connection settings apply on reconnect.")
                 .font(.caption).foregroundStyle(.secondary)
             if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
@@ -140,7 +140,7 @@ struct BulkSessionEditor: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Apply…") { confirming = true }.disabled(!enabled).keyboardShortcut(.defaultAction)
             }
-        }.padding(22).frame(width: 660)
+        }.padding(SettingsStyle.pageInset).frame(width: 660)
         .onAppear {
             let icons = Set(request.profiles.map { $0.icon ?? "" })
             sessionIcon = icons.count == 1 ? icons.first! : "mixed"

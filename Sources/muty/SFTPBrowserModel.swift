@@ -84,6 +84,8 @@ final class SFTPBrowserModel {
     private let endpoint: String?
     private let sessionID: UUID
     let bookmarkDestination: String?
+    private(set) var localAvailableBytes: UInt64?
+    private(set) var remoteAvailableBytes: UInt64?
     private(set) var localPath = FileManager.default.homeDirectoryForCurrentUser.path
     private(set) var remotePath = ""
     // Avoid comparing entire listings and preserve changes to Unicode-equivalent filenames.
@@ -135,6 +137,8 @@ final class SFTPBrowserModel {
         paneFocusRequest = UUID()
     }
     private(set) var filterFocusRequest = UUID()
+    private(set) var pathFocusRequest = UUID()
+    func focusPath() { pathFocusRequest = UUID() }
     func focusFilter() { filterFocusRequest = UUID() }
     private(set) var progress: SFTPProgress?
     private(set) var status = ""
@@ -318,8 +322,8 @@ final class SFTPBrowserModel {
             do {
                 let result = try await candidate.perform { channel in
                     let path: String
-                    do { path = try channel.canonical(directory.isEmpty ? "." : directory); return (path, try channel.listForBrowser(path)) }
-                    catch { let home = try channel.canonical("."); return (home, try channel.listForBrowser(home)) }
+                    do { path = try channel.canonical(directory.isEmpty ? "." : directory); return (path, try channel.directoryListing(path)) }
+                    catch { let home = try channel.canonical("."); return (home, try channel.directoryListing(home)) }
                 }
                 try Task.checkCancellation()
                 guard !disconnected else { throw CancellationError() }
@@ -408,7 +412,7 @@ final class SFTPBrowserModel {
         run("Opening bookmark…", work: { client in
             let local = try Self.readLocalDirectory(bookmark.localPath)
             let path = try client.canonical(bookmark.remotePath)
-            return (local, (path, try client.listForBrowser(path)))
+            return (local, (path, try client.directoryListing(path)))
         }) { [weak self] value in
             self?.applyLocalDirectory(value.0)
             self?.applyRemoteDirectory(value.1)
@@ -611,7 +615,7 @@ final class SFTPBrowserModel {
         }
     }
 
-    nonisolated private static func readLocalDirectory(_ path: String, includeDotEntries: Bool = false) throws -> (path: String, files: [BrowserFile]) {
+    nonisolated private static func readLocalDirectory(_ path: String, includeDotEntries: Bool = false) throws -> (path: String, files: [BrowserFile], available: UInt64?) {
         let url = URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true).resolvingSymlinksInPath()
         let names = try FileManager.default.contentsOfDirectory(atPath: url.path) + (includeDotEntries ? [".", ".."] : [])
         let entries = try names.compactMap { name -> BrowserFile? in
@@ -626,14 +630,15 @@ final class SFTPBrowserModel {
                                permissions: attrs.permissions, owner: attrs.owner, group: attrs.group,
                                linkCount: (metadata[.referenceCount] as? NSNumber)?.uint64Value)
         }
-        return (url.path, BrowserFile.sorted(entries))
+        return (url.path, BrowserFile.sorted(entries), SFTPClient.localAvailableBytes(url.path))
     }
 
-    private func applyLocalDirectory(_ directory: (path: String, files: [BrowserFile]), historyPosition: Int? = nil) {
+    private func applyLocalDirectory(_ directory: (path: String, files: [BrowserFile], available: UInt64?), historyPosition: Int? = nil) {
         let selection = selectionAfterAscending(from: localPath, to: directory.path, files: directory.files, remote: false)
         localHistory.record(directory.path, position: historyPosition)
         localPath = directory.path; transferQueue.localPath = directory.path
         UserDefaults.standard.set(directory.path, forKey: "sftp-local-" + sessionID.uuidString)
+        localAvailableBytes = directory.available
         localFiles = directory.files; localSelection = selection; error = nil
     }
     func localUp() { navigateLocal((localPath as NSString).deletingLastPathComponent) }
@@ -651,16 +656,16 @@ final class SFTPBrowserModel {
             do {
                 return try Self.readDirectory(path.isEmpty ? "." : path, recoveringMissingDirectory: recoveringMissingDirectory) { candidate in
                     let canonical = try client.canonical(candidate)
-                    return (canonical, try client.listForBrowser(canonical))
+                    return (canonical, try client.directoryListing(canonical))
                 }
             } catch is SFTPStatus where restoring && path != "." {
                 let home = try client.canonical(".")
-                return (home, try client.listForBrowser(home))
+                return (home, try client.directoryListing(home))
             }
         }) { [weak self] value in self?.applyRemoteDirectory(value, historyPosition: historyPosition) }
     }
 
-    private func applyRemoteDirectory(_ directory: (path: String, listing: (files: [BrowserFile], skipped: Int)), historyPosition: Int? = nil) {
+    private func applyRemoteDirectory(_ directory: (path: String, listing: SFTPClient.BrowserListing), historyPosition: Int? = nil) {
         let selection = selectionAfterAscending(from: remotePath, to: directory.path, files: directory.listing.files, remote: true)
         remoteHistory.record(directory.path, position: historyPosition)
         remotePath = directory.path; transferQueue.remotePath = directory.path
@@ -676,7 +681,8 @@ final class SFTPBrowserModel {
         return [BrowserFile.selectionID(previousPath)]
     }
 
-    private func applyRemoteListing(_ listing: (files: [BrowserFile], skipped: Int)) {
+    private func applyRemoteListing(_ listing: SFTPClient.BrowserListing) {
+        remoteAvailableBytes = listing.available
         remoteFiles = listing.files
         skippedRemoteNames = listing.skipped
     }
@@ -697,9 +703,10 @@ final class SFTPBrowserModel {
         var ids = Set(directory.files.map(\.id))
         // The table adds this row itself, so it is absent from the filesystem listing.
         if path != "/" { ids.insert(BrowserFile.selectionID((path as NSString).deletingLastPathComponent)) }
+        if remote { remoteAvailableBytes = directory.available } else { localAvailableBytes = directory.available }
         if remote, remoteFiles != directory.files {
             remoteSelection.formIntersection(ids)
-            applyRemoteListing((directory.files, 0))
+            applyRemoteListing((directory.files, 0, directory.available))
         } else if !remote, localFiles != directory.files {
             localSelection.formIntersection(ids)
             localFiles = directory.files
@@ -754,12 +761,13 @@ final class SFTPBrowserModel {
                 if remote {
                     let (modified, listing) = try await browsingChannel().perform { channel in
                         let modified = try? channel.attributes(path)?.modified
-                        let listing = previous?.needsListing(modified) == false ? nil : try channel.listForBrowser(path)
+                        let listing = previous?.needsListing(modified) == false ? nil : try channel.directoryListing(path)
                         return (modified, listing)
                     }
                     guard !Task.isCancelled, copyDirectoryRequest == request, remotePath == path,
                           let listing else { continue }
                     stamp = CopyListingStamp(request: request, modified: modified)
+                    remoteAvailableBytes = listing.available
                     if remoteFiles != listing.files || skippedRemoteNames != listing.skipped {
                         applyRemoteListing(listing)
                         remoteSelection.formIntersection(Set(listing.files.map(\.id)))
@@ -814,7 +822,7 @@ final class SFTPBrowserModel {
             do {
                 let directory = try await channel.perform { channel in
                     let canonical = try channel.canonical(path.isEmpty ? "." : path)
-                    return (path: canonical, listing: try channel.listForBrowser(canonical))
+                    return (path: canonical, listing: try channel.directoryListing(canonical))
                 }
                 try Task.checkCancellation()
                 guard let self, self.copyDirectoryRequest == request, !self.disconnected else { return }
@@ -833,7 +841,7 @@ final class SFTPBrowserModel {
                 // after the copy has already completed or clear its error.
                 let finalPath = self.remotePath
                 do {
-                    let listing = try await channel.perform { try $0.listForBrowser(finalPath) }
+                    let listing = try await channel.perform { try $0.directoryListing(finalPath) }
                     guard self.copyDirectoryRequest == request, !self.disconnected else { return }
                     if self.remotePath == finalPath {
                         self.applyRemoteListing(listing)
@@ -889,7 +897,7 @@ final class SFTPBrowserModel {
                 // cleaned through the next SFTP channel before listing.
                 let lastStatus = status
                 let directory = remotePath
-                run("Refreshing…", work: { client in try client.listForBrowser(directory) }) { entries in
+                run("Refreshing…", work: { client in try client.directoryListing(directory) }) { entries in
                     self.applyRemoteListing(entries); self.remoteSelection = []; self.status = lastStatus
                     self.error = message
                 }
@@ -1490,7 +1498,7 @@ final class SFTPBrowserModel {
                 let directory = self.remotePath
                 let result = try await self.client.perform { client in
                     let snapshot = try client.saveDocument(file.path, bytes: bytes, expected: expected)
-                    return (snapshot, try? client.listForBrowser(directory))
+                    return (snapshot, try? client.directoryListing(directory))
                 }
                 if let entries = result.1 { self.applyRemoteListing(entries) }
                 self.status = "Saved"
@@ -1525,7 +1533,7 @@ final class SFTPBrowserModel {
         } else {
             let directory = remotePath
             let message = error, lastStatus = status
-            run("Refreshing…", work: { try $0.listForBrowser(directory) }) { entries in
+            run("Refreshing…", work: { try $0.directoryListing(directory) }) { entries in
                 guard self.remotePath == directory else { return }
                 self.applyRemoteListing(entries)
                 self.remoteSelection.formIntersection(Set(entries.files.map(\.id)))
@@ -1558,7 +1566,7 @@ final class SFTPBrowserModel {
                     }
                 }
                 do {
-                    let listing = try await client.perform { try $0.listForBrowser(parent) }
+                    let listing = try await client.perform { try $0.directoryListing(parent) }
                     if !disconnected, remotePath == parent {
                         applyRemoteListing(listing)
                         remoteSelection = [BrowserFile.selectionID(target)]
@@ -1585,6 +1593,7 @@ final class SFTPBrowserModel {
                 if localPath == parent {
                     switch listing {
                     case .success(let contents):
+                        localAvailableBytes = contents.available
                         localFiles = contents.files
                         localSelection = [BrowserFile.selectionID(target)]
                     case .failure(let failure):
@@ -1627,7 +1636,7 @@ final class SFTPBrowserModel {
                     }
                 }
                 do {
-                    let listing = try await client.perform { try $0.listForBrowser(parent) }
+                    let listing = try await client.perform { try $0.directoryListing(parent) }
                     if !disconnected, remotePath == parent {
                         applyRemoteListing(listing)
                         remoteSelection = [BrowserFile.selectionID(target)]
@@ -1649,6 +1658,7 @@ final class SFTPBrowserModel {
                 if localPath == parent {
                     switch listing {
                     case .success(let contents):
+                        localAvailableBytes = contents.available
                         localFiles = contents.files
                         localSelection = [BrowserFile.selectionID(target)]
                     case .failure(let failure):
@@ -1777,7 +1787,7 @@ final class SFTPBrowserModel {
         let message = removalError
         removalError = nil
         let directory = remotePath
-        run("Refreshing…", work: { try $0.listForBrowser(directory) }) { entries in
+        run("Refreshing…", work: { try $0.directoryListing(directory) }) { entries in
             self.applyRemoteListing(entries)
             self.remoteSelection = []
             self.error = message

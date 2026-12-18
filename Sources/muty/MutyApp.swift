@@ -73,13 +73,14 @@ struct MutyApp: App {
     @ViewState private var model = AppModel()
     @ViewState private var updateChecker = UpdateChecker()
     @Bindable private var highlights = OutputHighlightStore.shared
+    @FocusedValue(\.renameBrowserItem) private var renameBrowserItem
     @ViewState private var showingSettings = false
     @AppStorage("showButtonBar") private var showButtonBar = false
     @AppStorage("showStatusBar") private var showStatusBar = true
     @AppStorage("terminalFontSize") private var fontSize = 13.0
     var body: some Scene {
         Window("muty", id: "main") {
-            ContentView(model: model)
+            ContentView(model: model, showingSettings: showingSettings)
             .background(WindowTitleHider().frame(width: 0, height: 0))
             .onAppear { delegate.model = model; model.openStartupSession(); updateChecker.checkOnStartup() }
         }
@@ -138,6 +139,17 @@ struct MutyApp: App {
                           field.window === NSApp.keyWindow else { return }
                     field.selectText(nil)
                 }.keyboardShortcut("k", modifiers: [.command, .shift]).disabled(showingSettings)
+                if let connection = model.selectedConnection, connection.showingSFTP,
+                   let browser = connection.fileBrowser {
+                    Button("Rename") { renameBrowserItem?() }
+                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
+                        .disabled(showingSettings || renameBrowserItem == nil)
+                    Button("Go to Folder…") {
+                        if mainWindowIsKey { browser.focusPath() }
+                    }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    .disabled(showingSettings || !browser.canBrowse || (browser.activePaneRemote && browser.disconnected))
+                }
                 Button(model.selectedConnection?.showingSFTP == true ? "Filter Files…" : "Find in Terminal…") {
                     if mainWindowIsKey { model.requestFind() }
                 }.keyboardShortcut("f", modifiers: .command).disabled(showingSettings || model.selectedConnection == nil)

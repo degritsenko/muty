@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.0
+
+### Added
+
+- Set, change or remove a private key passphrase in **Settings → SSH Keys**. For linked keys, this edits the original file. For imported keys, only the copy in muty changes.
+- Save or forget a key passphrase in the local vault. Change a saved session password from Session Settings.
+- Navigate SFTP and Files paths by clicking folder names. Press ⌘⇧G to enter a path or F2 to rename the selected item.
+- See the combined size of selected files and available disk space in each pane. Remote free space requires server support.
+- Manage tunnels from the status bar and keep connection details visible when switching between SSH and SFTP.
+
+### Fixed
+
+- Keep idle sessions open when a server silently ignores SSH keepalive requests.
+- Open Saved Session Settings from the tab menu of a saved Files session.
+- Show host key removal feedback in Settings without duplicating it in the main window.
+
+### Changed
+
+- RTT measures the SSH round trip to the destination, including any jump host. The status bar hides RTT when no reply is available. Traffic counters still measure the TCP connection to the first hop.
+- New backups default to encryption. Private key files remain excluded.
+- Group SSH profile settings under Connection, Appearance and Port Forwarding. Local Shell and Files use compact single-page forms.
+- Use consistent controls across Quick Connect, Manage Button Sets, bulk editing, imports and backups. File properties now show permissions in a grid.
+
 ## 1.0.0
 
 ### Added

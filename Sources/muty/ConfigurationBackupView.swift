@@ -65,33 +65,35 @@ struct ConfigurationImportView: View {
     }
 
     private var options: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text((backup.restoredPasswords.isEmpty && backup.restoredCredentials.isEmpty) ? "Import muty Configuration" : "Restore muty Backup").font(.title2.bold())
-            Text("\(plan.profiles.count) ready · \(plan.existingIDs.count) already exist · \(selected.count - plan.profiles.count - plan.existingIDs.count) need attention")
-            Text("Existing session settings stay unchanged. Private keys are not imported. No connections will start.").font(.caption).foregroundStyle(.secondary)
-            if !backup.restoredPasswords.isEmpty || !backup.restoredCredentials.isEmpty {
-                Toggle("Restore passwords from backup", isOn: $restorePasswords)
-                Text("Backup contains \(backup.restoredPasswords.count) session passwords and \(backup.restoredCredentials.count) shared credentials.")
-                    .font(.caption).foregroundStyle(.secondary)
-                if restorePasswords {
-                    Toggle("Replace existing passwords", isOn: $replacePasswords)
-                    Text("By default, existing password storage passwords are kept. Partial selection restores only shared credentials referenced by selected sessions. All credentials, including unused ones, are restored when all sessions are selected.")
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle((backup.restoredPasswords.isEmpty && backup.restoredCredentials.isEmpty) ? "Import muty Configuration" : "Restore muty Backup")
+            SettingsSection {
+                Text("\(plan.profiles.count) ready · \(plan.existingIDs.count) already exist · \(selected.count - plan.profiles.count - plan.existingIDs.count) need attention")
+                Text("Existing session settings stay unchanged. Private keys are not imported. No connections will start.").font(.caption).foregroundStyle(.secondary)
+                if !backup.restoredPasswords.isEmpty || !backup.restoredCredentials.isEmpty {
+                    SettingsSwitch("Restore passwords from backup", isOn: $restorePasswords)
+                    Text("Backup contains \(backup.restoredPasswords.count) session passwords and \(backup.restoredCredentials.count) shared credentials.")
                         .font(.caption).foregroundStyle(.secondary)
+                    if restorePasswords {
+                        SettingsSwitch("Replace existing passwords", isOn: $replacePasswords)
+                        Text("By default, existing password storage passwords are kept. Partial selection restores only shared credentials referenced by selected sessions. All credentials, including unused ones, are restored when all sessions are selected.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-            }
-            if let buttonBar = backup.buttonBar {
-                Toggle("Restore Button Bar (\(buttonBar.sets.count) sets, \(buttonBar.buttons.count) buttons)", isOn: $restoreButtonBar)
-                Text("Replaces current button sets, commands and folder assignments.").font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-                Picker("Key for unmapped sessions", selection: $bulkKey) {
-                    Text("Select a key").tag(nil as UUID?)
-                    ForEach(keys) { Text($0.name).tag(Optional($0.id)) }
+                if let buttonBar = backup.buttonBar {
+                    SettingsSwitch("Restore Button Bar (\(buttonBar.sets.count) sets, \(buttonBar.buttons.count) buttons)", isOn: $restoreButtonBar)
+                    Text("Replaces current button sets, commands and folder assignments.").font(.caption).foregroundStyle(.secondary)
                 }
-                Button("Apply") {
-                    guard let bulkKey else { return }
-                    for entry in backup.sessions where selected.contains(entry.id) && entry.authentication.supportsKey && bindings[entry.id] == nil { bindings[entry.id] = bulkKey }
-                }.disabled(bulkKey == nil)
+                HStack {
+                    Picker("Key for unmapped sessions", selection: $bulkKey) {
+                        Text("Select a key").tag(nil as UUID?)
+                        ForEach(keys) { Text($0.name).tag(Optional($0.id)) }
+                    }
+                    Button("Apply") {
+                        guard let bulkKey else { return }
+                        for entry in backup.sessions where selected.contains(entry.id) && entry.authentication.supportsKey && bindings[entry.id] == nil { bindings[entry.id] = bulkKey }
+                    }.disabled(bulkKey == nil)
+                }
             }
             List(backup.sessions) { entry in
                 VStack(alignment: .leading, spacing: 4) {
@@ -108,9 +110,9 @@ struct ConfigurationImportView: View {
                         if let note = plan.notes[entry.id] { Text(note).font(.caption).foregroundStyle(.secondary) }
                     }
                 }.padding(.vertical, 3)
-            }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                .persistentScrollIndicators()
-                .frame(height: 300)
+            }
+            .settingsList()
+            .frame(minHeight: 140, idealHeight: SettingsStyle.previewHeight, maxHeight: SettingsStyle.previewHeight)
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {
                 Spacer()
@@ -136,6 +138,6 @@ struct ConfigurationImportView: View {
                     }
                 }.disabled(model.readOnly || selected.count > plan.profiles.count + plan.existingIDs.count || (plan.profiles.isEmpty && backup.folders.isEmpty && !restoreButtonBar && (!restorePasswords || (backup.restoredPasswords.isEmpty && backup.restoredCredentials.isEmpty))))
             }
-        }.padding(22).frame(width: 680)
+        }.padding(SettingsStyle.pageInset).frame(width: 680)
     }
 }

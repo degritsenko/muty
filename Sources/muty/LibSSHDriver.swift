@@ -18,7 +18,8 @@ final class LibSSHDriver: @unchecked Sendable {
     enum Event {
         case ready(cipher: String, mac: String?, kex: String, server: String?, authentication: Authentication)
         case output([UInt8])
-        case metrics(rtt: UInt32, rx: UInt64, tx: UInt64)
+        case traffic(rx: UInt64, tx: UInt64)
+        case roundTrip(Int?)
         case jumpAuthenticated(Bool)
         case ended(String?)
     }
@@ -87,7 +88,7 @@ final class LibSSHDriver: @unchecked Sendable {
                     }
                 }
                 self.jumpReady.signal()
-            case .metrics: self.notify(event)
+            case .traffic: self.notify(event)
             default: break
             }
         }
@@ -435,6 +436,7 @@ final class LibSSHDriver: @unchecked Sendable {
             return String(software.prefix(48))
         }
         try forwards.install(session) { [weak self] in self?.signal() }
+        let isBastion = bridge != nil
         if let bridge {
             guard let channel = ssh_channel_new(session) else { throw failure("Cannot allocate jump channel") }
             do {
@@ -482,7 +484,11 @@ final class LibSSHDriver: @unchecked Sendable {
         }
         var packets: UInt64 = 0
         var lastInbound = SuspendingClock.now
-        var probe = lastInbound.advanced(by: .seconds(30))
+        // The target measures the whole SSH path. The bastion only needs idle keepalives.
+        var probe = isBastion ? lastInbound.advanced(by: .seconds(30)) : lastInbound
+        var validSince = lastInbound
+        var keepaliveConfirmed = false
+        var lastReply: SuspendingClock.Instant?
         var sample = lastInbound
         emit(.ready(cipher: cipher, mac: mac, kex: String(cString: ssh_get_kex_algo(session)), server: server, authentication: authentication))
         while true {
@@ -498,20 +504,43 @@ final class LibSSHDriver: @unchecked Sendable {
             if counter.pointee.in_packets != packets || woke {
                 packets = counter.pointee.in_packets
                 lastInbound = now
-                probe = woke ? now : now.advanced(by: .seconds(30))
-                if woke { sample = now }
+                if isBastion { probe = now.advanced(by: .seconds(30)) }
+                if woke {
+                    sample = now
+                    probe = now
+                    validSince = now
+                    lastReply = nil
+                    if !isBastion { emit(.roundTrip(nil)) }
+                }
             }
-            // Only inbound SSH packets prove liveness. TCP ACKs alone do not.
-            guard now - lastInbound < .seconds(60) else { throw MutyError("SSH keepalive timed out.") }
+            // Some SSH servers silently ignore global requests. Until this peer
+            // has answered one, rely on socket/channel failures, including TCP keepalive.
+            if keepaliveConfirmed && now - lastInbound >= .seconds(60) {
+                throw MutyError("SSH keepalive timed out.")
+            }
             let submitted = lock.withLock { defer { changes.removeAll() }; return changes }
-            if try forwards.control(session, submitted, probe: now >= probe), now >= probe {
-                probe = now.advanced(by: .seconds(10))
+            let due = now >= probe
+            let probing = try forwards.control(session, submitted, probe: due) { start, elapsed in
+                keepaliveConfirmed = true
+                lastInbound = now
+                guard !isBastion, start >= validSince, elapsed < .seconds(15) else { return }
+                let parts = elapsed.components
+                let ms = Int(parts.seconds * 1000 + (parts.attoseconds + 500_000_000_000_000) / 1_000_000_000_000_000)
+                lastReply = now
+                emit(.roundTrip(max(1, ms)))
+            }
+            if probing && due {
+                probe = now.advanced(by: .seconds(isBastion ? 10 : 5))
+            }
+            if let reply = lastReply, now - reply >= .seconds(15) {
+                lastReply = nil
+                emit(.roundTrip(nil))
             }
             if jump == nil && now >= sample {
                 sample = now.advanced(by: .seconds(1))
                 var info = tcp_connection_info()
                 if muty_tcp_info(session, &info) == 0 {
-                    emit(.metrics(rtt: info.tcpi_srtt, rx: info.tcpi_rxbytes, tx: info.tcpi_txbytes))
+                    emit(.traffic(rx: info.tcpi_rxbytes, tx: info.tcpi_txbytes))
                 }
             }
             if !progress { try wait(links.flatMap { $0.descriptors } + forwards.descriptors) }

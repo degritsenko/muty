@@ -18,9 +18,15 @@ Native SSH and SFTP client for macOS. Built with SwiftUI and SwiftTerm, powered 
 
 ## SSH sessions
 
-Use **⌘⇧K** to find a saved session and **⌘⌥←** or **⌘⌥→** to switch between split panes. The terminal, SFTP and tunnels share one connection to the destination. When you use a jump host, the status bar reports TCP latency and traffic between your Mac and the jump host.
+Use **⌘⇧K** to find a saved session and **⌘⌥←** or **⌘⌥→** to switch between split panes. The terminal, SFTP and tunnels share one connection to the destination. The SSH and SFTP status bar shows total traffic and lets you manage tunnels. RTT measures the round trip to the destination over SSH and disappears if no reply is available. With a jump host, RTT covers both hops while traffic counters cover the TCP connection between your Mac and the jump host.
 
 muty supports passwords, private keys, key plus password and a single keyboard-interactive password prompt. SSH agent authentication and multi-prompt challenges are unsupported.
+
+## SSH keys and backups
+
+In **Settings → SSH Keys**, use **Link Key File…** to reference an existing file or **Import Key Copy…** to keep an independent copy. Setting, changing or removing a passphrase rewrites the linked original or the imported copy. Back up the key separately before editing it. **Save Passphrase…** and **Forget Passphrase…** only affect the local vault.
+
+**Back Up** enables encryption by default. Keep the backup password separately. Backups exclude private key files.
 
 ## SFTP browser
 
@@ -30,6 +36,7 @@ Enable SFTP in an SSH session to open the two-pane SFTP browser. It shares the t
 
 Two-pane local file manager with copy/move, built-in editing, and access to cloud folders and mounted SMB shares. Open with **⌘⇧L** or **New Files Tab**. Local bookmarks are shared with SFTP's Local pane; saved Files profiles support starting folders and autostart.
 
+In both Files and SFTP, click a folder in the path bar to navigate, press **⌘⇧G** to type a path or **F2** to rename an item. Each pane shows the size of selected files and free space when available. Remote free space requires the `statvfs@openssh.com` extension.
 
 ## Host keys
 

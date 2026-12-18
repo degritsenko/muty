@@ -135,6 +135,7 @@ final class SFTPClient: @unchecked Sendable {
     private var closed = false
     private var busy = false
     private var generation = UUID()
+    private var supportsStatVFS = false
     private var posixRename = false
     private var copyData = false
     private var pendingCleanup: [(String, Bool)] = []
@@ -322,6 +323,7 @@ final class SFTPClient: @unchecked Sendable {
         guard try response.byte() == 2, try response.u32() == 3 else { throw MutyError("This server does not support SFTP v3.") }
         while response.remaining > 0 {
             let name = try response.text(), version = try response.string()
+            if name == "statvfs@openssh.com" && version == Data("2".utf8) { supportsStatVFS = true }
             if name == "posix-rename@openssh.com" && version == Data("1".utf8) { posixRename = true }
             if name == "copy-data" && version == Data("1".utf8) { copyData = true }
         }
@@ -386,7 +388,7 @@ final class SFTPClient: @unchecked Sendable {
     private func disconnectProcess() {
         lock.lock(); let process = self.process; self.process = nil; stream?.cancel(); stream = nil; lock.unlock()
         if let process, process.isRunning { process.terminate() }
-        try? input?.close(); try? output?.close(); input = nil; output = nil; initiated = false; posixRename = false; copyData = false
+        try? input?.close(); try? output?.close(); input = nil; output = nil; initiated = false; supportsStatVFS = false; posixRename = false; copyData = false
         if let process {
             if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
             // Foundation reaps via terminationHandler. waitUntilExit on this
@@ -551,6 +553,40 @@ final class SFTPClient: @unchecked Sendable {
             throw MutyError("This directory contains filenames that are not valid UTF-8.")
         }
         return listing.files
+    }
+
+    typealias BrowserListing = (files: [BrowserFile], skipped: Int, available: UInt64?)
+
+    func directoryListing(_ path: String) throws -> BrowserListing {
+        let listing = try listForBrowser(path)
+        let available = localFilesystem ? Self.localAvailableBytes(path) : try remoteAvailableBytes(path)
+        return (listing.files, listing.skipped, available)
+    }
+
+    static func localAvailableBytes(_ path: String) -> UInt64? {
+        var info = statfs()
+        guard statfs(path, &info) == 0, info.f_bsize > 0 else { return nil }
+        let bytes = UInt64(info.f_bavail).multipliedReportingOverflow(by: UInt64(info.f_bsize))
+        return bytes.overflow ? nil : bytes.partialValue
+    }
+
+    private func remoteAvailableBytes(_ path: String) throws -> UInt64? {
+        guard supportsStatVFS else { return nil }
+        do {
+            let (kind, reply) = try request(200) { $0.string("statvfs@openssh.com"); $0.string(path) }
+            guard kind == 201, reply.remaining == 11 * 8 else { return nil }
+            var fields = reply
+            _ = try fields.u64() // f_bsize
+            let fragmentSize = try fields.u64()
+            _ = try fields.u64() // f_blocks
+            _ = try fields.u64() // f_bfree includes reserved blocks
+            let available = try fields.u64()
+            let bytes = available.multipliedReportingOverflow(by: fragmentSize)
+            return fragmentSize == 0 || bytes.overflow ? nil : bytes.partialValue
+        } catch let status as SFTPStatus {
+            if status.code == 8 { supportsStatVFS = false }
+            return nil
+        }
     }
 
     func listForBrowser(_ path: String, includeDotEntries: Bool = false, waitForClose: Bool = true) throws -> (files: [BrowserFile], skipped: Int) {

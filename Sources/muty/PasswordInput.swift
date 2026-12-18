@@ -45,6 +45,8 @@ final class PasswordInput: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    var isEditing: Bool { (showing ? visible : secure).currentEditor() != nil }
+
     override var acceptsFirstResponder: Bool { true }
     override func becomeFirstResponder() -> Bool {
         window?.makeFirstResponder(showing ? visible : secure) ?? false

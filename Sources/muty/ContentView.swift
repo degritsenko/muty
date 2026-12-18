@@ -3,6 +3,7 @@ import AppKit
 
 struct ContentView: View {
     @Bindable var model: AppModel
+    let showingSettings: Bool
     @ViewState private var search = ""
     @ViewState private var sessionManagerVisible = UserDefaults.standard.bool(forKey: "sessionManagerPinned")
     @AppStorage("sessionManagerPinned") private var sessionManagerPinned = false
@@ -120,7 +121,9 @@ struct ContentView: View {
                 else if let profile = model.profiles.first(where: { $0.id == row.profileID }) { model.selectedFolder = profile.folder }
             }
         }
-        .overlay(alignment: .bottom) { OperationStatusView(model: model) }
+        .overlay(alignment: .bottom) {
+            if !showingSettings { OperationStatusView(model: model) }
+        }
         .frame(minWidth: 850, minHeight: 540)
         .toolbar {
             if #available(macOS 26.0, *) {
@@ -270,16 +273,15 @@ struct ContentView: View {
     private var sessionManager: some View {
             let matches = search.isEmpty ? [] : SavedSessionSearch.matches(model.profiles, query: search)
             return VStack(spacing: 0) {
-                HStack {
-                    Text("Session Manager").font(.system(size: 12, weight: .semibold))
+                HStack(spacing: 2) {
+                    Text("Session Manager").panelTitle()
                     Spacer()
                     Button {
                         sessionManagerPinned.toggle()
                         if !sessionManagerPinned { sessionManagerVisible = false }
                     } label: {
                         Image(systemName: sessionManagerPinned ? "pin.fill" : "pin")
-                            .foregroundStyle(sessionManagerPinned ? Color.accentColor : Color.secondary)
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(PanelIconStyle(active: sessionManagerPinned))
                         .help(sessionManagerPinned ? "Unpin Session Manager" : "Keep Session Manager open")
                         .accessibilityLabel(sessionManagerPinned ? "Unpin Session Manager" : "Pin Session Manager")
                     Menu {
@@ -292,12 +294,12 @@ struct ContentView: View {
                             }
                         }
                     } label: { Image(systemName: "textformat.size") }
-                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .panelIconMenu()
                         .accessibilityLabel("Text Size").help("Session Manager Text Size")
                     Button { sessionManagerVisible = false } label: {
                         Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
-                    }.buttonStyle(.plain).help("Close Session Manager")
-                }.padding(.horizontal, 8).padding(.vertical, 6)
+                    }.buttonStyle(PanelIconStyle()).help("Close Session Manager")
+                }.padding(.leading, 10).padding(.trailing, 6).frame(height: 32)
                 Divider()
                 managerToolbar
                 SettingsSearchField(placeholder: "Search sessions", text: $search,
@@ -676,20 +678,18 @@ struct SessionTab: View {
             }
             if connection.profile.connectionType != .files {
                 Button("Duplicate Tab") { model.duplicateTab(connection) }
+            }
+            if !connection.temporary {
                 let savedProfile = model.profiles.first { $0.id == connection.profile.id }
-                if !connection.temporary || connection.profile.connectionType != .files {
-                    Button(connection.temporary ? "Temporary Tab Settings…" : "Saved Session Settings…") {
-                        if connection.temporary { model.editingTab = connection.id }
-                        else if let savedProfile { model.editing = ProfileDraft(savedProfile) }
-                    }.disabled(!connection.temporary && savedProfile == nil)
+                Button("Saved Session Settings…") {
+                    if let savedProfile { model.editing = ProfileDraft(savedProfile) }
+                }.disabled(savedProfile == nil)
+                if connection.profile.connectionType != .files, let savedProfile {
+                    SessionPasswordAction(profile: savedProfile, model: model)
                 }
-                if connection.profile.connectionType != .files {
-                    if connection.temporary {
-                        Button("Save as Session…") { model.saveTemporaryProfile(connection) }
-                    } else if let savedProfile {
-                        SessionPasswordAction(profile: savedProfile, model: model)
-                    }
-                }
+            } else if connection.profile.connectionType != .files {
+                Button("Temporary Tab Settings…") { model.editingTab = connection.id }
+                Button("Save as Session…") { model.saveTemporaryProfile(connection) }
             }
             Divider()
             Button("Close Tab") { model.close(connection) }
@@ -765,13 +765,6 @@ private struct SessionPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let tunnels = connection.activeTunnels, tunnels.entries.contains(where: { $0.active }) {
-                HStack {
-                    Button("Tunnels (\(tunnels.entries.filter { $0.active }.count)/\(tunnels.entries.count) listening)…") { tunnelsVisible = true }
-                    Spacer()
-                }.font(.caption).padding(.horizontal, 8).frame(height: 26)
-            }
-
             if connection.profile.tunnelOnly && !connection.transportReady {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Tunnel only · " + connection.status, systemImage: "network")
@@ -820,11 +813,11 @@ private struct SessionPane: View {
                     }
                 }
             }
-            if showStatusBar && !connection.showingSFTP && connection.profile.connectionType != .files &&
+            if showStatusBar && connection.profile.connectionType != .files &&
                 (model.splitMode != "none" || connection.profile.connectionType.usesSSH || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
                 VStack(spacing: 0) {
                     Divider()
-                    ConnectionStatusBar(connection: connection, visible: paneVisible)
+                    ConnectionStatusBar(connection: connection, visible: paneVisible) { tunnelsVisible = true }
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .layoutPriority(1)

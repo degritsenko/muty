@@ -124,8 +124,8 @@ struct CredentialsSettingsView: View {
                             }
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Divider().padding(.horizontal, 14)
-                    VStack(alignment: .leading, spacing: 16) {
+                    Spacer().frame(width: SettingsStyle.sectionSpacing)
+                    VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
                         if let selection {
                             Label(selection.shared ? "Shared Credential" : "Session Password",
                                   systemImage: selection.shared ? "person.2" : "terminal")
@@ -150,11 +150,10 @@ struct CredentialsSettingsView: View {
                                     Button("Edit…") { action { editing = try vault.credential(selection.id) } }
                                     Button("Delete…") { model.deleteSharedCredential(selection.id) }
                                 }.disabled(model.readOnly)
-                            } else {
-                                Button("Session Settings…") {
-                                    if let profile = model.profiles.first(where: { $0.id == selection.id }) {
-                                        editingSession = ProfileDraft(profile)
-                                    }
+                            } else if let profile = model.profiles.first(where: { $0.id == selection.id }) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ChangeSessionPasswordButton(model: model, profile: profile)
+                                    Button("Session Settings…") { editingSession = ProfileDraft(profile) }
                                 }.disabled(model.readOnly)
                             }
                         } else {
@@ -167,7 +166,8 @@ struct CredentialsSettingsView: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    .frame(width: 250, alignment: .topLeading)
+                    .settingsGroup()
+                    .frame(width: 270, alignment: .topLeading)
                 }.frame(maxHeight: .infinity)
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
@@ -193,12 +193,14 @@ private struct CredentialEditor: View {
         self.model = model; _value = State(initialValue: credential); _confirmation = State(initialValue: credential.password)
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Shared Credential").font(.title2)
-            TextField("Name", text: $value.title)
-            TextField("Username", text: $value.username)
-            RevealablePasswordField("Password", text: $value.password)
-            RevealablePasswordField("Confirm password", text: $confirmation)
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Shared Credential")
+            SettingsSection {
+                TextField("Name", text: $value.title)
+                TextField("Username", text: $value.username)
+                RevealablePasswordField("Password", text: $value.password)
+                RevealablePasswordField("Confirm password", text: $confirmation)
+            }
             Text("Changes apply to all linked sessions on their next connection.").font(.caption).foregroundStyle(.secondary)
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
@@ -207,8 +209,24 @@ private struct CredentialEditor: View {
                     do { try model.saveSharedCredential(value); dismiss() } catch { self.error = error.localizedDescription }
                 }.keyboardShortcut(.defaultAction).disabled(value.password.isEmpty || value.password != confirmation)
             }
-        }.padding(22).frame(width: 440)
+        }.padding(SettingsStyle.pageInset).frame(width: 440)
         .onDisappear { value.password = ""; confirmation = "" }
+    }
+}
+
+struct ChangeSessionPasswordButton: View {
+    let model: AppModel
+    let profile: SessionProfile
+
+    var body: some View {
+        Button("Change Password…") {
+            let panel = SessionPasswordPanel(profile: profile) { password in
+                try model.replaceSavedPassword(for: profile, with: password)
+            }
+            panel.run()
+        }
+        .disabled(model.readOnly || !profile.savePassword || profile.credentialID != nil ||
+                  !profile.connectionType.usesSSH || !profile.authentication.supportsPassword)
     }
 }
 

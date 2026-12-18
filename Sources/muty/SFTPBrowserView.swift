@@ -149,8 +149,7 @@ private struct SFTPBookmarksMenu: View {
             }
         }
         .labelStyle(.iconOnly)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .panelIconMenu()
         .help("Bookmarks")
         .accessibilityLabel("Bookmarks")
         .disabled(browser.busy || browser.disconnected || (remote ? browser.remotePath : browser.localPath).isEmpty)
@@ -166,9 +165,153 @@ private struct ShowTransfersButton: View {
             Button(action: show) {
                 Label("Show Transfers", systemImage: "list.bullet")
             }
-            .labelStyle(.iconOnly)
+            .labelStyle(.iconOnly).buttonStyle(PanelIconStyle())
             .help("Show transfers")
         }
+    }
+}
+
+private struct DirectoryPathField: View {
+    let directory: String
+    let label: String
+    let active: Bool
+    let request: UUID
+    let activate: () -> Void
+    let navigate: (String) -> Void
+    let restoreFocus: () -> Void
+
+    @ViewState private var draft = ""
+    @ViewState private var editing = false
+    @FocusState private var focused: Bool
+    @Environment(\.isEnabled) private var enabled
+
+    private struct Segment: Identifiable {
+        let id: Int
+        let name: String
+        let path: String
+    }
+
+    private var segments: [Segment] {
+        // Keep remote paths lexical. Never resolve them against the local filesystem.
+        var result: [Segment] = []
+        if directory.hasPrefix("/") { result.append(Segment(id: 0, name: "/", path: "/")) }
+        for part in directory.split(separator: "/") {
+            result.append(Segment(id: result.count, name: String(part),
+                                  path: String(directory[..<part.endIndex])))
+        }
+        return result
+    }
+
+    private func edit() {
+        guard enabled else { return }
+        activate()
+        draft = directory
+        editing = true
+    }
+
+    private func visit(_ path: String) {
+        activate()
+        editing = false
+        if path.utf8.elementsEqual(directory.utf8) { restoreFocus() }
+        else { navigate(path) }
+    }
+
+    private func segment(_ item: Segment) -> some View {
+        Button { visit(item.path) } label: {
+            Text(verbatim: item.name).lineLimit(1).truncationMode(.middle)
+                .padding(.horizontal, 2).frame(minHeight: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("Copy Path") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(item.path, forType: .string)
+            }
+        }
+    }
+
+    private var separator: some View {
+        Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+            .foregroundStyle(.secondary).accessibilityHidden(true)
+    }
+
+    private func trail(_ items: [Segment], head: Int, tail: Int) -> some View {
+        HStack(spacing: 2) {
+            ForEach(items.prefix(head)) { item in
+                segment(item)
+                separator
+            }
+            if head + tail < items.count {
+                Menu {
+                    ForEach(items.dropFirst(head).dropLast(tail)) { item in
+                        Button { visit(item.path) } label: { Text(verbatim: item.name) }
+                    }
+                } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("Hidden directories")
+                separator
+            }
+            ForEach(items.suffix(tail)) { item in
+                if item.id != items.count - tail { separator }
+                segment(item)
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if editing {
+                TextField(label, text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focused)
+                    .onAppear { focused = true }
+                    .onSubmit { visit(draft) }
+                    .onExitCommand { editing = false; restoreFocus() }
+                    .onChange(of: focused) { _, value in if !value { editing = false } }
+            } else {
+                let items = segments
+                HStack(spacing: 0) {
+                    ViewThatFits(in: .horizontal) {
+                        trail(items, head: 0, tail: items.count).fixedSize()
+                        if items.count > 5 {
+                            trail(items, head: 2, tail: 2).fixedSize()
+                        }
+                        if items.count > 2 {
+                            trail(items, head: 1, tail: 1).fixedSize()
+                        }
+                        trail(items, head: 0, tail: min(1, items.count))
+                    }
+                    Spacer(minLength: 14)
+                }
+                .padding(.horizontal, 5)
+                .frame(height: 22)
+                .background {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                        .contentShape(Rectangle())
+                        .onTapGesture { edit() }
+                }
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.separator).allowsHitTesting(false))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(label)
+                .accessibilityAction(named: "Edit Path") { edit() }
+            }
+        }
+        .frame(minWidth: 60, maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+        .onChange(of: request) { _, _ in if active && !editing { edit() } }
+        .onChange(of: active) { _, value in if !value { editing = false } }
+        .onChange(of: directory) { _, _ in editing = false }
+    }
+}
+
+private struct RenameFileKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
+extension FocusedValues {
+    var renameBrowserItem: (() -> Void)? {
+        get { self[RenameFileKey.self] }
+        set { self[RenameFileKey.self] = newValue }
     }
 }
 
@@ -178,7 +321,6 @@ private struct SFTPFilePane: View {
     let remote: Bool
     let title: String
     let visible: Bool
-    @ViewState private var path = ""
     @ViewState private var isSMBVolume = false
     @ViewState private var propertiesFile: BrowserFile?
     @ViewState private var propertiesAttributes: SFTPAttributes?
@@ -244,6 +386,39 @@ private struct SFTPFilePane: View {
         let missingRename = renaming.flatMap { original in files.contains(where: { $0.id == original.id }) ? nil : original }
         return [parentEntry, draft, missingRename].compactMap { $0 } + files
     }
+    private var paneFooter: some View {
+        let ids = selection.wrappedValue
+        var count = 0
+        var total: UInt64? = nil
+        var incomplete = false
+        if !ids.isEmpty {
+            for file in files where ids.contains(file.id) && file.id != creationID {
+                count += 1
+                guard !file.isDirectory, !file.isSymlink else { continue }
+                guard let size = file.size else { incomplete = true; continue }
+                let sum = (total ?? 0).addingReportingOverflow(size)
+                if sum.overflow { incomplete = true }
+                total = sum.partialValue
+            }
+        }
+        var summary = "\(count) selected"
+        if let total, !incomplete {
+            summary += " · " + (total == 0 ? "0 B" : SFTPBrowserView.bytes(total))
+        }
+        let available = remote ? (browser.disconnected ? nil : browser.remoteAvailableBytes) : browser.localAvailableBytes
+        return HStack(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                Text("\(files.count) of \(visibleFileCount) · \(summary)").fixedSize()
+                Text(summary)
+            }
+            Spacer(minLength: 0)
+            if let available {
+                Text("\(available == 0 ? "0 B" : SFTPBrowserView.bytes(available)) free").fixedSize()
+            }
+        }
+        .font(.system(size: 10)).foregroundStyle(.primary).lineLimit(1)
+    }
+
     private var selectedFiles: Set<String> { selection.wrappedValue.intersection(Set(files.map(\.id))).subtracting(creationID.map { [$0] } ?? []) }
     private var canCopyToOtherPane: Bool {
         creationID == nil && !browser.busy && !browser.removing && !browser.disconnected && !browser.remotePath.isEmpty && !selectedFiles.isEmpty
@@ -257,35 +432,59 @@ private struct SFTPFilePane: View {
     private var navigationUnavailable: Bool { !browser.canBrowse || (!remote && browser.loadingLocal) || (remote && (browser.disconnected || browser.remotePath.isEmpty)) }
 
     private var propertiesSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Properties").font(.title2)
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Properties")
             if let file = propertiesFile, let attributes = propertiesAttributes {
-                Form {
-                    Section("General") {
-                        LabeledContent("Name", value: file.name)
-                        LabeledContent("Location", value: (file.path as NSString).deletingLastPathComponent)
-                        LabeledContent("Type", value: file.isDirectory ? "Folder" : "File")
-                        LabeledContent("Size", value: attributes.size.map { SFTPBrowserView.bytes($0) } ?? "Unavailable")
-                        LabeledContent("Modified", value: attributes.modified?.formatted(date: .long, time: .standard) ?? "Unavailable")
-                        LabeledContent("Owner", value: file.ownerName ?? attributes.owner.map(String.init) ?? "Unavailable")
-                        LabeledContent("Group", value: file.groupName ?? attributes.group.map(String.init) ?? "Unavailable")
-                    }
-                    Section("Attributes") {
-                        TextField("Octal mode", text: $permissions).fontDesign(.monospaced)
-                            .onChange(of: permissions) { _, value in updatePermissionToggles(value) }
-                        if attributes.permissions == nil { Text("Permissions unavailable; enter an octal mode to edit.").foregroundStyle(.secondary) }
-                        LabeledContent("Special bits") {
-                            Toggle("Set UID", isOn: $setUID).onChange(of: setUID) { _, _ in updateOctal() }
-                            Toggle("Set GID", isOn: $setGID).onChange(of: setGID) { _, _ in updateOctal() }
-                            Toggle("Sticky", isOn: $sticky).onChange(of: sticky) { _, _ in updateOctal() }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+                        Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 6) {
+                            propertyRow("Name", file.name)
+                            propertyRow("Location", (file.path as NSString).deletingLastPathComponent)
+                            propertyRow("Type", file.isDirectory ? "Folder" : "File")
+                            propertyRow("Size", attributes.size.map { SFTPBrowserView.bytes($0) } ?? "Unavailable")
+                            propertyRow("Modified", attributes.modified?.formatted(date: .long, time: .standard) ?? "Unavailable")
+                            propertyRow("Owner", file.ownerName ?? attributes.owner.map(String.init) ?? "Unavailable")
+                            propertyRow("Group", file.groupName ?? attributes.group.map(String.init) ?? "Unavailable")
                         }
-                        permissionRow("Owner", read: $ownerRead, write: $ownerWrite, execute: $ownerExecute)
-                        permissionRow("Group", read: $groupRead, write: $groupWrite, execute: $groupExecute)
-                        permissionRow("Other", read: $otherRead, write: $otherWrite, execute: $otherExecute)
-                    }
-                }.formStyle(.grouped).disabled(browser.busy || browser.disconnected)
-                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                    .persistentScrollIndicators()
+                        .settingsGroup()
+
+                        Text("Permissions").font(.headline)
+                        SettingsSection {
+                            Grid(horizontalSpacing: 12, verticalSpacing: 7) {
+                                GridRow {
+                                    propertyLabel("")
+                                    ForEach(["Read", "Write", "Execute"], id: \.self) { title in
+                                        Text(title).font(.caption).foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                }
+                                permissionRow("Owner", read: $ownerRead, write: $ownerWrite, execute: $ownerExecute)
+                                permissionRow("Group", read: $groupRead, write: $groupWrite, execute: $groupExecute)
+                                permissionRow("Other", read: $otherRead, write: $otherWrite, execute: $otherExecute)
+                            }
+                            Divider()
+                            HStack(spacing: 12) {
+                                propertyLabel("Octal mode")
+                                TextField("Octal mode", text: $permissions)
+                                    .labelsHidden().fontDesign(.monospaced).frame(width: 68)
+                                    .onChange(of: permissions) { _, value in updatePermissionToggles(value) }
+                            }
+                            if attributes.permissions == nil {
+                                Text("Permissions unavailable; enter an octal mode to edit.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 12) {
+                                propertyLabel("Special bits")
+                                Toggle("Set UID", isOn: $setUID).onChange(of: setUID) { _, _ in updateOctal() }
+                                Toggle("Set GID", isOn: $setGID).onChange(of: setGID) { _, _ in updateOctal() }
+                                Toggle("Sticky", isOn: $sticky).onChange(of: sticky) { _, _ in updateOctal() }
+                            }
+                        }
+                    }.padding(4)
+                }
+                .disabled(browser.busy || browser.disconnected)
+                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                .toggleStyle(.checkbox)
                 if !browser.localOnly {
                     Text("Owner and group are read-only on this SFTP connection.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -299,15 +498,29 @@ private struct SFTPFilePane: View {
                     }.disabled(browser.busy || browser.disconnected || UInt32(permissions, radix: 8).map { $0 <= 0o7777 } != true)
                 }
             }
-        }.padding(20).frame(width: 520, height: 650)
+        }.padding(SettingsStyle.pageInset).frame(width: 480, height: browser.localOnly ? 530 : 556)
+    }
+
+    private func propertyLabel(_ title: String) -> some View {
+        Text(title).foregroundStyle(.secondary).frame(width: 86, alignment: .leading)
+    }
+
+    private func propertyRow(_ title: String, _ value: String) -> some View {
+        GridRow {
+            propertyLabel(title)
+            Text(verbatim: value).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     private func permissionRow(_ title: String, read: Binding<Bool>, write: Binding<Bool>, execute: Binding<Bool>) -> some View {
-        LabeledContent(title) {
-            Toggle("Read", isOn: read).onChange(of: read.wrappedValue) { _, _ in updateOctal() }
-            Toggle("Write", isOn: write).onChange(of: write.wrappedValue) { _, _ in updateOctal() }
-            Toggle("Execute", isOn: execute).onChange(of: execute.wrappedValue) { _, _ in updateOctal() }
+        GridRow {
+            propertyLabel(title)
+            Toggle("\(title) Read", isOn: read).onChange(of: read.wrappedValue) { _, _ in updateOctal() }
+            Toggle("\(title) Write", isOn: write).onChange(of: write.wrappedValue) { _, _ in updateOctal() }
+            Toggle("\(title) Execute", isOn: execute).onChange(of: execute.wrappedValue) { _, _ in updateOctal() }
         }
+        .labelsHidden()
     }
 
     private func applyPermissionBits(_ mode: UInt32) {
@@ -335,9 +548,9 @@ private struct SFTPFilePane: View {
     private var fileActions: some View {
         HStack(spacing: 6) {
             Button { newItem(file: true) } label: { Label("New file", systemImage: "doc.badge.plus") }
-                .labelStyle(.iconOnly).help("New file").disabled(unavailable || !browser.canBrowse)
+                .labelStyle(.iconOnly).buttonStyle(PanelIconStyle()).help("New file").disabled(unavailable || !browser.canBrowse)
             Button { newItem(file: false) } label: { Label("New folder", systemImage: "folder.badge.plus") }
-                .labelStyle(.iconOnly).help("New folder").disabled(unavailable || !browser.canBrowse)
+                .labelStyle(.iconOnly).buttonStyle(PanelIconStyle()).help("New folder").disabled(unavailable || !browser.canBrowse)
             Divider().frame(height: 16)
             Button("Copy", systemImage: remote ? "arrow.left" : "arrow.right") {
                 transfer(selection.wrappedValue)
@@ -349,7 +562,7 @@ private struct SFTPFilePane: View {
             }
             .help("Move selected items to the other pane (F6, or Fn+F6)")
             .disabled(!canMoveToOtherPane)
-            navigationButton("line.3.horizontal.decrease.circle", "Filter names (⌘F)") {
+            navigationButton("line.3.horizontal.decrease.circle", "Filter names (⌘F)", active: filterVisible) {
                 if filterVisible { closeFilter() } else { openFilter() }
             }
             if browser.bookmarkDestination(remote: remote) != nil {
@@ -364,7 +577,7 @@ private struct SFTPFilePane: View {
                 Button { browser.showHidden.toggle() } label: {
                     Label("Hidden files", systemImage: browser.showHidden ? "eye" : "eye.slash")
                 }
-                .labelStyle(.iconOnly)
+                .labelStyle(.iconOnly).buttonStyle(PanelIconStyle(active: browser.showHidden))
                 .help(browser.showHidden ? "Hide hidden files" : "Show hidden files")
                 .accessibilityLabel(browser.showHidden ? "Hide hidden files" : "Show hidden files")
             }
@@ -386,13 +599,11 @@ private struct SFTPFilePane: View {
         focusRequest = UUID()
     }
 
-    private func navigationButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+    private func navigationButton(_ icon: String, _ title: String, active: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .frame(width: 26, height: 22)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(NavigationIconStyle())
+        .buttonStyle(PanelIconStyle(active: active))
         .help(title)
         .accessibilityLabel(title)
     }
@@ -403,8 +614,7 @@ private struct SFTPFilePane: View {
                 .fill(browser.activePaneRemote == remote ? Color.accentColor : Color.clear)
                 .frame(width: 3, height: 18)
                 .accessibilityHidden(true)
-            Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                .truncationMode(.middle)
+            Text(title).panelTitle()
                 .foregroundStyle(browser.activePaneRemote == remote ? Color.accentColor : Color.primary)
                 .help(title)
         }
@@ -486,10 +696,19 @@ private struct SFTPFilePane: View {
                 if browser.localOnly {
                     locationsMenu
                 }
-                TextField(browser.localOnly ? (remote ? "Right path" : "Left path") : (remote ? "Remote path" : "Local path"), text: $path)
-                    .textFieldStyle(.roundedBorder).onSubmit { navigate(path) }
-                    .frame(minWidth: 60, maxWidth: .infinity, minHeight: 24, maxHeight: 24)
-                    .accessibilityLabel(browser.localOnly ? (remote ? "Right directory" : "Left directory") : (remote ? "Remote directory" : "Local directory"))
+                DirectoryPathField(
+                    directory: directory,
+                    label: browser.localOnly ? (remote ? "Right directory" : "Left directory") : (remote ? "Remote directory" : "Local directory"),
+                    active: visible && browser.activePaneRemote == remote && creationID == nil,
+                    request: browser.pathFocusRequest,
+                    activate: {
+                        browser.activePaneRemote = remote
+                        directoryFocusRequest = nil
+                        filterFocused = false
+                    },
+                    navigate: navigate,
+                    restoreFocus: { focusRequest = UUID() }
+                )
                 Menu {
                     ForEach(browser.directoryHistory(remote: remote), id: \.position) { item in
                         Button(item.path) { browser.navigateHistory(remote: remote, position: item.position) }
@@ -639,13 +858,13 @@ private struct SFTPFilePane: View {
                 browser.switchActivePane()
                 return .handled
             }
+            .focusedValue(\.renameBrowserItem, renameAction)
             .onKeyPress(phases: .down, action: handleTableKey)
             if let creationError {
                 Text(creationError).font(.caption).foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text("\(files.count) of \(visibleFileCount) · \(selectedFiles.count) selected").font(.system(size: 10)).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            paneFooter
         }
         .padding(8).frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
         .simultaneousGesture(TapGesture().onEnded { browser.activePaneRemote = remote })
@@ -702,13 +921,11 @@ private struct SFTPFilePane: View {
         .onChange(of: browser.showHidden) { _, _ in updateFiles(remote ? browser.remoteFiles : browser.localFiles) }
         .onChange(of: sortOrder) { _, _ in updateFiles(remote ? browser.remoteFiles : browser.localFiles) }
         .onAppear {
-            path = directory
             guard visible, browser.activePaneRemote == remote else { return }
             directoryFocusRequest = directory
             DispatchQueue.main.async { restoreDirectoryFocus() }
         }
         .onChange(of: directory) { _, value in
-            path = value
             clearCreation()
             revealedCreatedPath = nil
             guard visible, browser.activePaneRemote == remote, !filterFocused else { return }
@@ -903,6 +1120,14 @@ private struct SFTPFilePane: View {
         focusTarget = creationID
         focusRequest = UUID()
     }
+    private var renameAction: (() -> Void)? {
+        guard visible, browser.activePaneRemote == remote, !filterFocused,
+              creationID == nil, !creating, !unavailable, !browser.removing,
+              selection.wrappedValue.count == 1, let id = selection.wrappedValue.first,
+              let file = files.first(where: { $0.id == id }) else { return nil }
+        return { beginRename(file) }
+    }
+
     private func beginRename(_ file: BrowserFile) {
         guard !unavailable, !creating else { return }
         clearCreation()
@@ -988,6 +1213,10 @@ private struct SFTPFilePane: View {
         guard visible, !filterFocused, creationID == nil else { return .ignored }
         let modifiers = press.modifiers.intersection([.command, .control, .option, .shift])
         if modifiers.isEmpty, browser.activePaneRemote == remote {
+            if press.key == KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)) {
+                renameAction?()
+                return .handled
+            }
             if press.key == KeyEquivalent(Character(UnicodeScalar(NSF5FunctionKey)!)) {
                 if canCopyToOtherPane { transfer(selectedFiles) }
                 return .handled
@@ -1443,22 +1672,5 @@ private struct TruncatedFileName: NSViewRepresentable {
             let naturalWidth = (stringValue as NSString).size(withAttributes: [.font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)]).width
             toolTip = naturalWidth > max(0, bounds.width - 4) ? stringValue : nil
         }
-    }
-}
-
-private struct NavigationIconStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-    @ViewState private var hovered = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundStyle(Color.primary.opacity(enabled ? 1 : 0.35))
-            .background {
-                if enabled && (hovered || configuration.isPressed) {
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color.primary.opacity(configuration.isPressed ? 0.16 : 0.09))
-                }
-            }
-            .onHover { hovered = $0 }
     }
 }

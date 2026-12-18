@@ -20,7 +20,7 @@ final class NativeForwards {
     private let callbacks = UnsafeMutablePointer<ssh_callbacks_struct>.allocate(capacity: 1)
     private var x11: NativeX11?
     private var signal: @Sendable () -> Void = {}
-    private var probing = false
+    private var probeStarted: SuspendingClock.Instant?
     private var changes: [Change] = []
     private var current: Change?
     private let limit = 64
@@ -78,39 +78,64 @@ final class NativeForwards {
     }
 
     // Only one SSH global request can be outstanding, including keepalives.
-    func control(_ session: ssh_session, _ submitted: [Change], probe: Bool) throws -> Bool {
-        changes += submitted
-        if probing || (probe && current == nil && changes.isEmpty) {
-            probing = muty_probe(session) == SSH_AGAIN
+    func control(_ session: ssh_session, _ submitted: [Change], probe: Bool,
+                 onReply: (SuspendingClock.Instant, Duration) -> Void) throws -> Bool {
+        // Local and SOCKS listeners never use the SSH global request slot.
+        for change in submitted {
+            if change.rule.kind == .remote {
+                changes.append(change)
+                continue
+            }
+            if let handle = change.listener {
+                listeners[change.rule.id] = (change.rule, handle)
+            } else {
+                listeners.removeValue(forKey: change.rule.id)
+            }
+            change.result.resume()
+        }
+        if probeStarted != nil || (probe && current == nil && changes.isEmpty) {
+            let start = probeStarted ?? .now
+            let rc = muty_probe(session)
+            if rc == SSH_AGAIN {
+                probeStarted = start
+                // Never reuse a pending request: a late reply could be mistaken
+                // for confirmation of a remote listener.
+                if start.duration(to: .now) >= .seconds(5), !changes.isEmpty {
+                    for change in changes {
+                        change.result.resume(throwing: MutyError("Remote forwarding unavailable: the server has not answered the SSH keepalive."))
+                    }
+                    changes.removeAll()
+                }
+            } else {
+                probeStarted = nil
+                // OpenSSH normally replies SSH_MSG_REQUEST_FAILURE to keepalive.
+                if rc == SSH_OK || ssh_get_error_code(UnsafeMutableRawPointer(session)) == SSH_REQUEST_DENIED.rawValue {
+                    onReply(start, start.duration(to: .now))
+                }
+            }
             return true
         }
         if current == nil && !changes.isEmpty { current = changes.removeFirst() }
         guard let change = current else { return false }
         let rule = change.rule
         guard SuspendingClock.now < change.deadline else { throw MutyError("SSH tunnel control timed out.") }
-        if rule.kind == .remote {
-            // The server reports the accepted address, which can differ from
-            // the requested bind address. Never guess between same-port rules.
-            if change.start && remote[rule.listenPort] != nil {
-                change.result.resume(throwing: MutyError("Use a distinct port for each remote listener."))
-                current = nil
-                return false
-            }
-            let rc = change.start
-                ? ssh_channel_listen_forward(session, rule.bindAddress, Int32(rule.listenPort), nil)
-                : ssh_channel_cancel_forward(session, rule.bindAddress, Int32(rule.listenPort))
-            if rc == SSH_AGAIN { return false }
-            if rc != SSH_OK {
-                change.result.resume(throwing: MutyError("SSH server rejected the tunnel request."))
-                current = nil
-                return false
-            }
-            remote[rule.listenPort] = change.start ? rule : nil
-        } else if let handle = change.listener {
-            listeners[rule.id] = (rule, handle)
-        } else {
-            listeners.removeValue(forKey: rule.id)
+        // The server reports the accepted address, which can differ from
+        // the requested bind address. Never guess between same-port rules.
+        if change.start && remote[rule.listenPort] != nil {
+            change.result.resume(throwing: MutyError("Use a distinct port for each remote listener."))
+            current = nil
+            return false
         }
+        let rc = change.start
+            ? ssh_channel_listen_forward(session, rule.bindAddress, Int32(rule.listenPort), nil)
+            : ssh_channel_cancel_forward(session, rule.bindAddress, Int32(rule.listenPort))
+        if rc == SSH_AGAIN { return false }
+        if rc != SSH_OK {
+            change.result.resume(throwing: MutyError("SSH server rejected the tunnel request."))
+            current = nil
+            return false
+        }
+        remote[rule.listenPort] = change.start ? rule : nil
         current = nil
         change.result.resume()
         return false

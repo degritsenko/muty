@@ -89,18 +89,25 @@ struct ForwardingSettingsView: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Port Forwarding").font(.headline)
             HStack(alignment: .top, spacing: 16) {
                 VStack(spacing: 6) {
                     List(selection: $selected) {
                         ForEach(profile.forwards) { rule in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(rule.name?.isEmpty == false ? rule.name! : rule.kind.title).lineLimit(1)
-                                Text(rule.kind.title + " · " + String(rule.listenPort) + (rule.enabled == false ? " · Off" : ""))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }.padding(.vertical, 3).tag(rule.id)
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(rule.enabled == false ? Color.secondary : Color.green)
+                                    .frame(width: 7, height: 7)
+                                    .accessibilityLabel(rule.enabled == false ? "Disabled" : "Enabled")
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(rule.name?.isEmpty == false ? rule.name! : rule.kind.title).lineLimit(1)
+                                    Text(rule.kind.title + " · " + String(rule.listenPort))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 3).tag(rule.id)
+                            .help(rule.enabled == false ? "Disabled" : "Enabled")
                         }
-                    }.listStyle(.plain)
+                    }.listStyle(.inset)
                     .scrollBounceBehavior(.basedOnSize, axes: .vertical)
                     .persistentScrollIndicators()
                     .scrollContentBackground(.hidden)
@@ -123,9 +130,8 @@ struct ForwardingSettingsView: View {
                 }
             }.frame(maxHeight: .infinity)
             Divider()
-            Toggle("Tunnels only — no remote shell", isOn: $profile.tunnelOnly)
-            Text("Connect to the SSH server and run the enabled forwarding rules. The session shows each route and its status; closing it stops the tunnels.")
-                .font(.caption).foregroundStyle(.secondary)
+            SettingsSwitch("Tunnels only", isOn: $profile.tunnelOnly,
+                           hint: "Skip the remote shell. Closing this tab stops the tunnels.")
         }
         .onAppear { if selectedRule == nil { selected = profile.forwards.first?.id } }
     }
@@ -153,60 +159,68 @@ struct ForwardRuleFields: View {
     let server: String
     private var serverLabel: String { "SSH server (" + (server.isEmpty ? "session host" : server) + ")" }
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
-                GridRow {
-                    Text("Name").foregroundStyle(.secondary)
-                    TextField("Rule name", text: Binding(get: { rule.name ?? "" }, set: { rule.name = $0.isEmpty ? nil : $0 }))
-                        .accessibilityLabel("Rule name")
-                }
-                GridRow {
-                    Text("Type").foregroundStyle(.secondary)
-                    HStack {
-                        Picker("Type", selection: $rule.kind) {
-                            ForEach(PortForward.Kind.allCases) { Text($0.title).tag($0) }
-                        }.labelsHidden().frame(maxWidth: 140)
-                        Spacer(minLength: 4)
-                        Toggle("Enabled", isOn: Binding(get: { rule.enabled != false }, set: { rule.enabled = $0 }))
-                            .toggleStyle(.switch)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 7) {
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Name").foregroundStyle(.secondary)
+                        TextField("Rule name", text: Binding(get: { rule.name ?? "" }, set: { rule.name = $0.isEmpty ? nil : $0 }))
+                            .accessibilityLabel("Rule name")
+                    }
+                    GridRow {
+                        Text("Type").foregroundStyle(.secondary)
+                        HStack {
+                            Picker("Type", selection: $rule.kind) {
+                                ForEach(PortForward.Kind.allCases) { Text($0.title).tag($0) }
+                            }.labelsHidden().frame(maxWidth: 140)
+                            Spacer(minLength: 4)
+                            Toggle("Enabled", isOn: Binding(get: { rule.enabled != false }, set: { rule.enabled = $0 }))
+                                .toggleStyle(.switch)
+                        }
                     }
                 }
-            }
-            Divider().padding(.vertical, 2)
-            Text(rule.kind == .remote ? "Listen on " + serverLabel : "Listen on This Mac")
-                .font(.caption.weight(.semibold))
-            HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Interface").font(.caption).foregroundStyle(.secondary)
-                    TextField("Listening interface", text: $rule.bindAddress).accessibilityLabel("Listening interface")
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Port").font(.caption).foregroundStyle(.secondary)
-                    TextField("Port", value: $rule.listenPort, format: .number.grouping(.never)).accessibilityLabel("Listening port")
-                }.frame(width: 75)
-            }
-            if rule.kind != .socks {
-                Text(rule.kind == .remote ? "Destination reached from This Mac" : "Destination reached from " + serverLabel)
-                    .font(.caption.weight(.semibold)).padding(.top, 4)
+                .settingsGroup(padding: 8)
+                Text(rule.kind == .remote ? "Listen on " + serverLabel : "Listen on This Mac")
+                    .font(.caption.weight(.semibold))
                 HStack(alignment: .top, spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Host / IP").font(.caption).foregroundStyle(.secondary)
-                        TextField("Destination host / IP", text: $rule.destinationHost).accessibilityLabel("Destination host / IP")
+                        Text("Interface").font(.caption).foregroundStyle(.secondary)
+                        TextField("Listening interface", text: $rule.bindAddress).accessibilityLabel("Listening interface")
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Port").font(.caption).foregroundStyle(.secondary)
-                        TextField("Port", value: $rule.destinationPort, format: .number.grouping(.never)).accessibilityLabel("Destination port")
+                        TextField("Port", value: $rule.listenPort, format: .number.grouping(.never)).accessibilityLabel("Listening port")
                     }.frame(width: 75)
                 }
+                .settingsGroup(padding: 8)
+                if rule.kind != .socks {
+                    Text(rule.kind == .remote ? "Destination reached from This Mac" : "Destination reached from " + serverLabel)
+                        .font(.caption.weight(.semibold)).padding(.top, 4)
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Host / IP").font(.caption).foregroundStyle(.secondary)
+                            TextField("Destination host / IP", text: $rule.destinationHost).accessibilityLabel("Destination host / IP")
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Port").font(.caption).foregroundStyle(.secondary)
+                            TextField("Port", value: $rule.destinationPort, format: .number.grouping(.never)).accessibilityLabel("Destination port")
+                        }.frame(width: 75)
+                    }
+                    .settingsGroup(padding: 8)
+                }
+                Text(rule.kind == .remote ? "Destination localhost refers to this Mac." :
+                    rule.kind == .local ? "Destination localhost refers to the SSH server." :
+                    "SOCKS connections originate from the SSH server.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text(rule.route(server: server)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
             }
-            Spacer(minLength: 0)
-            Text(rule.kind == .remote ? "Destination localhost means this Mac. The listening interface belongs to the SSH server." : rule.kind == .local ? "Destination localhost means the SSH server. The listening interface belongs to this Mac." : "The SOCKS proxy listens on this Mac; connections are made from the SSH server.")
-                .font(.caption).foregroundStyle(.secondary)
-            Text(rule.route(server: server)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-        }.textFieldStyle(.roundedBorder).controlSize(.small)
+            .padding(3)
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+        .textFieldStyle(.roundedBorder).controlSize(.small)
             .frame(maxWidth: .infinity)
     }
 }

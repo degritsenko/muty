@@ -120,9 +120,10 @@ struct ActiveTunnelsView: View {
     @ViewState private var editing: PortForward?
     @ViewState private var error: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             HStack {
-                Text("Active Tunnels").font(.headline); Spacer()
+                SettingsPageTitle("Active Tunnels")
+                Spacer()
                 Button("Add…") { editing = PortForward() }.disabled(manager.busy || manager.ended)
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -160,14 +161,13 @@ struct ActiveTunnelsView: View {
                             }
                         }
                     }
-                    Text(entry.rule.route(server: profile.host)).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                    Text(entry.rule.route(server: profile.host)).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                     Text(entry.state).font(.caption).foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary).textSelection(.enabled)
                 }.padding(.vertical, 4).disabled(manager.busy || manager.ended)
             }
-            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .persistentScrollIndicators()
+            .settingsList()
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
-        }.padding(16).frame(minWidth: 660, idealWidth: 750, minHeight: 330)
+        }.padding(SettingsStyle.pageInset).frame(minWidth: 660, idealWidth: 750, minHeight: 330)
         .sheetWithoutAnimation(item: $editing) { rule in
             ActiveTunnelEditor(rule: rule, server: profile.host) { value in
                 try manager.validateListener(value)
@@ -224,12 +224,13 @@ private struct ActiveTunnelEditor: View {
     let apply: (PortForward) throws -> Void
     @ViewState private var error: String?
     var body: some View {
-        VStack {
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Tunnel")
             ForwardRuleFields(rule: $rule, server: server)
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction); Button("Apply and Start") {
                 do { rule.enabled = true; _ = try rule.arguments(); try apply(rule); dismiss() } catch { self.error = error.localizedDescription }
             } }
-        }.padding(18).frame(width: 480, height: 420)
+        }.padding(SettingsStyle.pageInset).frame(width: 480, height: 420)
     }
 }

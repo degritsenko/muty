@@ -235,15 +235,17 @@ struct SessionImportView: View {
         }
     }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Import SecureCRT Sessions").font(.title2.bold())
-            Text("\(ready.count) ready · \(preview.skipped.count) invalid or unsupported · \(preview.profiles.count - ready.count) already exist")
-            Text("SSH keys, scripts and tunnels are excluded. Existing sessions are matched by folder, name, host, port and username. No sessions connect automatically.").font(.caption).foregroundStyle(.secondary)
-            Toggle("Import passwords (\(preview.passwords.count) session passwords, \(preview.credentials.count) shared credentials)", isOn: $importPasswords)
-                .disabled(preview.passwords.isEmpty && preview.credentials.isEmpty)
-            if importPasswords {
-                Toggle("Replace existing passwords and credential assignments", isOn: $replacePasswords)
-                Text("Existing SSH Key sessions are kept unchanged. Replacing a shared password affects all sessions using that credential.").font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Import SecureCRT Sessions")
+            SettingsSection {
+                Text("\(ready.count) ready · \(preview.skipped.count) invalid or unsupported · \(preview.profiles.count - ready.count) already exist")
+                Text("SSH keys, scripts and tunnels are excluded. Existing sessions are matched by folder, name, host, port and username. No sessions connect automatically.").font(.caption).foregroundStyle(.secondary)
+                SettingsSwitch("Import passwords (\(preview.passwords.count) session passwords, \(preview.credentials.count) shared credentials)", isOn: $importPasswords)
+                    .disabled(preview.passwords.isEmpty && preview.credentials.isEmpty)
+                if importPasswords {
+                    SettingsSwitch("Replace existing passwords and credential assignments", isOn: $replacePasswords)
+                    Text("Existing SSH Key sessions are kept unchanged. Replacing a shared password affects all sessions using that credential.").font(.caption).foregroundStyle(.secondary)
+                }
             }
             List {
                 ForEach(preview.profiles) { profile in
@@ -258,9 +260,9 @@ struct SessionImportView: View {
                 ForEach(Array(preview.skipped.enumerated()), id: \.offset) { _, reason in
                     Text(reason).font(.caption).foregroundStyle(.orange)
                 }
-            }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                .persistentScrollIndicators()
-                .frame(height: 300)
+            }
+            .settingsList()
+            .frame(minHeight: 140, idealHeight: SettingsStyle.previewHeight, maxHeight: SettingsStyle.previewHeight)
             if let error { Text(error).foregroundStyle(.red) }
             HStack {
                 Spacer()
@@ -270,6 +272,6 @@ struct SessionImportView: View {
                     catch { self.error = error.localizedDescription }
                 }.disabled(model.readOnly || (preview.profiles.isEmpty && preview.folders.isEmpty && (!importPasswords || preview.credentials.isEmpty)))
             }
-        }.padding(24).frame(width: 620)
+        }.padding(SettingsStyle.pageInset).frame(width: 620)
     }
 }

@@ -3,6 +3,7 @@ import SwiftUI
 struct ConnectionStatusBar: View {
     let connection: SSHConnection
     let visible: Bool
+    let manageTunnels: () -> Void
     @ViewState private var elapsed = ""
 
     private var started: ContinuousClock.Instant? {
@@ -17,6 +18,7 @@ struct ConnectionStatusBar: View {
             row(detail: 0, compact: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(.primary)
         .font(.caption)
         .padding(.horizontal, 8).padding(.vertical, 4)
         .background(.bar)
@@ -62,6 +64,7 @@ struct ConnectionStatusBar: View {
     private func counter(_ arrow: String, bytes: UInt64) -> some View {
         let amount = traffic(bytes)
         return fixedMetric("\(arrow)\(amount.value) \(amount.unit)", sample: "\(arrow)00.0 KiB")
+            .foregroundStyle(.secondary)
     }
 
     private func fixedMetric(_ value: String, sample: String) -> some View {
@@ -75,43 +78,68 @@ struct ConnectionStatusBar: View {
     private func row(detail: Int, compact: Bool) -> some View {
         HStack(spacing: 8) {
             if let error = connection.error {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange).lineLimit(1)
-                    .truncationMode(.tail).layoutPriority(2)
+                Label {
+                    Text(error)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
+                .lineLimit(1).truncationMode(.tail).layoutPriority(2)
             } else if connection.status != "Connected" {
-                Text(connection.status).foregroundStyle(.primary)
+                Text(connection.status)
                     .lineLimit(1).layoutPriority(2)
             }
             if !connection.running {
                 Text(compact ? (connection.profile.connectionType == .localShell ? "Enter to restart" : "Enter to reconnect") :
                      connection.profile.connectionType == .localShell ? "Press Enter to restart shell" : "Press Enter to reconnect")
-                    .foregroundStyle(.secondary).lineLimit(1).layoutPriority(2)
+                    .lineLimit(1).layoutPriority(2)
             }
             if connection.profile.connectionType.usesSSH {
                 Text(connection.profile.displayEndpoint())
-                    .foregroundStyle(.primary).lineLimit(1).truncationMode(.middle).layoutPriority(1)
+                    .lineLimit(1).truncationMode(.middle).layoutPriority(1)
                 if detail >= 2, let jump = connection.connectedJumpProfile {
                     Text("via \(jump.displayEndpoint(includeUser: false))")
-                        .lineLimit(1).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if connection.running, let tunnels = connection.activeTunnels,
+                   !tunnels.ended, !tunnels.entries.isEmpty {
+                    let total = tunnels.entries.count
+                    let active = tunnels.entries.filter { $0.active }.count
+                    let failed = tunnels.entries.contains { $0.failure != nil }
+                    let tunnelColor: Color = active > 0 ? .primary : .secondary
+                    Button(action: manageTunnels) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .foregroundStyle(failed ? Color.orange : tunnelColor)
+                            fixedMetric("\(active)/\(total)", sample: "\(total)/\(total)")
+                                .foregroundStyle(tunnelColor)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityLabel("Manage Tunnels")
+                    .accessibilityValue("\(active) of \(total) listening")
                 }
                 if connection.transportReady, connection.profile.sshEnabled,
                    !connection.profile.tunnelOnly, connection.profile.x11Forwarding {
-                    Text("X11").foregroundStyle(.secondary).fixedSize()
+                    Text("X11").fixedSize()
                 }
             }
             Spacer(minLength: 4)
             if started != nil {
                 HStack(spacing: 7) {
-                    if detail > 0, let metrics = connection.tcpMetrics {
-                        fixedMetric("RTT \(metrics.rttMilliseconds)ms", sample: "RTT 000ms")
-                        if detail == 3 {
+                    if detail > 0, connection.profile.connectionType.usesSSH {
+                        if let rtt = connection.sshRTTMilliseconds {
+                            fixedMetric("RTT \(rtt)ms", sample: "RTT 000ms")
+                                .foregroundStyle(.secondary)
+                        }
+                        if detail == 3, let metrics = connection.tcpTraffic {
                             counter("↓", bytes: metrics.rx)
                             counter("↑", bytes: metrics.tx)
                         }
                     }
                     fixedMetric(elapsed, sample: "00:00:00")
                 }
-                .foregroundStyle(.secondary)
                 .fixedSize()
             }
         }
@@ -129,6 +157,14 @@ private struct ConnectionDetailsMenu: NSViewRepresentable {
 
     final class MenuView: NSView {
         var details: [(String, String)] = []
+
+        // Let primary clicks reach the SwiftUI controls below the context menu overlay.
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard let event = NSApp.currentEvent,
+                  event.type == .rightMouseDown ||
+                  (event.type == .leftMouseDown && event.modifierFlags.contains(.control)) else { return nil }
+            return super.hitTest(point)
+        }
 
         override func menu(for event: NSEvent) -> NSMenu? {
             let rows = details
