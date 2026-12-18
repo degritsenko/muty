@@ -3,7 +3,7 @@ import AppKit
 
 struct QuickConnectView: View {
     let dismiss: () -> Void
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let presentingWindow: () -> NSWindow?
     @ViewState private var connectionType = ConnectionType.ssh
     @ViewState private var sshEnabled = true
@@ -76,7 +76,7 @@ struct QuickConnectView: View {
                     GridRow {
                         Text("Authentication").foregroundStyle(.secondary)
                         Picker("Authentication", selection: $authentication) {
-                            ForEach(AuthenticationMode.selectable) { Text($0.title).tag($0) }
+                            ForEach(AuthenticationMode.allCases) { Text($0.title).tag($0) }
                         }.labelsHidden()
                     }
                     if authentication.supportsKey {

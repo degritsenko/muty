@@ -23,7 +23,9 @@ def run(command, **kwargs):
 
 
 if __name__ == "__main__":
+    # Allow for setup and the 70-second silent transport loss check.
+    timeout = 100 if sys.argv[-1] == "integration.blackhole" else 60
     try:
-        sys.exit(run(sys.argv[1:], timeout=60).returncode)
+        sys.exit(run(sys.argv[1:], timeout=timeout).returncode)
     except subprocess.TimeoutExpired:
-        sys.exit(f"FAIL {sys.argv[-1]}: timeout after 60s")
+        sys.exit(f"FAIL {sys.argv[-1]}: timeout after {timeout}s")

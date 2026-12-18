@@ -1,3 +1,4 @@
+import Observation
 import AppKit
 import Foundation
 
@@ -9,8 +10,9 @@ extension Bundle {
 }
 
 @MainActor
-final class UpdateChecker: ObservableObject {
-    @Published private(set) var checking = false
+@Observable
+final class UpdateChecker {
+    private(set) var checking = false
     private var startupCheckStarted = false
     private var checkTask: Task<Void, Never>?
 

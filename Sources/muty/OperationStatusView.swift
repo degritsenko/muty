@@ -8,7 +8,7 @@ struct OperationNotice {
 }
 
 struct OperationStatusView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     var body: some View {
         if let status = model.operationStatus {
             HStack(alignment: .top, spacing: 10) {

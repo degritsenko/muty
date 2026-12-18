@@ -6,6 +6,12 @@ muty uses SwiftTerm 1.20.0 by Miguel de Icaza and contributors under the MIT Lic
 
 The dependency is declared in `Package.swift`. Its license is copied into application bundles as `Contents/Resources/SwiftTerm-LICENSE`.
 
+## libssh and OpenSSL
+
+muty builds [libssh 0.12.2](https://www.libssh.org/get-it/) and [OpenSSL 4.1.1](https://github.com/openssl/openssl/releases/tag/openssl-4.1.1) from their upstream source archives. [The build script](scripts/build-ssh-deps.sh) records the exact archive URLs and SHA-256 digests.
+
+The application bundles libssh and OpenSSL's libcrypto as dynamic libraries, with their license texts in `Contents/Resources/libssh-LICENSE` and `Contents/Resources/OpenSSL-LICENSE`.
+
 ## OpenSSH portable compatibility code
 
 `Sources/SecureCRTSupport/bcrypt_pbkdf.c`, `blowfish.c` and `blf.h` originate from OpenSSH portable tag `V_10_2_P1`, commit `d01efaa1c9ed84fd9011201dbc3c7cb0a82bcee3`.

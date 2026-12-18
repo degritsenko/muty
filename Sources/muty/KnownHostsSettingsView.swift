@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import CryptoKit
 import Darwin
@@ -21,7 +22,9 @@ struct KnownHostEntry: Identifiable {
     }
 }
 
-@MainActor final class KnownHostsStore: ObservableObject {
+@MainActor
+@Observable
+final class KnownHostsStore {
     static func prepare(file: URL) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
@@ -34,8 +37,8 @@ struct KnownHostEntry: Identifiable {
             throw MutyError("Host-key file must be a regular file owned by the current user.")
         }
     }
-    @Published private(set) var entries: [KnownHostEntry] = []
-    @Published private(set) var error: String?
+    private(set) var entries: [KnownHostEntry] = []
+    private(set) var error: String?
     private(set) var file: URL
     private var snapshot: Data?
     private var lines: [String] = []
@@ -44,6 +47,7 @@ struct KnownHostEntry: Identifiable {
         guard FileManager.default.fileExists(atPath: source.path) else { throw MutyError("OpenSSH known_hosts was not found.") }
         let imported = KnownHostsStore(file: source)
         if let error = imported.error { throw MutyError(error) }
+        try SSHHostKeyStore.validateImport(imported.lines.joined(separator: "\n"))
         guard !imported.entries.isEmpty else { throw MutyError("No host keys were found in the source file.") }
         try Self.prepare(file: file)
         let fd = open(file.path, O_RDWR | O_APPEND | O_NOFOLLOW | O_NONBLOCK)
@@ -72,7 +76,10 @@ struct KnownHostEntry: Identifiable {
         reload()
         return additions.count
     }
-    init(file: URL) { self.file = file.resolvingSymlinksInPath(); reload() }
+    init(file: URL, loadInitially: Bool = true) {
+        self.file = file
+        if loadInitially { reload(file: file) }
+    }
     func reload(file: URL? = nil) {
         if let file { self.file = file.resolvingSymlinksInPath() }
         entries = []; snapshot = nil; lines = []; error = nil
@@ -137,14 +144,14 @@ struct KnownHostEntry: Identifiable {
 }
 
 struct KnownHostsSettingsView: View {
-    @ObservedObject var model: AppModel
-    @StateObject private var store: KnownHostsStore
+    let model: AppModel
+    @ViewState private var store: KnownHostsStore
     @ViewState private var operationError: String?
     @ViewState private var query = ""
     @ViewState private var selection = Set<Int>()
     init(model: AppModel) {
         self.model = model
-        _store = StateObject(wrappedValue: KnownHostsStore(file: SSHNetworking.knownHostsFile))
+        _store = ViewState(initialValue: KnownHostsStore(file: SSHNetworking.knownHostsFile, loadInitially: false))
     }
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
@@ -168,6 +175,7 @@ struct KnownHostsSettingsView: View {
                         HStack {
                             Text(entry.displayHost).lineLimit(1).help(entry.hosts)
                             Spacer()
+                            Text("Line \(entry.id + 1)").font(.caption).foregroundStyle(.secondary)
                             Text(entry.keyType).font(.caption).foregroundStyle(.secondary)
                             if let marker = entry.marker { Text(marker).font(.caption).foregroundStyle(.orange) }
                         }
@@ -190,11 +198,12 @@ struct KnownHostsSettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             if let error = operationError ?? store.error { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
         }.padding(SettingsStyle.pageInset)
+        .onAppear { selection = []; store.reload(file: SSHNetworking.knownHostsFile) }
         .onChange(of: query) { _, _ in selection = [] }
     }
     private func importOpenSSH() {
         guard !model.readOnly, model.confirm("Import OpenSSH Host Keys?",
-            text: "Trust the active entries from ~/.ssh/known_hosts in muty? Hashed names, certificate authorities and revoked-key markers are preserved. Existing muty entries are kept; the source file is unchanged.",
+            text: "Trust the active entries from ~/.ssh/known_hosts in muty? Unsupported entries cancel the entire import. Existing muty entries are kept; the source file is unchanged.",
             action: "Import") else { return }
         do {
             let source = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/known_hosts")

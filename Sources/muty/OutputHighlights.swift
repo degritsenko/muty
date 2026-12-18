@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import AppKit
 
@@ -64,7 +65,9 @@ struct OutputHighlightRule: Codable, Identifiable {
     }
 }
 
-@MainActor final class OutputHighlightStore: ObservableObject {
+@MainActor
+@Observable
+final class OutputHighlightStore {
     static let shared = OutputHighlightStore()
     static let maxRules = 96
 
@@ -157,10 +160,10 @@ struct OutputHighlightRule: Codable, Identifiable {
     ]
 
     private let defaults: UserDefaults
-    @Published var enabled: Bool {
+    var enabled: Bool {
         didSet { defaults.set(enabled, forKey: Keys.enabled) }
     }
-    @Published var rules: [OutputHighlightRule] {
+    var rules: [OutputHighlightRule] {
         didSet {
             if let data = try? JSONEncoder().encode(rules) { defaults.set(data, forKey: Keys.rules) }
             rebuildRuleSet()
@@ -236,7 +239,7 @@ struct OutputHighlightRule: Codable, Identifiable {
 }
 
 struct OutputHighlightSettings: View {
-    @ObservedObject private var store = OutputHighlightStore.shared
+    @Bindable private var store = OutputHighlightStore.shared
     @ViewState private var editing: OutputHighlightRule?
     @ViewState private var deleting: OutputHighlightRule?
     @ViewState private var restoringDefaults = false

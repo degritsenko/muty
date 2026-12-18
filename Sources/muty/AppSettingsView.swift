@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 struct KeySelectionView: View {
-    @ObservedObject var library: SSHKeyLibrary
+    let library: SSHKeyLibrary
     @Binding var keyID: UUID?
     @Binding var legacyPath: String?
     @ViewState private var error: String?
@@ -186,8 +186,8 @@ struct SettingsSearchField: NSViewRepresentable {
 }
 
 struct AppSettingsView: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var library: SSHKeyLibrary
+    let model: AppModel
+    let library: SSHKeyLibrary
     @ViewState private var selectedTab: Tab = .general
 
     private enum Tab: String, CaseIterable {
@@ -246,7 +246,7 @@ struct AppSettingsView: View {
 }
 
 private struct GeneralSettingsView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @AppStorage("checkUpdatesOnLaunch") private var checkUpdatesOnLaunch = true
     @AppStorage("sessionManagerFontSize") private var managerFontSize = 12
     @ViewState private var choosingStartup = false
@@ -513,8 +513,8 @@ private struct TerminalSettingsView: View {
 }
 
 private struct KeyLibraryView: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject var library: SSHKeyLibrary
+    let model: AppModel
+    let library: SSHKeyLibrary
     @ViewState private var selected: UUID?
     @ViewState private var error: String?
     @ViewState private var name = ""

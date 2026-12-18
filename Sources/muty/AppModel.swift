@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import AppKit
 
 struct ProfileDraft: Identifiable {
@@ -19,14 +20,15 @@ struct ProfileDraft: Identifiable {
 }
 
 @MainActor
-final class AppModel: ObservableObject {
-    @Published var profiles: [SessionProfile] = []
-    private var transferQueues: [String: SFTPTransferQueue] = [:]
+@Observable
+final class AppModel {
+    var profiles: [SessionProfile] = []
+    @ObservationIgnored private var transferQueues: [String: SFTPTransferQueue] = [:]
     private final class QueueStoreReference {
         weak var value: SFTPTransferQueueStore?
         init(_ value: SFTPTransferQueueStore) { self.value = value }
     }
-    private var transferQueueStores: [String: QueueStoreReference] = [:]
+    @ObservationIgnored private var transferQueueStores: [String: QueueStoreReference] = [:]
     func transferQueue(for id: UUID, profileID: UUID?, endpoint: String, jump: SessionProfile?) -> SFTPTransferQueue {
         let route = jump.map { $0.id.uuidString + ":" + $0.endpoint } ?? ""
         let key = id.uuidString + ":" + endpoint + "\0" + route
@@ -52,27 +54,27 @@ final class AppModel: ObservableObject {
         transferQueueStores = transferQueueStores.filter { $0.value.value != nil }
     }
 
-    @Published var sessionClipboard: SessionClipboard?
-    @Published var selectedProfile: UUID?
-    @Published var selectedFolder: String? = nil
-    @Published private var emptyFolders: [String] = []
-    @Published private var folderColors: [String: String] = [:]
-    @Published private var folderIcons: [String: String] = [:]
-    @Published var tabs: [SSHConnection] = []
-    @Published var selectedTab: UUID? {
+    var sessionClipboard: SessionClipboard?
+    var selectedProfile: UUID?
+    var selectedFolder: String? = nil
+    private var emptyFolders: [String] = []
+    private var folderColors: [String: String] = [:]
+    private var folderIcons: [String: String] = [:]
+    var tabs: [SSHConnection] = []
+    var selectedTab: UUID? {
         didSet {
             guard let oldValue, oldValue != selectedTab else { return }
             tabs.first { $0.id == oldValue }?.terminal.selectNone()
         }
     }
     let keyLibrary: SSHKeyLibrary
-    @Published var backupProgress: String?
-    @Published var fullBackupExport = false
-    @Published var lockedBackup: LockedBackup?
-    @Published var configurationImport: ConfigurationBackup?
-    @Published var importPreview: SessionImportPreview?
-    @Published var mobaXtermImport: MobaXtermImport?
-    @Published var splitMode = "none"
+    var backupProgress: String?
+    var fullBackupExport = false
+    var lockedBackup: LockedBackup?
+    var configurationImport: ConfigurationBackup?
+    var importPreview: SessionImportPreview?
+    var mobaXtermImport: MobaXtermImport?
+    var splitMode = "none"
     struct TabGroup {
         var tabs: [UUID] = []
         var selected: UUID?
@@ -84,10 +86,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @Published private(set) var splitGroups: [TabGroup] = []
+    private(set) var splitGroups: [TabGroup] = []
     var splitSlots: [UUID?] { splitGroups.map(\.selected) }
-    @Published var splitColumnFraction: CGFloat = 0.5
-    @Published var splitRowFraction: CGFloat = 0.5
+    var splitColumnFraction: CGFloat = 0.5
+    var splitRowFraction: CGFloat = 0.5
     private(set) var activeSplitIndex = 0
 
     private static func paneCount(for mode: String) -> Int? {
@@ -187,8 +189,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @Published var terminalFindRequest = UUID()
-    @Published var quickConnect = false
+    @ObservationIgnored weak var savedSessionSearchField: NSSearchField?
+    var terminalFindRequest = UUID()
+    var quickConnect = false
     static let localShellButtonBarKey = "localShellButtonBarSet"
     func requestQuickConnect() {
         guard !quickConnect else { return }
@@ -215,16 +218,16 @@ final class AppModel: ObservableObject {
         try saveCatalog(updated, folders: emptyFolders)
         profiles = updated
     }
-    @Published var newFolderPrompt = false
-    @Published var bulkEditing: BulkEditRequest?
-    @Published var editing: ProfileDraft?
-    @Published var editingTab: UUID?
+    var newFolderPrompt = false
+    var bulkEditing: BulkEditRequest?
+    var editing: ProfileDraft?
+    var editingTab: UUID?
     var editingTabConnection: SSHConnection? { editingTab.flatMap { id in tabs.first { $0.id == id } } }
-    var confirmSessionSettingsChange: ((String, String) -> Bool)?
+    @ObservationIgnored var confirmSessionSettingsChange: ((String, String) -> Bool)?
     func confirmSessionSettings(_ title: String, text: String) -> Bool {
         confirmSessionSettingsChange?(title, text) ?? confirm(title, text: text)
     }
-    @Published private(set) var operationNotice: OperationNotice? { didSet { scheduleStatusDismissal() } }
+    private(set) var operationNotice: OperationNotice? { didSet { scheduleStatusDismissal() } }
     var operationStatus: String? {
         get { operationNotice?.message }
         set { operationNotice = newValue.map { OperationNotice(message: $0, kind: .success) } }
@@ -232,15 +235,15 @@ final class AppModel: ObservableObject {
     func showOperationStatus(_ message: String, kind: OperationNotice.Kind) {
         operationNotice = OperationNotice(message: message, kind: kind)
     }
-    private var statusDismissal: Task<Void, Never>?
-    @Published var errorMessage: String?
-    private var shutdownErrors: [String]?
-    @Published private(set) var readOnly = false
+    @ObservationIgnored private var statusDismissal: Task<Void, Never>?
+    var errorMessage: String?
+    @ObservationIgnored private var shutdownErrors: [String]?
+    private(set) var readOnly = false
     private let store: ProfileStore
     let vault: VaultStore
     private let passwordStore: any CredentialStore
-    private var startupHandled = false
-    @Published var startupSessionIDs: [UUID] = {
+    @ObservationIgnored private var startupHandled = false
+    var startupSessionIDs: [UUID] = {
         let defaults = UserDefaults.standard
         let values = defaults.stringArray(forKey: "startupSessionIDs")
             ?? defaults.string(forKey: "startupSessionID").map { [$0] } ?? []
@@ -255,7 +258,7 @@ final class AppModel: ObservableObject {
             }
         }
     }
-    @Published private var selectedStartupAction = UserDefaults.standard.string(forKey: "startupAction") {
+    private var selectedStartupAction = UserDefaults.standard.string(forKey: "startupAction") {
         didSet { UserDefaults.standard.set(selectedStartupAction, forKey: "startupAction") }
     }
     private var fallbackStartupAction: String {
@@ -445,7 +448,7 @@ final class AppModel: ObservableObject {
                 }
                 if let keyID {
                     updated[index].keyID = keyID; updated[index].identityFile = nil
-                    if updated[index].authentication != .agentAndPassword {
+                    if updated[index].authentication != .keyAndPassword {
                         updated[index].authentication = .identityFile
                         updated[index].credentialID = nil
                         updated[index].savePassword = false
@@ -893,7 +896,7 @@ final class AppModel: ObservableObject {
             input.user = try vault.credential(id).username; input.savePassword = false
         }
         var p = try input.validated()
-        if p.authentication == .identityFile || p.authentication == .agent {
+        if p.authentication == .identityFile {
             p.savePassword = false
         }
         try validateJumpHost(p)
@@ -1226,6 +1229,7 @@ final class AppModel: ObservableObject {
             updated.credentialID != original.credentialID ||
             updated.sshEnabled != original.sshEnabled || updated.sftpEnabled != original.sftpEnabled ||
             updated.forwards != original.forwards || updated.tunnelOnly != original.tunnelOnly ||
+            (updated.connectionType.usesSSH && updated.allowLegacySHA1 != original.allowLegacySHA1) ||
             updated.x11Forwarding != original.x11Forwarding
         if transportChanged {
             guard confirmSessionSettings("Apply Temporary Tab Settings?", text: "This tab will restart with the updated connection settings.") else { return false }
@@ -1430,7 +1434,7 @@ final class AppModel: ObservableObject {
         clearVisibleOutputIndicators()
     }
 
-    private var reconnectingTabs: Set<UUID> = []
+    @ObservationIgnored private var reconnectingTabs: Set<UUID> = []
 
     func reconnect(_ connection: SSHConnection, manual: Bool = false, promptForPassword: Bool = false) {
         guard !reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else { return }

@@ -481,7 +481,7 @@ extension AppModel {
 }
 
 struct SessionTabHelp: ViewModifier {
-    @ObservedObject var connection: SSHConnection
+    let connection: SSHConnection
     let title: String
 
     func body(content: Content) -> some View {
@@ -492,7 +492,7 @@ struct SessionTabHelp: ViewModifier {
 }
 
 struct SessionLoggingMenu: View {
-    @ObservedObject var connection: SSHConnection
+    let connection: SSHConnection
     let model: AppModel
     var body: some View {
         if connection.finishingLog {

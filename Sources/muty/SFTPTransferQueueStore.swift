@@ -1,12 +1,13 @@
-import Combine
+import Observation
 import CryptoKit
 import Foundation
 import SQLite3
 
 @MainActor
-final class SFTPTransferQueueStore: ObservableObject {
-    private var database: OpaquePointer?
-    @Published private(set) var recovered: [SFTPTransfer] = []
+@Observable
+final class SFTPTransferQueueStore {
+    @ObservationIgnored private var database: OpaquePointer?
+    private(set) var recovered: [SFTPTransfer] = []
     var hasRecoverableTransfers: Bool { recovered.contains(where: \.needsRecovery) }
     private var loadError: Error?
     private let encoder = JSONEncoder()

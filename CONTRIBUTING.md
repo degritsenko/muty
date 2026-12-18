@@ -2,9 +2,10 @@
 
 ## Development
 
-Requirements: macOS 14+, Swift 6.0+ and Xcode command-line tools.
+Requires Apple silicon, macOS 14 or later, Swift 6.0 or later, Xcode command-line tools, and CMake on PATH.
 
 ```sh
+bash scripts/build-ssh-deps.sh
 swift build --build-system native
 bash scripts/test.sh
 ```

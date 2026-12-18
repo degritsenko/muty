@@ -1,9 +1,9 @@
 # muty
 
-Native SSH and SFTP client for macOS. Built with SwiftUI and SwiftTerm, powered by macOS OpenSSH. No account or cloud service required.
+Native SSH and SFTP client for macOS. Built with SwiftUI and SwiftTerm, powered by libssh. No account or cloud service required.
 
 - SSH and local shell tabs with split panes and independent tab groups.
-- Two-pane SFTP browser and Local Shell file manager with transfer queues, bookmarks and built-in text editing.
+- Two-pane SFTP browser and local file manager with transfer queues, bookmarks and built-in text editing.
 - Saved sessions, folder colors, search, shared credentials and encrypted backups.
 - Terminal themes, keyword highlighting and configurable Button Bar with a two-pane set manager and per-session assignments through Bulk Edit.
 - Jump hosts, port forwarding and tunnel-only sessions.
@@ -16,9 +16,15 @@ Native SSH and SFTP client for macOS. Built with SwiftUI and SwiftTerm, powered 
 
 ![Two-pane Files manager](docs/files.png)
 
+## SSH sessions
+
+Use **⌘⇧K** to find a saved session and **⌘⌥←** or **⌘⌥→** to switch between split panes. The terminal, SFTP and tunnels share one connection to the destination. When you use a jump host, the status bar reports TCP latency and traffic between your Mac and the jump host.
+
+muty supports passwords, private keys, key plus password and a single keyboard-interactive password prompt. SSH agent authentication and multi-prompt challenges are unsupported.
+
 ## SFTP browser
 
-Enable SFTP in an SSH session to open the two-pane SFTP browser. It shares the SSH authentication and jump host, supports transfers, Finder drop, bookmarks, permissions, and remote file editing. On a new connection, both panes start in their respective home directories.
+Enable SFTP in an SSH session to open the two-pane SFTP browser. It shares the terminal’s SSH session, supports transfers, Finder drop, bookmarks, permissions, and remote file editing. On a new connection, both panes start in their respective home directories.
 
 ## Files
 
@@ -30,6 +36,10 @@ Two-pane local file manager with copy/move, built-in editing, and access to clou
 muty stores trusted server keys separately from OpenSSH in `~/Library/Application Support/muty/known_hosts`.
 
 
+**Settings → Host Keys** lists saved keys by line number. Only plain host names and keys are supported. A hashed name, host pattern, certificate authority, host certificate or revoked key in this file blocks all SSH connections. The error identifies the first affected line. Review the trust policy before making changes.
+
+**Import from OpenSSH** reads `~/.ssh/known_hosts` without modifying it. If any entry is unsupported, the entire import is cancelled.
+
 ## Download
 
 muty requires Apple silicon (arm64) and macOS 14 or later. Download the app ZIP from the [latest GitHub release](https://github.com/degritsenko/muty/releases/latest), unzip it, and move `muty.app` to Applications.
@@ -38,7 +48,7 @@ The app is ad-hoc signed and has not been notarized. If macOS blocks the app and
 
 ## Build from source
 
-Requires macOS 14 or later and an Xcode toolchain with Swift 6.0 or later. Clone this repository and run the following commands from its root.
+Requires Apple silicon, macOS 14 or later, CMake on PATH, and an Xcode toolchain with Swift 6.0 or later. The build downloads the pinned libssh and OpenSSL source archives, checks their SHA-256 digests, and builds them for macOS 14. Homebrew libraries are not required. Clone this repository and run the following commands from its root.
 
 ```sh
 bash scripts/build-app.sh

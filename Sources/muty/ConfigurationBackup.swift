@@ -69,6 +69,7 @@ struct PortableSession: Codable, Identifiable {
     var connectionType: ConnectionType
     var authentication: AuthenticationMode
     var forwards: [PortForward]
+    var allowLegacySHA1: Bool?
     var x11Forwarding: Bool?
     var tunnelOnly: Bool?
     var jumpHostID: UUID?
@@ -87,12 +88,12 @@ struct PortableSession: Codable, Identifiable {
         filesLeftPath = p.filesLeftPath; filesRightPath = p.filesRightPath; filesShowHidden = p.filesShowHidden
         folder = p.folder; favorite = p.favorite; color = p.color; connectionType = p.connectionType
         icon = p.icon
+        allowLegacySHA1 = p.allowLegacySHA1
         x11Forwarding = p.x11Forwarding
         authentication = p.authentication; forwards = p.forwards; tunnelOnly = p.tunnelOnly
         jumpHostID = p.jumpHostID; self.keyName = keyName; self.keyFingerprint = keyFingerprint
     }
     func profile(keyID: UUID?) throws -> SessionProfile {
-        guard AuthenticationMode.selectable.contains(authentication) else { throw MutyError("Unsupported authentication method.") }
         if connectionType.usesSSH && authentication.supportsKey && keyID == nil {
             throw MutyError("Select an SSH key or exclude this session.")
         }
@@ -106,6 +107,7 @@ struct PortableSession: Codable, Identifiable {
         p.filesLeftPath = filesLeftPath; p.filesRightPath = filesRightPath; p.filesShowHidden = filesShowHidden
         p.folder = folder; p.favorite = favorite; p.color = color; p.connectionType = connectionType
         p.icon = icon
+        p.allowLegacySHA1 = allowLegacySHA1 ?? true
         p.x11Forwarding = x11Forwarding ?? false
         p.authentication = authentication; p.forwards = forwards; p.tunnelOnly = tunnelOnly ?? false
         p.credentialID = credentialID

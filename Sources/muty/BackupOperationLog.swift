@@ -1,13 +1,15 @@
+import Observation
 import SwiftUI
 import AppKit
 
 @MainActor
-final class BackupOperationLog: ObservableObject {
-    @Published private(set) var entries: [String] = []
-    @Published private(set) var running = false
-    @Published private(set) var failed = false
-    @Published private(set) var title = ""
-    @Published private(set) var path: String?
+@Observable
+final class BackupOperationLog {
+    private(set) var entries: [String] = []
+    private(set) var running = false
+    private(set) var failed = false
+    private(set) var title = ""
+    private(set) var path: String?
 
     var started: Bool { !entries.isEmpty }
 
@@ -35,7 +37,7 @@ final class BackupOperationLog: ObservableObject {
 }
 
 struct BackupOperationLogView: View {
-    @ObservedObject var log: BackupOperationLog
+    let log: BackupOperationLog
     let close: () -> Void
 
     var body: some View {

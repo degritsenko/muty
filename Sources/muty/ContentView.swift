@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 struct ContentView: View {
-    @ObservedObject var model: AppModel
+    @Bindable var model: AppModel
     @ViewState private var search = ""
     @ViewState private var sessionManagerVisible = UserDefaults.standard.bool(forKey: "sessionManagerPinned")
     @AppStorage("sessionManagerPinned") private var sessionManagerPinned = false
@@ -346,6 +346,8 @@ struct ContentView: View {
                 .id(search)
                 .focused($managerListFocused)
                 .listStyle(.sidebar)
+                .scrollContentBackground(.hidden)
+                .background(Color(nsColor: .windowBackgroundColor))
                 // Let SwiftUI own the outline's scroll geometry during selection updates.
                 .scrollIndicators(.visible)
                 .overlay {
@@ -517,7 +519,7 @@ struct ContentView: View {
 }
 
 private struct TemporaryTabEditorSheet: ViewModifier {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     func body(content: Content) -> some View {
         content.sheetWithoutAnimation(item: Binding(get: { model.editingTabConnection }, set: { model.editingTab = $0?.id })) { connection in
             ProfileEditor(model: model, draft: ProfileDraft(connection.profile, fromTemporaryTab: true), onSave: { updated in
@@ -528,8 +530,8 @@ private struct TemporaryTabEditorSheet: ViewModifier {
 }
 
 private struct SessionButtonBar: View {
-    @ObservedObject var connection: SSHConnection
-    @ObservedObject var model: AppModel
+    @Bindable var connection: SSHConnection
+    let model: AppModel
 
     var body: some View {
         if model.splitMode != "none" || !connection.showingSFTP {
@@ -543,8 +545,8 @@ private struct SessionButtonBar: View {
 }
 
 struct SessionModePicker: View {
-    @ObservedObject var connection: SSHConnection
-    @ObservedObject var model: AppModel
+    let connection: SSHConnection
+    let model: AppModel
 
     var body: some View {
         HStack(spacing: 2) {
@@ -573,8 +575,8 @@ struct SessionModePicker: View {
 }
 
 struct SessionTab: View {
-    @ObservedObject var connection: SSHConnection
-    @ObservedObject var model: AppModel
+    let connection: SSHConnection
+    let model: AppModel
     let selected: Bool
     let activePane: Bool
     let select: () -> Void
@@ -609,9 +611,14 @@ struct SessionTab: View {
                     }
                     if connection.isLogging { Image(systemName: "record.circle.fill").foregroundStyle(.red).accessibilityLabel("Recording session") }
                     if connection.finishingLog { ProgressView().controlSize(.mini).accessibilityLabel("Saving log") }
-                    Text(model.tabTitle(connection))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    let title = model.tabTitle(connection)
+                    ViewThatFits(in: .horizontal) {
+                        Text(title).fixedSize(horizontal: true, vertical: false)
+                        Text(title)
+                            .truncationMode(.middle)
+                            .modifier(SessionTabHelp(connection: connection, title: title + "\n" + connection.profile.endpoint))
+                    }
+                    .lineLimit(1)
                 }.padding(.vertical, 1)
             }
             .buttonStyle(.plain)
@@ -701,7 +708,6 @@ struct SessionTab: View {
             Text("Changes only this tab. Leave empty to use the session name.")
         }
         .withoutPresentationAnimation(when: renaming)
-        .modifier(SessionTabHelp(connection: connection, title: model.tabTitle(connection) + "\n" + connection.profile.endpoint))
     }
 
     private func moveDestinationTitle(source: Int) -> String {
@@ -718,8 +724,8 @@ struct SessionTab: View {
 
 private struct SessionPane: View {
     @AppStorage("showStatusBar") private var showStatusBar = true
-    @ObservedObject var connection: SSHConnection
-    @ObservedObject var model: AppModel
+    let connection: SSHConnection
+    let model: AppModel
     let fontSize: Double
     let scrollback: Int
     let theme: String
@@ -804,7 +810,7 @@ private struct SessionPane: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .background(Color(nsColor: .windowBackgroundColor))
                     } else if connection.showingSFTP, let browser = connection.fileBrowser {
-                        SFTPBrowserView(browser: browser, endpoint: connection.profile.endpoint,
+                        SFTPBrowserView(browser: browser, endpoint: connection.profile.displayEndpoint(),
                                         visible: model.splitGroups.isEmpty
                                             ? model.selectedTab == connection.id
                                             : model.splitGroups.contains { $0.selected == connection.id })
@@ -814,10 +820,11 @@ private struct SessionPane: View {
                     }
                 }
             }
-            if showStatusBar && connection.profile.connectionType != .files && (model.splitMode != "none" || connection.profile.connectionType.usesSSH || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
+            if showStatusBar && !connection.showingSFTP && connection.profile.connectionType != .files &&
+                (model.splitMode != "none" || connection.profile.connectionType.usesSSH || connection.error != nil || (!connection.running && connection.status != "Not Started")) {
                 VStack(spacing: 0) {
                     Divider()
-                    ConnectionStatusBar(connection: connection)
+                    ConnectionStatusBar(connection: connection, visible: paneVisible)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .layoutPriority(1)
@@ -902,7 +909,7 @@ private struct SessionPane: View {
 
 private struct SessionActions: View {
     let profile: SessionProfile
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let connect: () -> Void
     var body: some View {
         Button("Connect", action: connect)
@@ -923,7 +930,7 @@ private struct SessionActions: View {
 
 private struct SessionPasswordAction: View {
     let profile: SessionProfile
-    @ObservedObject var model: AppModel
+    let model: AppModel
 
     var body: some View {
         if profile.connectionType == .ssh && profile.authentication.supportsPassword
@@ -938,7 +945,7 @@ private struct SessionPasswordAction: View {
 private struct SessionRow: View {
     let profile: SessionProfile
     var location: SessionRowID.Location = .sessions
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let textFont: Font
     var body: some View {
         HStack(spacing: 6) {
@@ -977,7 +984,7 @@ private struct SessionHostnameTooltip: NSViewRepresentable {
 private struct SessionSearchBranch: View {
     let parent: String?
     let profiles: [SessionProfile]
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let textFont: Font
 
     private var children: [String] {
@@ -1003,7 +1010,7 @@ private struct SessionSearchBranch: View {
 private struct SessionSearchFolder: View {
     let folder: String
     let profiles: [SessionProfile]
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let textFont: Font
     @ViewState private var expanded = true
 
@@ -1023,7 +1030,7 @@ private struct SessionSearchFolder: View {
 
 private struct FolderBranch: View {
     let parent: String?
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let textFont: Font
     @ViewState private var dropTarget: String?
     @Binding var expandedFolders: Set<String>
@@ -1081,8 +1088,8 @@ func sessionColor(_ name: String?) -> Color {
 }
 
 private struct SFTPConnectionPlaceholder: View {
-    @ObservedObject var connection: SSHConnection
-    @ObservedObject var model: AppModel
+    let connection: SSHConnection
+    let model: AppModel
     let selected: Bool
     @FocusState private var focused: Bool
 
@@ -1129,7 +1136,7 @@ private struct SFTPConnectionPlaceholder: View {
 }
 
 private struct ConnectionToolbarButtons: View {
-    @ObservedObject var connection: SSHConnection
+    let connection: SSHConnection
     let reconnect: () -> Void
 
     var body: some View {

@@ -1,6 +1,6 @@
+import Observation
 import Foundation
 import CryptoKit
-import Combine
 
 struct SavedCredential: Codable, Identifiable, Equatable {
     var id = UUID()
@@ -53,16 +53,17 @@ private struct VaultEnvelope: Codable {
 }
 
 // UI and SSH callbacks access this store on the main thread. No Keychain APIs are used.
-final class VaultStore: ObservableObject, CredentialStore {
-    @Published private(set) var needsSetup = true
-    @Published private(set) var isLocked = false
-    @Published private(set) var isProtected = false
-    @Published private(set) var loadError: String?
-    @Published private(set) var credentials: [CredentialSummary] = []
-    @Published private(set) var sessionPasswordCount = 0
+@Observable
+final class VaultStore: CredentialStore {
+    private(set) var needsSetup = true
+    private(set) var isLocked = false
+    private(set) var isProtected = false
+    private(set) var loadError: String?
+    private(set) var credentials: [CredentialSummary] = []
+    private(set) var sessionPasswordCount = 0
     let file: URL
     private var envelope: VaultEnvelope?
-    private var key: SymmetricKey?
+    @ObservationIgnored private var key: SymmetricKey?
     private var document: VaultDocument?
     var savedSessionIDs: Set<UUID> {
         Set(document?.sessionPasswords.keys.compactMap { UUID(uuidString: $0) } ?? [])

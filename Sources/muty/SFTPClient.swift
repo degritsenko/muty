@@ -112,17 +112,19 @@ private struct SFTPReader {
 }
 
 // The serial queue owns all protocol/handle state. The lock protects cancellation
-// and process lifetime only. No SSH credentials or shell commands are used here.
+// and the lifetime of the process or native channel used to interrupt blocked I/O.
 final class SFTPClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "muty.sftp.channel", qos: .userInitiated)
     private let lock = NSCondition()
     let localFilesystem: Bool
-    private let executable: URL
+    private let executable: URL?
     private let arguments: [String]
     private let sudoPassword: ((Bool) -> String?)?
     private let sudoReadyMarker: String
     private let sudoPTYArguments: [String]?
     private var usingSudoPTY = false
+    private(set) weak var driver: LibSSHDriver?
+    private var stream: LibSSHDriver.Stream?
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
@@ -136,22 +138,27 @@ final class SFTPClient: @unchecked Sendable {
     private var posixRename = false
     private var copyData = false
     private var pendingCleanup: [(String, Bool)] = []
-    init(localFilesystem: Bool = false, executable: URL = URL(fileURLWithPath: "/usr/bin/ssh"), arguments: [String], sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", sudoPassword: ((Bool) -> String?)? = nil) {
+    init(localFilesystem: Bool = false, executable: URL? = nil, arguments: [String], driver: LibSSHDriver? = nil, sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", sudoPassword: ((Bool) -> String?)? = nil) {
         self.localFilesystem = localFilesystem
+        self.driver = driver
         self.sudoPTYArguments = sudoPTYArguments
         self.sudoPassword = sudoPassword
         self.sudoReadyMarker = sudoReadyMarker
         self.executable = executable; self.arguments = arguments
     }
     func independentChannel() -> SFTPClient {
-        SFTPClient(localFilesystem: localFilesystem, executable: executable, arguments: arguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: sudoPassword)
+        SFTPClient(localFilesystem: localFilesystem, executable: executable, arguments: arguments, driver: driver, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: sudoPassword)
     }
 
     func perform<T>(_ action: @escaping (SFTPClient) throws -> T) async throws -> T {
         try Task.checkCancellation()
         return try await withCheckedThrowingContinuation { continuation in
-            lock.lock(); cancelled = false; busy = true; generation = UUID(); lock.unlock()
+            lock.lock(); let submitted = generation; lock.unlock()
             queue.async { [self] in
+                lock.lock()
+                cancelled = submitted != generation
+                busy = true
+                lock.unlock()
                 do {
                     try checkCancellation(); try connect(); try cleanup()
                     let result = try action(self)
@@ -166,19 +173,20 @@ final class SFTPClient: @unchecked Sendable {
         }
     }
     func cancel() {
-        lock.lock(); cancelled = true; paused = false; lock.broadcast(); let token = generation; lock.unlock()
+        lock.lock(); generation = UUID(); cancelled = true; paused = false; lock.broadcast(); let token = generation; lock.unlock()
         // Healthy transfers stop cooperatively and remove their staged files.
         // A stalled network read gets its own mux client killed, never the master.
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self else { return }
             self.lock.lock()
+            if self.busy && self.cancelled && self.generation == token { self.stream?.cancel() }
             let pid = self.busy && self.cancelled && self.generation == token ? self.process?.processIdentifier : nil
             self.lock.unlock()
             if let pid, pid > 0 { _ = kill(pid, SIGKILL) }
         }
     }
     func shutdown() {
-        lock.lock(); closed = true; cancelled = true; paused = false; lock.broadcast(); let pid = process?.processIdentifier; lock.unlock()
+        lock.lock(); closed = true; cancelled = true; paused = false; lock.broadcast(); stream?.cancel(); let pid = process?.processIdentifier; lock.unlock()
         if let pid, pid > 0 { _ = kill(pid, SIGTERM) }
         queue.async { [self] in disconnectProcess() }
     }
@@ -211,24 +219,28 @@ final class SFTPClient: @unchecked Sendable {
         let cleaner: SFTPClient
         if sudoPassword != nil {
             let password = cleanupPassword
-            cleaner = SFTPClient(localFilesystem: localFilesystem, executable: executable, arguments: arguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: { rejected in rejected ? nil : password })
+            cleaner = SFTPClient(localFilesystem: localFilesystem, executable: executable, arguments: arguments, driver: driver, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: { rejected in rejected ? nil : password })
         } else { cleaner = independentChannel() }
         let timeout = DispatchWorkItem { cleaner.shutdown() }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + (whileConnected ? 120 : 3), execute: timeout)
         defer { timeout.cancel(); cleaner.shutdown() }
-        let remaining = try? await cleaner.perform { client in
-            var remaining: [String] = []
-            for (path, directory) in paths.reversed() {
-                do {
-                    try client.checkCancellation()
-                    try client.removeStagedItem(path, directory: directory)
-                } catch let error as SFTPStatus where error.code == 2 {
-                    continue
-                } catch {
-                    remaining.append(path)
+        let remaining = try? await withTaskCancellationHandler {
+            try await cleaner.perform { client in
+                var remaining: [String] = []
+                for (path, directory) in paths.reversed() {
+                    do {
+                        try client.checkCancellation()
+                        try client.removeStagedItem(path, directory: directory)
+                    } catch let error as SFTPStatus where error.code == 2 {
+                        continue
+                    } catch {
+                        remaining.append(path)
+                    }
                 }
+                return remaining
             }
-            return remaining
+        } onCancel: {
+            cleaner.shutdown()
         }
         let failures = remaining ?? paths.map { $0.0 }
         let removed = Set(paths.map { $0.0 }).subtracting(failures)
@@ -270,6 +282,23 @@ final class SFTPClient: @unchecked Sendable {
     }
     private func connectProcess() throws {
         try checkCancellation()
+        if let driver {
+            let args = usingSudoPTY ? sudoPTYArguments : arguments
+            let stream = try driver.open(command: sudoPassword == nil ? nil : args?.last, tty: usingSudoPTY)
+            lock.lock()
+            if closed || cancelled { lock.unlock(); stream.cancel(); throw CancellationError() }
+            self.stream = stream
+            lock.unlock()
+            input = stream.input
+            output = stream.output
+            if let sudoPassword { try authorizeSudo(diagnostics: stream.diagnostics, password: sudoPassword) }
+        } else {
+            try launchProcess()
+        }
+        try initializeProtocol()
+    }
+    private func launchProcess() throws {
+        guard let executable else { throw MutyError("SFTP transport unavailable.") }
         let process = Process(), incoming = Pipe(), outgoing = Pipe(), diagnostics = Pipe()
         guard fcntl(incoming.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -286,6 +315,8 @@ final class SFTPClient: @unchecked Sendable {
         catch { lock.unlock(); throw error }
         input = incoming.fileHandleForWriting; output = outgoing.fileHandleForReading
         if let sudoPassword { try authorizeSudo(diagnostics: diagnostics.fileHandleForReading, password: sudoPassword) }
+    }
+    private func initializeProtocol() throws {
         var packet = SFTPPacket(); packet.byte(1); packet.u32(3); try send(packet)
         var response = try receive()
         guard try response.byte() == 2, try response.u32() == 3 else { throw MutyError("This server does not support SFTP v3.") }
@@ -353,7 +384,7 @@ final class SFTPClient: @unchecked Sendable {
         }
     }
     private func disconnectProcess() {
-        lock.lock(); let process = self.process; self.process = nil; lock.unlock()
+        lock.lock(); let process = self.process; self.process = nil; stream?.cancel(); stream = nil; lock.unlock()
         if let process, process.isRunning { process.terminate() }
         try? input?.close(); try? output?.close(); input = nil; output = nil; initiated = false; posixRename = false; copyData = false
         if let process {
@@ -535,12 +566,13 @@ final class SFTPClient: @unchecked Sendable {
         try checkCancellation()
         let directory = try handle(11) { $0.string(path) }
         let directoryProcess = process
+        let directoryStream = stream
         defer {
             if waitForClose {
                 try? close(directory)
             } else {
                 queue.async { [self] in
-                    guard initiated, process === directoryProcess else { return }
+                    guard initiated, process === directoryProcess, stream === directoryStream else { return }
                     do { try close(directory) }
                     catch { disconnectProcess() }
                 }
@@ -691,7 +723,7 @@ final class SFTPClient: @unchecked Sendable {
     }
     private var unconfirmedSSHRemoval = false
 
-    func removeDirectoryViaSSH(_ path: String, arguments: [String],
+    func removeDirectoryViaSSH(_ path: String,
                                elevate: Bool = false, sudoPassword: String? = nil) throws -> Bool {
         guard !localFilesystem, path.hasPrefix("/"), path != "/",
               !path.contains("\0") else { throw MutyError("Invalid remote directory.") }
@@ -727,53 +759,14 @@ final class SFTPClient: @unchecked Sendable {
         } else {
             prefix = ""
         }
+        guard let driver else { return false }
         func runSSH(mode: String, tty: Bool) throws -> (status: Int32, requiresTTY: Bool) {
-            var options = arguments
-            if tty, let index = options.firstIndex(of: "-T") { options[index] = "-tt" }
             let terminalSetup = tty ? "stty -echo -ixon || exit 81; " : ""
             let command = terminalSetup + prefix + "sh -c " + [script, "muty-remove", path, token, mode].map(SSHNetworking.quote).joined(separator: " ")
-            let input = password.map { _ in Pipe() }
-            if let input, fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            let ssh = Process()
-            ssh.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            ssh.arguments = options + [command]
-            let diagnostics = elevate && !tty && mode == "probe" ? Pipe() : nil
-            ssh.standardInput = input.map { $0 as Any } ?? FileHandle.nullDevice
-            ssh.standardOutput = FileHandle.nullDevice
-            ssh.standardError = diagnostics.map { $0 as Any } ?? FileHandle.nullDevice
             try checkCancellation()
-            try ssh.run()
             if mode == "remove" { hasUnconfirmedSSHRemoval = true }
-
-            let deadline = ContinuousClock.now.advanced(by: .seconds(mode == "probe" ? 5 : 120))
-            do {
-                if let input, let password {
-                    defer { try? input.fileHandleForWriting.close() }
-                    try input.fileHandleForWriting.write(contentsOf: Data((password + "\n").utf8))
-                }
-                while ssh.isRunning {
-                    try checkCancellation()
-                    guard ContinuousClock.now < deadline else {
-                        throw MutyError("SSH removal timed out. Check what remains on the server.")
-                    }
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            } catch {
-                if ssh.isRunning { ssh.terminate() }
-                throw error
-            }
-            try checkCancellation()
-            var requiresTTY = false
-            if let diagnostics {
-                let reader = diagnostics.fileHandleForReading
-                if fcntl(reader.fileDescriptor, F_SETFL, O_NONBLOCK) != -1,
-                   let data = try? reader.read(upToCount: 4096) {
-                    requiresTTY = String(decoding: data, as: UTF8.self).contains("must have a tty")
-                }
-            }
-            return (ssh.terminationStatus, requiresTTY)
+            return try driver.execute(command, tty: tty, password: password,
+                                      timeout: mode == "probe" ? 5 : 120, checkCancellation: checkCancellation)
         }
 
         // Only the probe is allowed to fall back. The destructive request can
@@ -1307,8 +1300,11 @@ final class SFTPClient: @unchecked Sendable {
         try status(9) { $0.string(path); $0.u32(4); $0.u32(mode) }
     }
     func readDocument(_ path: String) throws -> RemoteTextSnapshot {
-        guard let before = try attributes(path), before.isRegular, !before.isSymlink else {
-            throw MutyError("Only regular files can be opened in the editor.")
+        guard let before = try attributes(path) else {
+            throw MutyError("The file no longer exists.")
+        }
+        guard before.isRegular, !before.isSymlink else {
+            throw TextDocumentReadError.nonRegularFile
         }
         guard let size = before.size, size <= RemoteTextSnapshot.maximumBytes else {
             throw MutyError("The editor supports files up to 1 MiB.")

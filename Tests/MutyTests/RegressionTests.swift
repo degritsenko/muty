@@ -1,3 +1,4 @@
+import Observation
 import Foundation
 import AppKit
 import SwiftUI
@@ -34,15 +35,6 @@ private final class DisposableCredentials: CredentialStore {
     func delete(id: UUID) throws {}
 }
 
-private final class PTYObserver: NSObject, LocalProcessTerminalViewDelegate {
-    var ended = false
-    var status: Int32?
-    func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
-    func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
-    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-    func processTerminated(source: TerminalView, exitCode: Int32?) { status = exitCode; ended = true }
-}
-
 final class RegressionTests {
     @MainActor func testFilesBrowserCopyEntryPoint() throws {
         _ = NSApplication.shared
@@ -69,8 +61,12 @@ final class RegressionTests {
         try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
         browser.localSelection = [browser.localFiles.first { $0.name == "demo" }!.id]
         var started = false
-        let observation = queue.$running.sink { if $0 { started = true } }
-        defer { observation.cancel() }
+        assert(!queue.running)
+        withObservationTracking {
+            _ = queue.running
+        } onChange: {
+            MainActor.assumeIsolated { started = true }
+        }
         DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
         browser.uploadSelection()
         try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
@@ -103,14 +99,21 @@ final class RegressionTests {
         try runSFTPTest { await refresh?.value }
         browser.localSelection = [browser.localFiles.first { $0.name == "cancellable" }!.id]
         var paused = false
-        let progressObservation = browser.$progress.sink { value in
-            guard let value, value.bytes > 0, !paused else { return }
+        @MainActor func pauseOnProgress() {
+            let bytes = withObservationTracking {
+                browser.progress?.bytes ?? 0
+            } onChange: {
+                Task { @MainActor in
+                    if !paused { pauseOnProgress() }
+                }
+            }
+            guard bytes > 0 else { return }
             paused = true
             browser.pauseTransfers()
             assert(queue.running && queue.paused)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { browser.cancel() }
         }
-        defer { progressObservation.cancel() }
+        pauseOnProgress()
         browser.copyFiles(browser.localSelection, remote: false, cut: false)
         browser.pasteFiles(remote: true)
         try runSFTPTest { while browser.busy || browser.loadingLocal || queue.paused { try await Task.sleep(for: .milliseconds(5)) } }
@@ -366,10 +369,18 @@ final class RegressionTests {
         let original = try Data(contentsOf: source)
         let file = directory.appendingPathComponent("muty/known_hosts")
         let store = KnownHostsStore(file: file)
-        let imported = try store.importFrom(source)
-        let repeated = try store.importFrom(source)
+        do { _ = try store.importFrom(source); fatalError("Unsupported host keys must reject the entire import") }
+        catch is MutyError {}
+        assert(!FileManager.default.fileExists(atPath: file.path))
+        let plain = directory.appendingPathComponent("plain")
+        try Data(("host.invalid " + publicKey + "\n").utf8).write(to: plain)
+        let imported = try store.importFrom(plain)
+        let repeated = try store.importFrom(plain)
         let preserved = try Data(contentsOf: source)
-        assert(imported == 3 && repeated == 0 && preserved == original)
+        assert(imported == 1 && repeated == 0 && preserved == original)
+        // Existing stores with unsupported records remain inspectable and editable.
+        try original.write(to: file)
+        store.reload()
         assert(store.entries.count == 3 && store.entries.contains { $0.marker == "@revoked" })
         assert(store.entries.contains { $0.marker == "@cert-authority" })
         assert(store.entries.contains { $0.hosts.hasPrefix("|1|") && $0.matches("host.invalid") })
@@ -380,18 +391,8 @@ final class RegressionTests {
         assert(store.entries.count == 2)
         let afterRemoval = try Data(contentsOf: source)
         assert(afterRemoval == original)
-        var profile = SessionProfile(); profile.user = "tester"
-        let options = try SSHNetworking.transportArguments(profile, knownHostsFile: file)
-        let process = Process(), output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = options + ["-G", "host.invalid"]
-        process.standardOutput = output; process.standardError = FileHandle.nullDevice
-        try process.run()
-        let config = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        assert(process.terminationStatus == 0)
-        assert(config.contains("userknownhostsfile " + file.path))
-        assert(config.contains("globalknownhostsfile /dev/null"))
+        do { try SSHHostKeyStore.validate(file: file); fatalError("Unsupported host key accepted") }
+        catch let error as MutyError { assert(error.localizedDescription.contains("line 2: Revoked")) }
         let link = directory.appendingPathComponent("symlink")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
         do { try KnownHostsStore.prepare(file: link); fatalError("Host-key symlinks must be rejected") }
@@ -477,120 +478,6 @@ final class RegressionTests {
         assert(model.profiles.count == 1)
     }
 
-    @MainActor func testRealBrokerAndHelper() throws {
-        let credentials = DisposableCredentials()
-        let broker = AskpassBroker(credentials: credentials)
-        let env = try broker.start(connectionID: UUID(), profileID: UUID())
-        defer { broker.stop() }
-        let path = env["MUTY_ASKPASS_SOCKET"]!
-        let helper = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("muty-askpass")
-        func invoke(_ prompt: String, token: String? = nil) throws -> (Int32, Data) {
-            let process = Process()
-            process.executableURL = helper
-            process.arguments = [prompt]
-            var environment = ProcessInfo.processInfo.environment
-            environment.merge(env) { _, new in new }
-            environment["SSH_ASKPASS_PROMPT"] = ""
-            if let token { environment["MUTY_ASKPASS_TOKEN"] = token }
-            process.environment = environment
-            let output = Pipe(); process.standardOutput = output; process.standardError = Pipe()
-            try process.run()
-            let deadline = Date().addingTimeInterval(5)
-            while process.isRunning && Date() < deadline {
-                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
-            }
-            guard !process.isRunning else {
-                process.terminate(); broker.stop(); process.waitUntilExit()
-                throw MutyError("Broker helper timed out")
-            }
-            return (process.terminationStatus, output.fileHandleForReading.readDataToEndOfFile())
-        }
-        let invalid = try invoke("tester@localhost's password: ", token: "wrong")
-        assert(invalid.0 != 0 && invalid.1.isEmpty && credentials.reads == 0)
-        let passphrase = try invoke("Enter passphrase for key '/tmp/key': ")
-        assert(passphrase.0 != 0 && passphrase.1.isEmpty && credentials.reads == 0)
-        let first = try invoke("tester@localhost's password: ")
-        assert(first.0 == 0 && first.1 == Data("throwaway-broker-secret\n".utf8))
-        assert(credentials.reads == 1)
-        let replay = try invoke("tester@localhost's password: ")
-        assert(replay.0 != 0 && replay.1.isEmpty && credentials.reads == 1)
-        broker.stop()
-        assert(!FileManager.default.fileExists(atPath: path))
-        assert(!FileManager.default.fileExists(atPath: URL(fileURLWithPath: path).deletingLastPathComponent().path))
-    }
-
-    @MainActor func testBrokerRestartRevokesSocket() throws {
-        let broker = AskpassBroker(credentials: LockedCredentials())
-        defer { broker.stop() }
-        var previous: String?
-        var tokens = Set<String>()
-        for _ in 0..<50 {
-            let environment = try broker.start(connectionID: UUID(), profileID: UUID())
-            if let previous { assert(!FileManager.default.fileExists(atPath: previous)) }
-            let path = environment["MUTY_ASKPASS_SOCKET"]!
-            assert(FileManager.default.fileExists(atPath: path))
-            let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as! NSNumber
-            assert(mode.intValue == 0o600)
-            assert(tokens.insert(environment["MUTY_ASKPASS_TOKEN"]!).inserted)
-            previous = path
-        }
-        broker.stop(); broker.stop()
-        assert(!FileManager.default.fileExists(atPath: previous!))
-    }
-
-    @MainActor func testPasswordRetryAndCancellation() throws {
-        let credentials = BulkForgetCredentials()
-        let broker = AskpassBroker(credentials: credentials)
-        let helper = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("muty-askpass")
-        defer { broker.stop() }
-        func invoke(_ environment: [String: String], _ prompt: String) throws -> (Int32, String) {
-            let process = Process(), output = Pipe()
-            process.executableURL = helper
-            process.arguments = [prompt]
-            var env = ProcessInfo.processInfo.environment
-            env.merge(environment) { _, new in new }
-            env["SSH_ASKPASS_PROMPT"] = ""
-            process.environment = env
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            let deadline = Date().addingTimeInterval(5)
-            while process.isRunning && Date() < deadline {
-                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
-            }
-            guard !process.isRunning else {
-                process.terminate(); broker.stop(); process.waitUntilExit()
-                throw MutyError("Askpass helper timed out")
-            }
-            return (process.terminationStatus, String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
-        }
-        let passwordPrompt = "tester@localhost's password: "
-        var retryFlags: [Bool] = []
-        broker.interactivePrompt = { _, _, _, retry in
-            retryFlags.append(retry)
-            return retryFlags.count == 1 ? "wrong-test-password" : "correct-test-password"
-        }
-        let firstEnvironment = try broker.start(connectionID: UUID(), profileID: UUID())
-        let first = try invoke(firstEnvironment, passwordPrompt)
-        let second = try invoke(firstEnvironment, passwordPrompt)
-        guard first.0 == 0, second.0 == 0, retryFlags == [false, true] else {
-            throw MutyError("Interactive password retry state was not preserved")
-        }
-        let passphrase = try invoke(firstEnvironment, "Enter passphrase for key '/tmp/key': ")
-        guard passphrase.0 == 0, retryFlags == [false, true, false] else {
-            throw MutyError("Password warning leaked to passphrase prompt")
-        }
-        var cancelledPrompts = 0
-        broker.interactivePrompt = { _, _, _, _ in cancelledPrompts += 1; return nil }
-        let secondEnvironment = try broker.start(connectionID: UUID(), profileID: UUID())
-        let cancelled = try invoke(secondEnvironment, passwordPrompt)
-        let repeated = try invoke(secondEnvironment, passwordPrompt)
-        guard cancelled.0 != 0, repeated.0 != 0, cancelled.1.isEmpty, repeated.1.isEmpty,
-              cancelledPrompts == 1 else {
-            throw MutyError("Cancelled authentication reopened a password prompt")
-        }
-    }
-
     @MainActor func testRestoreSavedPasswordIntoEmptyStore() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -620,16 +507,28 @@ final class RegressionTests {
         }
     }
 
-    @MainActor func testSFTPUnicodeDeletion() throws {
+    private func disposableSSHProfile() throws -> (SessionProfile, URL) {
         let env = ProcessInfo.processInfo.environment
-        guard let fixtures = env["MUTY_TEST_FIXTURES"], let port = env["MUTY_TEST_PORT"] else {
-            throw MutyError("Unicode deletion test requires the disposable SSH server.")
+        guard let fixtures = env["MUTY_TEST_FIXTURES"], let port = env["MUTY_TEST_PORT"].flatMap(Int.init) else {
+            throw MutyError("Test requires the disposable SSH server.")
         }
-        let client = SFTPClient(arguments: [
-            "-F", "/dev/null", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UserKnownHostsFile=" + fixtures + "/known_hosts",
-            "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-            "-p", port, "-i", fixtures + "/client", "-s", "tester@127.0.0.1", "sftp"
-        ])
+        var profile = SessionProfile()
+        profile.host = "127.0.0.1"; profile.port = port; profile.user = "tester"
+        profile.authentication = .identityFile; profile.identityFile = fixtures + "/client"
+        return (profile, URL(fileURLWithPath: fixtures + "/known_hosts"))
+    }
+
+    @MainActor func testSFTPUnicodeDeletion() throws {
+        let (identityProfile, knownHosts) = try disposableSSHProfile()
+        var profile = identityProfile
+        profile.sshEnabled = false
+        profile.sftpEnabled = true
+        let driver = try LibSSHDriver(profile: profile, hosts: knownHosts, ask: { _ in
+            throw MutyError("Unexpected authentication or host key prompt.")
+        }, notify: { _ in })
+        driver.start(cols: 80, rows: 24)
+        defer { driver.stop {} }
+        let client = SFTPClient(arguments: [], driver: driver)
         defer { client.shutdown() }
         let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data("fixture".utf8).write(to: source)
@@ -691,33 +590,33 @@ final class RegressionTests {
     }
 
     @MainActor func testPTYSSH() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let port = env["MUTY_TEST_PORT"], let fixtures = env["MUTY_TEST_FIXTURES"] else {
-            throw MutyError("PTY test requires disposable stand")
-        }
-        let view = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
-        let observer = PTYObserver(); view.processDelegate = observer
-        view.startProcess(executable: "/usr/bin/ssh", args: [
-            "-F", "/dev/null", "-o", "GlobalKnownHostsFile=/dev/null", "-tt", "-p", port, "-i", fixtures + "/client",
-            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
-            "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + fixtures + "/known_hosts",
-            "tester@127.0.0.1", "test -t 0 && stty size && printf 'MUTY_PTY_OK Привет\\n'"
-        ], environment: ["PATH=/usr/bin:/bin", "TERM=xterm-256color", "LC_ALL=en_US.UTF-8"])
-        let pid = view.process.shellPid
-        defer { if !observer.ended { view.terminate() } }
+        let (profile, knownHosts) = try disposableSSHProfile()
+        let connection = SSHConnection(profile: profile, manual: false, credentials: LockedCredentials(), knownHostsFile: knownHosts)
+        defer { connection.disconnect() }
+        connection.terminal.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+        connection.start()
+        try waitForInteractiveShell(connection)
+        let target = connection.terminal.inputTarget
+        guard case .native? = target else { throw MutyError("Expected the libssh terminal.") }
+
+        // Keep the marker split in the command so terminal echo cannot satisfy the check.
+        let command = "test -t 0 && stty size && printf '%s%s Привет\\n' MUTY_PTY_ OK"
+        connection.terminal.send(txt: command + "\n")
         let deadline = Date().addingTimeInterval(12)
-        while !observer.ended && Date() < deadline {
+        while connection.running && Date() < deadline {
+            let output = String(decoding: connection.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+            if output.contains("MUTY_PTY_OK Привет") { break }
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
-        guard observer.ended else { throw MutyError("PTY SSH timeout") }
-        // Allow ordered terminal data callbacks to finish after process exit.
-        for _ in 0..<10 { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
-        let output = String(decoding: view.getTerminal().getBufferAsData(), as: UTF8.self)
-        guard observer.status == 0, output.contains("MUTY_PTY_OK Привет") else {
-            throw MutyError("PTY SSH failed: status \(observer.status.map(String.init) ?? "nil")")
+        let output = String(decoding: connection.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+        guard output.contains("MUTY_PTY_OK Привет") else { throw MutyError("libssh PTY command failed.") }
+
+        connection.terminal.send(txt: "exit\n")
+        let exitDeadline = Date().addingTimeInterval(12)
+        while !shellStopped(connection, target) && Date() < exitDeadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
-        assert(pid > 0)
-        assert(kill(pid, 0) == -1 && errno == ESRCH)
+        guard shellStopped(connection, target) else { throw MutyError("libssh PTY did not close.") }
     }
 
     @MainActor func testIsolatedHostKeyConnections() throws {
@@ -755,7 +654,7 @@ final class RegressionTests {
             var target = jump
             target.id = UUID(); target.sftpEnabled = true
             if throughJump { target.port = 22; target.jumpHostID = jump.id }
-            let connection = SSHConnection(profile: target, manual: false, credentials: LockedCredentials(), knownHostsFile: file, sshOptions: ["-v"])
+            let connection = SSHConnection(profile: target, manual: false, credentials: LockedCredentials(), knownHostsFile: file)
             connection.resolveJumpProfile = { _ in jump }
             defer {
                 connection.disconnect()
@@ -769,9 +668,8 @@ final class RegressionTests {
                 _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
             }
             if rejected {
-                let output = String(decoding: connection.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
                 guard !connection.running, !connection.transportReady,
-                      output.contains("HOST IDENTIFICATION HAS CHANGED") || output.contains("Host key verification failed") else {
+                      connection.error?.contains("SSH host key changed") == true else {
                     throw MutyError("Changed host key was not rejected: " + scenario)
                 }
             } else {
@@ -796,12 +694,20 @@ final class RegressionTests {
         }
     }
 
+    @MainActor private func shellStopped(_ connection: SSHConnection, _ target: ReconnectTerminalView.InputTarget?) -> Bool {
+        guard connection.disconnectFinished, let target else { return false }
+        switch target {
+        case .native: return connection.terminal.inputTarget == nil
+        case .process(let pid): return pid > 0 && kill(pid, 0) == -1 && errno == ESRCH
+        }
+    }
+
     @MainActor private func waitForInteractiveShell(_ connection: SSHConnection) throws {
         let deadline = Date().addingTimeInterval(12)
-        while connection.running && connection.terminal.process.shellPid <= 0 && Date() < deadline {
+        while connection.running && connection.terminal.inputTarget == nil && Date() < deadline {
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
-        guard connection.running, connection.terminal.process.shellPid > 0 else {
+        guard connection.running, connection.terminal.inputTarget != nil else {
             throw MutyError("Interactive shell did not start: " + (connection.error ?? connection.status))
         }
     }
@@ -861,7 +767,7 @@ final class RegressionTests {
             return
         }
         try waitForInteractiveShell(connection)
-        let pid = connection.terminal.process.shellPid
+        let shell = connection.terminal.inputTarget
         connection.terminal.send(txt: "printf 'MUTY_FULL_CHAIN_OK\\n'\n")
         let deadline = Date().addingTimeInterval(12)
         var succeeded = false
@@ -876,11 +782,11 @@ final class RegressionTests {
         guard succeeded else { throw MutyError("Full password chain did not produce command output: \(connection.status)") }
         connection.disconnect()
         let cleanupDeadline = Date().addingTimeInterval(4)
-        while Date() < cleanupDeadline && kill(pid, 0) == 0 {
+        while Date() < cleanupDeadline && !shellStopped(connection, shell) {
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
         assert(!connection.running)
-        assert(kill(pid, 0) == -1 && errno == ESRCH)
+        assert(shellStopped(connection, shell))
         assert(connection.status == "Disconnected")
     }
 
@@ -927,10 +833,23 @@ final class RegressionTests {
         let second = SSHConnection(profile: profile, manual: false, credentials: LockedCredentials(), knownHostsFile: knownHosts)
         let all = [waiting, first, second]
         defer { all.forEach { $0.disconnect() } }
+        let application = NSApplication.shared
+        var prompts = 0
+        let cancelPrompt = Timer(timeInterval: 0.02, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                guard let panel = application.modalWindow as? NativeSSHPasswordPanel else { return }
+                prompts += 1
+                panel.cancel(nil)
+            }
+        }
+        RunLoop.main.add(cancelPrompt, forMode: .modalPanel)
+        defer { cancelPrompt.invalidate() }
+        first.terminal.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+        second.terminal.frame = first.terminal.frame
         all.forEach { $0.start() }
         try waitForInteractiveShell(first)
         try waitForInteractiveShell(second)
-        let pids = all.map { $0.terminal.process.shellPid }
+        let shells = all.map { $0.terminal.inputTarget }
         func output(_ c: SSHConnection) -> String {
             String(decoding: c.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
         }
@@ -948,11 +867,13 @@ final class RegressionTests {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines) == value
             }
         }
-        guard wait({ output(waiting).contains("password:") && marker(first, "PARALLEL_ONE") && marker(second, "PARALLEL_TWO") }) else {
-            throw MutyError("Parallel/auth-prompt setup failed")
+        guard wait({ prompts == 1 && !waiting.running && marker(first, "PARALLEL_ONE") && marker(second, "PARALLEL_TWO") }) else {
+            let states = all.map { $0.error ?? $0.status }.joined(separator: ", ")
+            let markers = [marker(first, "PARALLEL_ONE"), marker(second, "PARALLEL_TWO")]
+            throw MutyError("Parallel setup failed. Prompts=\(prompts), markers=\(markers), sessions=\(states)")
         }
-        waiting.disconnect(); first.disconnect()
-        guard wait({ waiting.disconnectFinished && first.disconnectFinished && kill(pids[1], 0) == -1 }) else {
+        first.disconnect()
+        guard wait({ waiting.disconnectFinished && shellStopped(first, shells[1]) }) else {
             throw MutyError("Cancelled sessions leaked processes")
         }
         assert(second.running)
@@ -990,7 +911,7 @@ final class RegressionTests {
         second.terminal.send(txt: "printf 'PASTE_ONE\\n'\nprintf 'PASTE_TWO\\n'\n")
         guard wait({ marker(second, "PASTE_ONE") && marker(second, "PASTE_TWO") }) else { throw MutyError("multiline terminal input failed") }
         second.disconnect()
-        guard wait({ kill(pids[2], 0) == -1 }) else { throw MutyError("Final child leaked") }
+        guard wait({ shellStopped(second, shells[2]) }) else { throw MutyError("Final child leaked") }
     }
 
     @MainActor func testServerTermination(blackhole: Bool = false) throws {
@@ -1003,12 +924,11 @@ final class RegressionTests {
         profile.host = "127.0.0.1"; profile.port = port; profile.user = "tester"
         profile.authentication = .identityFile; profile.identityFile = fixtures + "/client"
         let c = SSHConnection(profile: profile, manual: false, credentials: LockedCredentials(),
-            knownHostsFile: URL(fileURLWithPath: fixtures + "/known_hosts"),
-            sshOptions: ["-o", "ServerAliveInterval=1", "-o", "ServerAliveCountMax=2"])
+            knownHostsFile: URL(fileURLWithPath: fixtures + "/known_hosts"))
         defer { c.disconnect() }
         c.start()
         try waitForInteractiveShell(c)
-        let pid = c.terminal.process.shellPid
+        let shell = c.terminal.inputTarget
         c.terminal.send(txt: "printf 'NETWORK_READY\\n'\n")
         let deadline = Date().addingTimeInterval(10)
         var ready = false
@@ -1023,13 +943,13 @@ final class RegressionTests {
         stop.arguments = ["docker", blackhole ? "pause" : "kill", container]
         stop.standardOutput = FileHandle.nullDevice; stop.standardError = FileHandle.nullDevice
         try stop.run()
-        let end = Date().addingTimeInterval(8)
-        while (c.running || !c.disconnectFinished || kill(pid, 0) == 0 || stop.isRunning) && Date() < end {
+        let end = Date().addingTimeInterval(blackhole ? 70 : 8)
+        while (c.running || !shellStopped(c, shell) || stop.isRunning) && Date() < end {
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
         guard !stop.isRunning, stop.terminationStatus == 0 else { throw MutyError("Could not stop disposable server") }
-        assert(!c.running && c.error == nil && c.status == "Disconnected")
-        assert(pid > 0 && kill(pid, 0) == -1 && errno == ESRCH)
+        assert(!c.running && c.status == "Disconnected")
+        assert(shellStopped(c, shell))
     }
 
     @MainActor func testManagedKeysPreserveEncryptionAndPermissions() throws {
@@ -1095,13 +1015,13 @@ final class RegressionTests {
         assert(profile.authentication == .password)
         assert(!profile.favorite)
         var legacyCombined = profile
-        legacyCombined.authentication = .agentAndPassword
+        legacyCombined.authentication = .keyAndPassword
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("muty-legacy-combined-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ProfileStore(directory: directory)
         try store.save([legacyCombined])
         let loaded = try store.load()
-        assert(loaded.count == 1 && loaded[0].authentication == .agentAndPassword && loaded[0].keyID == nil)
+        assert(loaded.count == 1 && loaded[0].authentication == .keyAndPassword && loaded[0].keyID == nil)
         assert(!profile.x11Forwarding)
         var enabled = profile
         enabled.x11Forwarding = true
@@ -1174,8 +1094,7 @@ final class RegressionTests {
         var profile = SessionProfile()
         profile.host = "revocation.invalid"; profile.user = "tester"
         let connection = SSHConnection(profile: profile, manual: true, credentials: LockedCredentials(),
-                                       knownHostsFile: directory.appendingPathComponent("known_hosts"),
-                                       sshOptions: ["-o", "ProxyCommand=/usr/bin/false"])
+                                       knownHostsFile: directory.appendingPathComponent("known_hosts"))
         connection.start()
         defer { connection.disconnect() }
         assert(connection.running && !connection.transportReady)
@@ -1997,9 +1916,9 @@ final class RegressionTests {
         var tunnelProfile = SessionProfile()
         tunnelProfile.host = "tunnel-test.invalid"; tunnelProfile.user = "tester"
         tunnelProfile.forwards = [manuallyStarted, manuallyStopped]
-        let transport = try SSHSharedTransport(profile: tunnelProfile)
-        defer { try? FileManager.default.removeItem(at: transport.directory) }
-        let manager = ActiveTunnelManager(transport: transport, rules: tunnelProfile.forwards)
+        let driver = try LibSSHDriver(profile: tunnelProfile, hosts: directory.appendingPathComponent("known_hosts"),
+                                     ask: { _ in nil }, notify: { _ in })
+        let manager = ActiveTunnelManager(driver: driver, rules: tunnelProfile.forwards, reconnectOverrides: [:])
         // Model successful manual Start/Stop without opening any network listeners.
         manager.entries[0].active = true
         manager.entries[0].reconnectEnabled = true
@@ -2617,9 +2536,6 @@ final class RegressionTests {
             ("sessions.distinctFavoriteRowIdentity", tests.testFavoriteRowIdentityIsDistinct),
             ("profiles.corruptionPreservesFile", tests.testCorruptProfilesAreNotOverwritten),
             ("credentials.saveAsNeverOverwrites", tests.testRepeatedSaveAsNeverOverwritesProfile),
-            ("ipc.realBrokerHelperSingleUseAndCleanup", tests.testRealBrokerAndHelper),
-            ("ipc.restartRevokesSocketAndCapability", tests.testBrokerRestartRevokesSocket),
-            ("ipc.passwordRetryAndSingleCancel", tests.testPasswordRetryAndCancellation),
             ("keys.encryptedImportReferenceAndPermissions", tests.testManagedKeysPreserveEncryptionAndPermissions),
             ("terminal.outputHighlightRewriter", tests.testOutputHighlightRewriter),
             ("terminal.outputHighlightForegroundOnly", tests.testOutputHighlightForegroundOnly),
@@ -2629,7 +2545,7 @@ final class RegressionTests {
         ]
         if CommandLine.arguments.dropFirst().first == "integration.blackhole" {
             try tests.testServerTermination(blackhole: true)
-            print("PASS silent transport loss via paused test server and accelerated keepalive"); return
+            print("PASS silent transport loss via paused test server and SSH keepalive"); return
         }
         if CommandLine.arguments.dropFirst().first == "integration.parallel" {
             try tests.testAuthCancellationAndParallelSessions()

@@ -1,3 +1,4 @@
+import Observation
 import Foundation
 import AppKit
 import Darwin
@@ -10,10 +11,12 @@ struct SFTPBookmark: Codable, Identifiable {
     var directoryPath: String? = nil
 }
 
-@MainActor final class SFTPBookmarks: ObservableObject {
+@MainActor
+@Observable
+final class SFTPBookmarks {
     static let shared = SFTPBookmarks()
     static let filesDestination = "local-files"
-    @Published private(set) var byDestination: [String: [SFTPBookmark]]
+    private(set) var byDestination: [String: [SFTPBookmark]]
     private let key = "sftp-bookmarks"
 
     private(set) var loadError: String?
@@ -69,7 +72,9 @@ struct SFTPBookmark: Codable, Identifiable {
     }
 }
 
-@MainActor final class SFTPBrowserModel: ObservableObject {
+@MainActor
+@Observable
+final class SFTPBrowserModel {
     let id = UUID()
     let localOnly: Bool
     var leftTitle: String { localOnly ? "Left · Local" : "Local" }
@@ -79,15 +84,18 @@ struct SFTPBookmark: Codable, Identifiable {
     private let endpoint: String?
     private let sessionID: UUID
     let bookmarkDestination: String?
-    @Published private(set) var localPath = FileManager.default.homeDirectoryForCurrentUser.path
-    @Published private(set) var remotePath = ""
-    @Published private(set) var localFiles: [BrowserFile] = []
-    @Published private(set) var remoteFiles: [BrowserFile] = []
-    @Published private(set) var skippedRemoteNames = 0
-    @Published var localSelection = Set<String>()
-    @Published var remoteSelection = Set<String>()
+    private(set) var localPath = FileManager.default.homeDirectoryForCurrentUser.path
+    private(set) var remotePath = ""
+    // Avoid comparing entire listings and preserve changes to Unicode-equivalent filenames.
+    private(set) var localFilesRevision: UInt64 = 0
+    private(set) var localFiles: [BrowserFile] = [] { didSet { localFilesRevision &+= 1 } }
+    private(set) var remoteFilesRevision: UInt64 = 0
+    private(set) var remoteFiles: [BrowserFile] = [] { didSet { remoteFilesRevision &+= 1 } }
+    private(set) var skippedRemoteNames = 0
+    var localSelection = Set<String>()
+    var remoteSelection = Set<String>()
     private let hiddenFilesPreferenceKey: String?
-    @Published var showHidden = true {
+    var showHidden = true {
         didSet {
             guard showHidden != oldValue else { return }
             if let hiddenFilesPreferenceKey {
@@ -96,11 +104,11 @@ struct SFTPBookmark: Codable, Identifiable {
             localSelection = []; remoteSelection = []
         }
     }
-    @Published private(set) var operationID = UUID()
-    @Published private(set) var silentOperationID: UUID?
-    @Published var transferStatusDismissed = false
-    @Published private(set) var busy = false { didSet { if busy && !oldValue { operationID = UUID() } } }
-    @Published private(set) var copyingFiles = false {
+    private(set) var operationID = UUID()
+    private(set) var silentOperationID: UUID?
+    var transferStatusDismissed = false
+    private(set) var busy = false { didSet { if busy && !oldValue { operationID = UUID() } } }
+    private(set) var copyingFiles = false {
         didSet {
             if copyingFiles { startCopyBrowsing() }
             else {
@@ -110,67 +118,77 @@ struct SFTPBookmark: Codable, Identifiable {
         }
     }
     var canBrowse: Bool { !busy || copyingFiles }
-    @Published private(set) var loadingCopyDirectory = false
-    private var copyRefreshJob: Task<Void, Never>?
-    private var copyListingJob: Task<Void, Never>?
-    private var copyListingClient: SFTPClient?
-    private var copyDirectoryRequest = UUID()
-    @Published private(set) var disconnected = false
-    @Published var activePaneRemote = true
-    @Published private(set) var paneFocusRequest = UUID()
+    private(set) var loadingCopyDirectory = false
+    @ObservationIgnored private var copyRefreshJob: Task<Void, Never>?
+    @ObservationIgnored private var copyListingJob: Task<Void, Never>?
+    @ObservationIgnored private var copyListingClient: SFTPClient?
+    @ObservationIgnored private var navigationClient: SFTPClient?
+    @ObservationIgnored private var copyDirectoryRequest = UUID()
+    private(set) var disconnected = false
+    var activePaneRemote = true
+    private(set) var paneFocusRequest = UUID()
     func switchActivePane() {
         activePaneRemote.toggle()
+        focusActivePane()
+    }
+    func focusActivePane() {
         paneFocusRequest = UUID()
     }
-    @Published private(set) var filterFocusRequest = UUID()
+    private(set) var filterFocusRequest = UUID()
     func focusFilter() { filterFocusRequest = UUID() }
-    @Published private(set) var progress: SFTPProgress?
-    @Published private(set) var status = ""
-    @Published var error: String?
-    @Published private(set) var linkNotice: String?
-    private var linkNoticeTask: Task<Void, Never>?
+    private(set) var progress: SFTPProgress?
+    private(set) var status = ""
+    var error: String?
+    private(set) var temporaryNotice: String?
+    @ObservationIgnored private var temporaryNoticeTask: Task<Void, Never>?
 
     func showUnavailableLink(_ name: String) {
-        linkNoticeTask?.cancel()
-        linkNotice = "The target of “" + name + "” is unavailable."
-        linkNoticeTask = Task { [weak self] in
+        showTemporaryNotice("The target of “" + name + "” is unavailable.")
+    }
+
+    private func showTemporaryNotice(_ message: String) {
+        temporaryNoticeTask?.cancel()
+        temporaryNotice = message
+        temporaryNoticeTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(4)) }
             catch { return }
-            self?.linkNotice = nil
+            guard !Task.isCancelled else { return }
+            self?.temporaryNotice = nil
         }
     }
 
-    private var client: SFTPClient
-    private var sudoPasswordInMemory: String?
-    private var cleanupPassword: String?
-    private var sudoPrompt: NSAlert?
-    private var switchingClient: SFTPClient?
-    @Published private var channelCleanup: Task<[String], Never>?
-    var canCancelOperation: Bool { channelCleanup == nil }
+    @ObservationIgnored private var client: SFTPClient
+    @ObservationIgnored private var sudoPasswordInMemory: String?
+    @ObservationIgnored private var cleanupPassword: String?
+    @ObservationIgnored private var sudoPrompt: NSAlert?
+    @ObservationIgnored private var switchingClient: SFTPClient?
+    private var channelCleanup: Task<[String], Never>?
+    private var previousChannelCleanup: Task<[String], Never>?
+    var canCancelOperation: Bool { channelCleanup == nil && previousChannelCleanup == nil }
     private let normalClient: SFTPClient
     private let sudoArguments: [String]?
     private let sudoPTYArguments: [String]?
     private let sudoReadyMarker: String
     private let loginIsRoot: Bool
     var rootPrivileges: Bool { loginIsRoot || sudoEnabled }
-    @Published private(set) var sudoEnabled = false
+    private(set) var sudoEnabled = false
     var canSwitchSudo: Bool { !loginIsRoot && sudoArguments != nil && !busy && !loadingCopyDirectory && !disconnected && !removing && !transferQueue.running && !transferQueue.hasPending && editors.keys.allSatisfy({ !$0.remote }) && pendingMoveCleanup == nil }
-    private var job: Task<Void, Never>?
-    @Published private(set) var loadingLocal = false
-    private var localListingJob: Task<Void, Never>?
-    private var localListingRequest = UUID()
-    private var removalJob: Task<Void, Never>?
-    private var removalClient: SFTPClient?
-    private var removalNeedsRefresh = false
-    private var removalError: String?
-    @Published private(set) var removing = false { didSet { if removing && !oldValue { operationID = UUID() } } }
-    @Published private(set) var removalPath = ""
+    @ObservationIgnored private var job: Task<Void, Never>?
+    private(set) var loadingLocal = false
+    @ObservationIgnored private var localListingJob: Task<Void, Never>?
+    @ObservationIgnored private var localListingRequest = UUID()
+    @ObservationIgnored private var removalJob: Task<Void, Never>?
+    @ObservationIgnored private var removalClient: SFTPClient?
+    @ObservationIgnored private var removalNeedsRefresh = false
+    @ObservationIgnored private var removalError: String?
+    private(set) var removing = false { didSet { if removing && !oldValue { operationID = UUID() } } }
+    private(set) var removalPath = ""
     private struct EditorKey: Hashable {
         let path: String
         let readOnly: Bool
         var remote = true
     }
-    @Published private var editors: [EditorKey: RemoteTextEditor] = [:]
+    private var editors: [EditorKey: RemoteTextEditor] = [:]
     var openEditorCount: Int { editors.count }
 
     func activateEditorIfOpen() {
@@ -228,7 +246,7 @@ struct SFTPBookmark: Codable, Identifiable {
             throw MutyError(message)
         }
     }
-    private weak var app: AppModel?
+    @ObservationIgnored private weak var app: AppModel?
     var visibleLocal: [BrowserFile] { localFiles.filter { showHidden || !$0.name.hasPrefix(".") } }
     var visibleRemote: [BrowserFile] { remoteFiles.filter { showHidden || !$0.name.hasPrefix(".") } }
     init(localOnly: Bool = false, sudoArguments: [String]? = nil, sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", loginIsRoot: Bool = false, client: SFTPClient, app: AppModel, sessionID: UUID, transferQueue: SFTPTransferQueue, endpoint: String? = nil, jumpEndpoint: String? = nil, temporary: Bool = false, filesProfileID: UUID? = nil, filesShowHidden: Bool? = nil) {
@@ -271,7 +289,7 @@ struct SFTPBookmark: Codable, Identifiable {
     func toggleSudo() {
         guard canSwitchSudo, let sudoArguments else { return }
         let enabling = !sudoEnabled
-        let candidate = enabling ? SFTPClient(arguments: sudoArguments, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: { [weak self] rejected in
+        let candidate = enabling ? SFTPClient(arguments: sudoArguments, driver: normalClient.driver, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: { [weak self] rejected in
             DispatchQueue.main.sync {
                 guard let self, !self.disconnected else { return nil }
                 if rejected { self.sudoPasswordInMemory = nil }
@@ -314,10 +332,12 @@ struct SFTPBookmark: Codable, Identifiable {
                 applyRemoteDirectory(result)
                 status = "Finishing previous SFTP channel…"
                 let cleanup = Task { await previousClient.closeAndCleanStagedFiles(cleanupPassword: previousPassword) }
-                channelCleanup = cleanup
+                previousChannelCleanup = cleanup
                 let remaining = await cleanup.value
-                channelCleanup = nil
-                if !remaining.isEmpty { self.error = Self.incompleteCleanup(remaining) }
+                if !disconnected {
+                    previousChannelCleanup = nil
+                    if !remaining.isEmpty { self.error = Self.incompleteCleanup(remaining) }
+                }
                 if !disconnected { status = enabling ? "SFTP · root" : "SFTP connected" }
             } catch is CancellationError { candidate.shutdown(); if enabling { sudoPasswordInMemory = nil }; status = "Cancelled" }
             catch { candidate.shutdown(); if enabling { sudoPasswordInMemory = nil }; self.error = error.localizedDescription; status = "Failed" }
@@ -442,8 +462,13 @@ struct SFTPBookmark: Codable, Identifiable {
             }
             return
         }
+        // Interrupt the long cleanup, then retry only outstanding items with the shutdown timeout.
+        channelCleanup?.cancel()
         _ = await channelCleanup?.value
-        let remaining = await client.closeAndCleanStagedFiles(cleanupPassword: password)
+        let previous = await previousChannelCleanup?.value ?? []
+        previousChannelCleanup = nil
+        let current = await client.closeAndCleanStagedFiles(cleanupPassword: password)
+        let remaining = previous + current
         if !remaining.isEmpty { app?.reportCleanupError(Self.incompleteCleanup(remaining)) }
     }
 
@@ -493,8 +518,8 @@ struct SFTPBookmark: Codable, Identifiable {
             index = paths.count - 1
         }
     }
-    @Published private var localHistory = DirectoryHistory()
-    @Published private var remoteHistory = DirectoryHistory()
+    private var localHistory = DirectoryHistory()
+    private var remoteHistory = DirectoryHistory()
 
     func directoryHistory(remote: Bool) -> [(position: Int, path: String)] {
         let history = remote ? remoteHistory : localHistory
@@ -690,35 +715,99 @@ struct SFTPBookmark: Codable, Identifiable {
         if preservingError { error = message }
     }
 
+    private struct CopyListingStamp: Sendable {
+        let request: UUID
+        let modified: Date?
+        let listedAt = ContinuousClock.now
+
+        func needsListing(_ current: Date?) -> Bool {
+            // SFTP v3 timestamps have second precision. In-place writes may
+            // also leave the directory timestamp unchanged.
+            current != modified || listedAt.duration(to: .now) >= .seconds(5)
+        }
+    }
+
     private func startCopyBrowsing() {
         copyRefreshJob?.cancel()
         copyRefreshJob = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self, self.copyingFiles, !self.disconnected else { return }
-                if !self.loadingLocal {
-                    self.navigateLocal(self.localPath, preservingError: true, preservingSelection: true)
-                }
-                if !self.loadingCopyDirectory, !self.remotePath.isEmpty {
-                    self.browseRemoteDuringCopy(self.remotePath, refreshing: true)
-                }
-                do { try await Task.sleep(for: .seconds(1)) }
-                catch { return }
-            }
+            guard let self else { return }
+            async let local: Void = self.refreshDuringCopy(remote: false)
+            async let remote: Void = self.refreshDuringCopy(remote: true)
+            _ = await (local, remote)
         }
+    }
+
+    private func refreshDuringCopy(remote: Bool) async {
+        var stamp: CopyListingStamp?
+        while copyingFiles && !disconnected {
+            let count = remote ? remoteFiles.count : localFiles.count
+            do { try await Task.sleep(for: .seconds(count >= 1000 ? 3 : 1)) }
+            catch { return }
+            guard !Task.isCancelled, copyingFiles, !disconnected else { return }
+            // A paused transfer makes no progress, but keep navigation available.
+            if transferQueue.paused { continue }
+            let path = remote ? remotePath : localPath
+            guard !path.isEmpty, !(remote ? loadingCopyDirectory : loadingLocal) else { continue }
+            let request = remote ? copyDirectoryRequest : localListingRequest
+            let previous = stamp?.request == request ? stamp : nil
+            do {
+                if remote {
+                    let (modified, listing) = try await browsingChannel().perform { channel in
+                        let modified = try? channel.attributes(path)?.modified
+                        let listing = previous?.needsListing(modified) == false ? nil : try channel.listForBrowser(path)
+                        return (modified, listing)
+                    }
+                    guard !Task.isCancelled, copyDirectoryRequest == request, remotePath == path,
+                          let listing else { continue }
+                    stamp = CopyListingStamp(request: request, modified: modified)
+                    if remoteFiles != listing.files || skippedRemoteNames != listing.skipped {
+                        applyRemoteListing(listing)
+                        remoteSelection.formIntersection(Set(listing.files.map(\.id)))
+                    }
+                } else {
+                    let modified = await Task.detached(priority: .utility) {
+                        try? SFTPClient.localAttributes(path)?.modified
+                    }.value
+                    guard !Task.isCancelled, request == localListingRequest,
+                          previous?.needsListing(modified) != false else { continue }
+                    let applied = await refreshWatchedDirectory(path, remote: false) {
+                        self.copyingFiles && !self.loadingLocal && !self.disconnected && self.localPath == path
+                    }
+                    if applied { stamp = CopyListingStamp(request: request, modified: modified) }
+                }
+            } catch is CancellationError { return }
+            catch { stamp = nil }
+        }
+    }
+
+    @ObservationIgnored private var pendingCopyReads = 0
+
+    private func browsingChannel() -> SFTPClient {
+        if let channel = copyListingClient { return channel }
+        let channel = client.independentChannel()
+        copyListingClient = channel
+        return channel
     }
 
     private func closeCopyListing() {
         copyDirectoryRequest = UUID()
         copyListingJob?.cancel(); copyListingJob = nil
-        copyListingClient?.shutdown(); copyListingClient = nil
+        navigationClient?.shutdown(); navigationClient = nil
         loadingCopyDirectory = false
+        guard disconnected || pendingCopyReads == 0 else { return }
+        copyListingClient?.shutdown(); copyListingClient = nil
     }
 
-    private func browseRemoteDuringCopy(_ path: String, historyPosition: Int? = nil, refreshing: Bool = false) {
+    private func browseRemoteDuringCopy(_ path: String, historyPosition: Int? = nil) {
         guard !disconnected else { return }
-        copyListingJob?.cancel()
-        let channel = copyListingClient ?? client.independentChannel()
-        copyListingClient = channel
+        // Only navigation owns this channel. Preview reads and refreshes can continue independently.
+        if let copyListingJob {
+            copyListingJob.cancel()
+            navigationClient?.shutdown()
+            navigationClient = nil
+        }
+        let channel = navigationClient ?? client.independentChannel()
+        navigationClient = channel
         let request = UUID(); copyDirectoryRequest = request
         loadingCopyDirectory = true
         copyListingJob = Task { [weak self] in
@@ -729,19 +818,12 @@ struct SFTPBookmark: Codable, Identifiable {
                 }
                 try Task.checkCancellation()
                 guard let self, self.copyDirectoryRequest == request, !self.disconnected else { return }
-                if refreshing {
-                    if self.remotePath == directory.path {
-                        self.applyRemoteListing(directory.listing)
-                        self.remoteSelection.formIntersection(Set(directory.listing.files.map(\.id)))
-                    }
-                } else {
-                    let status = self.status, error = self.error
-                    self.applyRemoteDirectory(directory, historyPosition: historyPosition)
-                    self.status = status; self.error = error
-                }
+                let status = self.status, error = self.error
+                self.applyRemoteDirectory(directory, historyPosition: historyPosition)
+                self.status = status; self.error = error
             } catch is CancellationError { }
             catch {
-                if let self, self.copyDirectoryRequest == request, !refreshing, !self.disconnected {
+                if let self, self.copyDirectoryRequest == request, !self.disconnected {
                     self.error = error.localizedDescription
                 }
             }
@@ -778,6 +860,9 @@ struct SFTPBookmark: Codable, Identifiable {
                 let value = try await client.perform(work)
                 try Task.checkCancellation()
                 status = "Completed"; success(value)
+            } catch TextDocumentReadError.nonRegularFile {
+                status = "Failed"
+                showTemporaryNotice(TextDocumentReadError.nonRegularFile.localizedDescription)
             } catch {
                 let cancelled = error is CancellationError
                 status = cancelled ? "Cancelled" : "Failed"
@@ -845,8 +930,8 @@ struct SFTPBookmark: Codable, Identifiable {
             return Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0) })
         }
     }
-    @Published private var pendingMoveCleanup: PendingMoveCleanup?
-    @Published private var fileClipboard: FileClipboard?
+    private var pendingMoveCleanup: PendingMoveCleanup?
+    private var fileClipboard: FileClipboard?
     var canPasteFiles: Bool { !loadingLocal && pendingMoveCleanup == nil && fileClipboard != nil && !busy && !disconnected && !removing }
     var moveCleanupNotice: String? { pendingMoveCleanup?.notice }
     var canRetryMoveCleanup: Bool { pendingMoveCleanup?.targetSnapshot != nil && !busy && !disconnected && !removing }
@@ -1273,7 +1358,11 @@ struct SFTPBookmark: Codable, Identifiable {
             var skippedOnCompletion: Int?
             do {
                 try await transferQueue.run(owner: id, request: request, only: transferID, resolveConflict: resolveConflict,
-                    progress: { [weak self] in self?.progress = $0 }, status: { self.status = $0 })
+                    progress: { [weak self] value in
+                        if self?.localOnly == true { self?.progress = value }
+                    }, status: { message in
+                        if self.localOnly { self.status = message }
+                    })
                 skippedOnCompletion = transferQueue.clearSuccessful()
             } catch is CancellationError { status = "Cancelled" }
             catch { self.error = error.localizedDescription; status = "Failed" }
@@ -1296,11 +1385,26 @@ struct SFTPBookmark: Codable, Identifiable {
         }
         return String(format: "%04o", mode)
     }
-    func properties(_ file: BrowserFile) async throws -> (file: BrowserFile, attributes: SFTPAttributes) {
-        guard !busy, !disconnected else { throw MutyError("Wait for the current SFTP operation to finish.") }
+    private func performBrowserRead<T>(_ work: @escaping (SFTPClient) throws -> T) async throws -> T {
+        guard canBrowse, !disconnected else { throw MutyError("Wait for the current SFTP operation to finish.") }
+        if copyingFiles {
+            // The transfer can finish while this read is queued behind a directory listing.
+            pendingCopyReads += 1
+            defer {
+                pendingCopyReads -= 1
+                if !copyingFiles && !loadingCopyDirectory { closeCopyListing() }
+            }
+            let result = try await browsingChannel().perform(work)
+            guard !disconnected else { throw MutyError("SSH connection ended.") }
+            return result
+        }
         busy = true; defer { busy = false; refreshAfterRemovalIfNeeded() }
+        return try await client.perform(work)
+    }
+
+    func properties(_ file: BrowserFile) async throws -> (file: BrowserFile, attributes: SFTPAttributes) {
         let resolveLocalNames = localOnly
-        return try await client.perform { client in
+        return try await performBrowserRead { client in
             try client.validateDirectoryAncestors(file.path)
             guard let attributes = try client.attributes(file.path), !attributes.isSymlink else {
                 throw MutyError("Properties are unavailable for this file.")
@@ -1357,6 +1461,8 @@ struct SFTPBookmark: Codable, Identifiable {
                 controller.onClose = { [weak self] in self?.editors[key] = nil }
                 editors[key] = controller
                 controller.showWindow(nil); controller.activate()
+            } catch TextDocumentReadError.nonRegularFile {
+                showTemporaryNotice(TextDocumentReadError.nonRegularFile.localizedDescription)
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -1366,10 +1472,12 @@ struct SFTPBookmark: Codable, Identifiable {
         guard !file.isDirectory, !file.isSymlink, !removing else { return }
         let key = EditorKey(path: file.path, readOnly: readOnly)
         if let existing = editors[key] { existing.activate(); return }
-        run("Opening file…", work: { try $0.readDocument(file.path) }) { [weak self] snapshot in
-            guard let self else { return }
+        let present: (RemoteTextSnapshot) -> Void = { [weak self] snapshot in
+            guard let self, !self.disconnected else { return }
+            if let existing = self.editors[key] { existing.activate(); return }
             let controller = RemoteTextEditor(path: file.path, endpoint: self.endpoint, snapshot: snapshot, readOnly: readOnly, tabGroupID: self.id, reload: { [weak self] in
                 guard let self, !self.disconnected else { throw MutyError("SSH connection ended.") }
+                if readOnly { return try await self.performBrowserRead { try $0.readDocument(file.path) } }
                 guard !self.busy else { throw MutyError("Another SFTP operation is running.") }
                 self.busy = true
                 defer { self.busy = false; self.refreshAfterRemovalIfNeeded() }
@@ -1397,6 +1505,17 @@ struct SFTPBookmark: Codable, Identifiable {
             self.editors[key] = controller
             controller.showWindow(nil)
             controller.activate()
+        }
+        if readOnly && copyingFiles {
+            Task {
+                do {
+                    present(try await performBrowserRead { try $0.readDocument(file.path) })
+                } catch {
+                    if !disconnected { showTemporaryNotice(error.localizedDescription) }
+                }
+            }
+        } else {
+            run("Opening file…", work: { try $0.readDocument(file.path) }, success: present)
         }
     }
     private func refreshOtherLocalPane(actingRemote: Bool) {
@@ -1568,7 +1687,6 @@ struct SFTPBookmark: Codable, Identifiable {
             throw failure
         }
     }
-    var serverRemovalArguments: [String]?
 
     func removeSelection(remote: Bool, permanently: Bool = false) {
         guard !permanently || (localOnly && !disconnected) else { return }
@@ -1594,7 +1712,7 @@ struct SFTPBookmark: Codable, Identifiable {
             guard !busy, !removing, !disconnected else { return }
             do { try requireClosedEditors(for: files.map(\.path), remote: true, action: "deleting") }
             catch { self.error = error.localizedDescription; return }
-            let serverArguments = hasRemoteFolders ? serverRemovalArguments : nil
+            let useServerRemoval = hasRemoteFolders && client.driver != nil
             let elevateRemoval = sudoEnabled
             let removalPassword = elevateRemoval ? sudoPasswordInMemory : nil
             let channel = client.independentChannel()
@@ -1618,9 +1736,9 @@ struct SFTPBookmark: Codable, Identifiable {
                 do {
                     try await channel.perform { client in
                         for file in files {
-                            if let serverArguments, file.isDirectory, !file.isSymlink {
+                            if useServerRemoval, file.isDirectory, !file.isSymlink {
                                 progress.update(name: file.path, bytes: 0, total: nil)
-                                if try client.removeDirectoryViaSSH(file.path, arguments: serverArguments,
+                                if try client.removeDirectoryViaSSH(file.path,
                                                                     elevate: elevateRemoval, sudoPassword: removalPassword) {
                                     continue
                                 }

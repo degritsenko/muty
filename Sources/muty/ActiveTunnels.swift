@@ -1,7 +1,10 @@
 import SwiftUI
 import AppKit
+import Observation
 
-@MainActor final class ActiveTunnelManager: ObservableObject {
+@MainActor
+@Observable
+final class ActiveTunnelManager {
     struct Entry: Identifiable {
         var rule: PortForward
         var state = "Stopped"
@@ -10,12 +13,12 @@ import AppKit
         var reconnectEnabled: Bool?
         var id: UUID { rule.id }
     }
-    @Published var entries: [Entry]
-    @Published private(set) var busy = false
-    @Published private(set) var ended = false
-    private weak var transport: SSHSharedTransport?
-    init(transport: SSHSharedTransport, rules: [PortForward], reconnectOverrides: [UUID: Bool] = [:]) {
-        self.transport = transport
+    var entries: [Entry]
+    private(set) var busy = false
+    private(set) var ended = false
+    @ObservationIgnored private weak var driver: LibSSHDriver?
+    init(driver: LibSSHDriver, rules: [PortForward], reconnectOverrides: [UUID: Bool]) {
+        self.driver = driver
         entries = rules.map { Entry(rule: $0, reconnectEnabled: reconnectOverrides[$0.id]) }
     }
     func reconnectOverrides(for rules: [PortForward]) -> [UUID: Bool] {
@@ -35,16 +38,15 @@ import AppKit
         }
     }
     func change(_ id: UUID, start: Bool) async {
-        guard !busy, !ended, let transport, transport.isReady, let i = entries.firstIndex(where: { $0.id == id }), entries[i].active != start else { return }
+        guard !busy, !ended, let i = entries.firstIndex(where: { $0.id == id }), entries[i].active != start else { return }
         entries[i].reconnectEnabled = start
         var rule = entries[i].rule; rule.enabled = true
         busy = true; entries[i].failure = nil; entries[i].state = start ? "Starting…" : "Stopping…"
         defer { busy = false }
         do {
             if start { try validateListener(rule) }
-            let operation = start ? "forward" : "cancel"
-            let args = transport.clientArguments() + ["-O", operation] + (try rule.arguments()) + ["-p", String(transport.profile.port), "-l", transport.profile.user, "--", transport.profile.host]
-            try await Self.control(args)
+            guard let driver else { throw MutyError("SSH disconnected.") }
+            try await driver.changeTunnel(rule, start: start)
             guard !ended, let index = entries.firstIndex(where: { $0.id == id }) else { return }
             entries[index].active = start; entries[index].state = start ? "Listening" : "Stopped"
         } catch {
@@ -62,33 +64,10 @@ import AppKit
         }
         entries.removeAll { $0.id == id }
     }
-    private nonisolated static func control(_ args: [String]) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            DispatchQueue.global(qos: .utility).async {
-                let process = Process(), output = Pipe()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh"); process.arguments = args
-                process.standardInput = FileHandle.nullDevice; process.standardOutput = output; process.standardError = output
-                process.terminationHandler = { _ in }
-                do {
-                    try process.run()
-                    try output.fileHandleForWriting.close()
-                    let limit = Date().addingTimeInterval(15)
-                    while process.isRunning && Date() < limit { Thread.sleep(forTimeInterval: 0.03) }
-                    if process.isRunning { process.terminate(); throw MutyError("Tunnel control timed out.") }
-                    let bytes = output.fileHandleForReading.readDataToEndOfFile()
-                    guard process.terminationStatus == 0 else {
-                        let message = String(decoding: bytes.prefix(4096), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                        throw MutyError(message.isEmpty ? "OpenSSH could not update this tunnel." : message)
-                    }
-                    continuation.resume()
-                } catch { continuation.resume(throwing: error) }
-            }
-        }
-    }
 }
 
 struct TunnelOnlyPane: View {
-    @ObservedObject var manager: ActiveTunnelManager
+    let manager: ActiveTunnelManager
     let server: String
     let manage: () -> Void
 
@@ -134,9 +113,9 @@ struct TunnelOnlyPane: View {
 
 struct ActiveTunnelsView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var manager: ActiveTunnelManager
-    @ObservedObject var model: AppModel
-    @ObservedObject var connection: SSHConnection
+    let manager: ActiveTunnelManager
+    let model: AppModel
+    let connection: SSHConnection
     private var profile: SessionProfile { connection.profile }
     @ViewState private var editing: PortForward?
     @ViewState private var error: String?

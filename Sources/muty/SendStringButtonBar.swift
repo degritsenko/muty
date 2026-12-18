@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import AppKit
 
@@ -88,9 +89,11 @@ struct ButtonBarDocument: Codable {
     }
 }
 
-@MainActor final class SendStringButtonStore: ObservableObject {
+@MainActor
+@Observable
+final class SendStringButtonStore {
     static let shared = SendStringButtonStore()
-    @Published private(set) var document = ButtonBarDocument()
+    private(set) var document = ButtonBarDocument()
     private(set) var loadError: String?
     private let defaults: UserDefaults
     init(defaults: UserDefaults = .standard) {
@@ -170,6 +173,13 @@ struct ButtonBarDocument: Codable {
         try replace(updated)
         return true
     }
+    func moveSet(_ id: UUID, by step: Int) throws {
+        var updated = document
+        guard let index = updated.sets.firstIndex(where: { $0.id == id }),
+              updated.sets.indices.contains(index + step) else { return }
+        updated.sets.swapAt(index, index + step)
+        try replace(updated)
+    }
     func saveSet(name: String, id: UUID? = nil) throws -> UUID {
         var updated = document
         let set = ButtonBarSet(id: id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -196,10 +206,49 @@ enum ButtonBarSelection: Codable, Equatable {
     case named(UUID)
 }
 
+private struct ButtonBarTip: PreferenceKey {
+    let text: String
+    let bounds: Anchor<CGRect>
+
+    static var defaultValue: ButtonBarTip? { nil }
+    static func reduce(value: inout ButtonBarTip?, nextValue: () -> ButtonBarTip?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+private struct ButtonBarHelp: ViewModifier {
+    let text: String
+    @Environment(\.controlActiveState) private var activeState
+    @ViewState private var previewPending = false
+    @ViewState private var visible = false
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityHint(Text(verbatim: text))
+            .onHover { inside in
+                previewPending = inside
+                if !inside { visible = false }
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in
+                previewPending = false
+                visible = false
+            })
+            .task(id: previewPending) {
+                guard previewPending else { return }
+                do { try await Task.sleep(for: .milliseconds(800)) }
+                catch { return }
+                if previewPending && !Task.isCancelled { visible = true }
+            }
+            .anchorPreference(key: ButtonBarTip.self, value: .bounds) { bounds in
+                visible && activeState != .inactive ? ButtonBarTip(text: text, bounds: bounds) : nil
+            }
+    }
+}
+
 struct SendStringButtonBar: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     var tabSelection: Binding<ButtonBarSelection?>? = nil
-    @ObservedObject private var store = SendStringButtonStore.shared
+    private let store = SendStringButtonStore.shared
     @ViewState private var standaloneSelection: UUID?
     @ViewState private var managingSets = false
     @ViewState private var managedSet: UUID?
@@ -264,7 +313,68 @@ struct SendStringButtonBar: View {
         }
         .fixedSize()
         .disabled(store.loadError != nil)
-        .help("Button set selection is saved for this session.")
+        .modifier(ButtonBarHelp(text: "Button set selection is saved for this session."))
+    }
+
+    private static let buttonColumnWidth: CGFloat = 142
+
+    private func managerList<Rows: View>(ids: [UUID], selection: UUID?, commands: Bool = false,
+                                         @ViewBuilder rows: @escaping () -> Rows) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if commands {
+                    Text("Button").frame(width: Self.buttonColumnWidth, alignment: .leading)
+                    Text("Command")
+                } else {
+                    Text("Sets")
+                }
+                Spacer()
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16)
+            .frame(height: 32)
+            .background(Color.primary.opacity(commands ? 0.045 : 0))
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 2) { rows() }.padding(8)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .persistentScrollIndicators()
+                .onChange(of: ids, initial: true) {
+                    if let selection { proxy.scrollTo(selection) }
+                }
+            }
+        }
+    }
+
+    private func reorder(_ id: UUID, in ids: [UUID], sets: Bool, step: Int) {
+        guard let index = ids.firstIndex(of: id), ids.indices.contains(index + step) else { return }
+        perform {
+            if sets {
+                try store.moveSet(id, by: step)
+                managerFocus = .set(id)
+            } else {
+                _ = try store.move(id, before: ids[index + step])
+                managerFocus = .button(id)
+            }
+        }
+    }
+
+    private func orderControls(_ id: UUID?, ids: [UUID], sets: Bool) -> some View {
+        let index = id.flatMap { ids.firstIndex(of: $0) }
+        return HStack(spacing: 2) {
+            Divider().frame(height: 16).padding(.horizontal, 4)
+            ForEach([-1, 1], id: \.self) { step in
+                let title = step < 0 ? "Move Up" : "Move Down"
+                Button {
+                    if let id { reorder(id, in: ids, sets: sets, step: step) }
+                } label: { Label(title, systemImage: step < 0 ? "arrow.up" : "arrow.down") }
+                .disabled(index.map { !ids.indices.contains($0 + step) } ?? true)
+                .help(title + (step < 0 ? " (⌥↑)" : " (⌥↓)"))
+            }
+        }
     }
 
     private var setManager: some View {
@@ -275,16 +385,12 @@ struct SendStringButtonBar: View {
         return VStack(spacing: 0) {
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    ScrollView {
-                        VStack(spacing: 2) {
-                            managedSetRow("General", id: nil)
-                            ForEach(store.document.sets) { set in
-                                managedSetRow(setLabel(set), id: set.id)
-                            }
-                        }.padding(8)
+                    managerList(ids: store.document.sets.map(\.id), selection: managedSet) {
+                        managedSetRow("General", id: nil)
+                        ForEach(store.document.sets) { set in
+                            managedSetRow(setLabel(set), id: set.id)
+                        }
                     }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .persistentScrollIndicators()
                     Divider()
                     ManagerActionBar {
                         Button {
@@ -305,44 +411,33 @@ struct SendStringButtonBar: View {
                             editingSet = true
                         } label: { Label("Rename Set", systemImage: "pencil") }
                         .help("Rename Set").disabled(managedSet == nil)
+                        orderControls(managedSet, ids: store.document.sets.map(\.id), sets: true)
                         Spacer()
                     }
                 }
-                .frame(width: 170)
+                .frame(width: 194)
                 .background(.regularMaterial)
                 Divider()
                 VStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("Buttons").font(.headline)
-                            Spacer()
-
-                        }
-                        if buttons.isEmpty {
-                            Text("No buttons in this set")
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
-                            ScrollView {
-                                VStack(spacing: 2) {
-                                    ForEach(buttons) { button in
-                                        managerRow(button.title, selected: managedButtonID == button.id, focus: .button(button.id)) {
-                                            managedButtonID = button.id
-                                        }
-                                        .simultaneousGesture(TapGesture(count: 2).onEnded {
-                                            managedButtonID = button.id
-                                            managerFocus = .button(button.id)
-                                            edit(button)
-                                        })
+                    managerList(ids: buttons.map(\.id), selection: managedButtonID, commands: true) {
+                        ForEach(buttons) { button in
+                            managedButtonRow(button)
+                                .overlay(alignment: .bottom) {
+                                    if button.id != buttons.last?.id && managedButtonID != button.id {
+                                        Divider().padding(.horizontal, 8).offset(y: 1)
                                     }
                                 }
-                            }
-                            .scrollBounceBehavior(.basedOnSize)
-                            .persistentScrollIndicators()
                         }
                     }
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.separator))
                     .padding(12)
-                    .frame(maxHeight: .infinity, alignment: .top)
+                    .overlay {
+                        if buttons.isEmpty {
+                            Text("No buttons in this set").foregroundStyle(.secondary)
+                        }
+                    }
                     Divider()
                     ManagerActionBar {
                         Button { edit(nil, in: managedSet) } label: {
@@ -362,9 +457,14 @@ struct SendStringButtonBar: View {
                             if let selectedButton { perform { try store.duplicate(selectedButton) } }
                         } label: { Label("Duplicate Button", systemImage: "doc.on.doc") }
                         .help("Duplicate Button").disabled(selectedButton == nil)
+                        orderControls(managedButtonID, ids: buttons.map(\.id), sets: false)
+                        Spacer()
                         Button { choosingMoveSet = true } label: {
-                            Text("Move to…").frame(height: 24)
+                            Label("Move to…", systemImage: "folder").labelStyle(.titleAndIcon)
                         }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .padding(.trailing, 6)
                             .help("Move selected button to another set")
                             .disabled(selectedButton == nil)
                             .popover(isPresented: $choosingMoveSet) {
@@ -377,14 +477,14 @@ struct SendStringButtonBar: View {
                                     }
                                 }.padding(12)
                             }
-                        Spacer()
                     }
+                    .background(.bar)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
         .onChange(of: managedSet) { managedButtonID = nil }
-        .frame(width: 540, height: 350)
+        .frame(minWidth: 600, minHeight: 300, maxHeight: .infinity)
     }
 
     private func moveManagedButton(to set: UUID?) {
@@ -398,25 +498,87 @@ struct SendStringButtonBar: View {
     }
 
     private func managedSetRow(_ title: String, id: UUID?) -> some View {
-        managerRow(title, selected: managedSet == id, focus: .set(id)) { managedSet = id }
+        let count = store.document.buttons.filter { $0.setID == id }.count
+        return managerRow(selected: managedSet == id, focus: .set(id), action: { managedSet = id }) {
+            Image(systemName: id == nil ? "square.grid.2x2.fill" : "square.stack.fill")
+                .foregroundStyle(managedSet == id && managerFocus == .set(id) ? Color.white : Color.accentColor)
+                .frame(width: 16)
+            Text(verbatim: title)
+            Spacer(minLength: 4)
+            Text(String(count))
+                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 16)
+                .background(.primary.opacity(0.12), in: Capsule())
+                .fixedSize()
+        }
     }
 
-    private func managerRow(_ title: String, selected: Bool, focus: ManagerFocus, action: @escaping () -> Void) -> some View {
-        let highlight = managerFocus == focus ? Color.accentColor.opacity(0.23) : Color.secondary.opacity(0.16)
+    private func managedButtonRow(_ button: SendStringButton) -> some View {
+        let preview = String(button.string.prefix(240))
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\t", with: "\\t")
+        let tint = button.color.map { Color(nsColor: OutputHighlightStore.color($0)) }
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        return managerRow(selected: managedButtonID == button.id, focus: .button(button.id),
+                          action: { managedButtonID = button.id }) {
+            Text(verbatim: button.title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(tint ?? Color.primary)
+                .padding(.horizontal, 9)
+                .frame(height: 22)
+                .background(Color(nsColor: .controlBackgroundColor), in: shape)
+                .shadow(color: .black.opacity(0.14), radius: 1, y: 1)
+                .overlay(shape.fill((tint ?? Color.primary).opacity(tint == nil ? 0.08 : 0.15)))
+                .overlay(shape.strokeBorder((tint ?? Color.primary).opacity(tint == nil ? 0.12 : 0.4)))
+                .frame(width: Self.buttonColumnWidth, alignment: .leading)
+            Text(verbatim: preview)
+                .font(.system(size: 11, design: .monospaced)).opacity(0.7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            managedButtonID = button.id
+            managerFocus = .button(button.id)
+            edit(button)
+        })
+        .contextMenu {
+            Button("Edit…") { edit(button) }
+            buttonManagementActions(button)
+        }
+    }
+
+    private func managerRow<Content: View>(selected: Bool, focus: ManagerFocus, action: @escaping () -> Void,
+                                           @ViewBuilder content: () -> Content) -> some View {
+        let active = selected && managerFocus == focus
+        let highlight = active ? Color(nsColor: .selectedContentBackgroundColor) : Color.secondary.opacity(0.16)
         return Button {
             managerFocus = focus
             action()
         } label: {
-            Text(title)
+            HStack(spacing: 8) { content() }
                 .lineLimit(1)
+                .foregroundStyle(active ? Color(nsColor: .alternateSelectedControlTextColor) : Color.primary)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
                 .background(selected ? highlight : .clear, in: RoundedRectangle(cornerRadius: 5))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusable()
+        .focusEffectDisabled()
         .focused($managerFocus, equals: focus)
+        .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+            guard press.modifiers == .option, selected else { return .ignored }
+            let step = press.key == .upArrow ? -1 : 1
+            switch focus {
+            case .set(let id?):
+                reorder(id, in: store.document.sets.map(\.id), sets: true, step: step)
+            case .button(let id):
+                reorder(id, in: store.document.buttons.filter { $0.setID == managedSet }.map(\.id), sets: false, step: step)
+            default: return .ignored
+            }
+            return .handled
+        }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -430,14 +592,10 @@ struct SendStringButtonBar: View {
                                 ConnectedSendButton(connection: connection, button: button, model: model)
                             } else { Button(button.title) {}.disabled(true) }
                         }
+                        .modifier(ButtonBarHelp(text: button.string.count > 240
+                            ? String(button.string.prefix(240)) + "…\nEdit button to view the full command."
+                            : button.string))
                         .contextMenu { actions(button) }
-                        .draggable("muty-button:" + button.id.uuidString)
-                        .dropDestination(for: String.self) { items, _ in
-                            guard items.count == 1, let value = items.first, value.hasPrefix("muty-button:"),
-                                  let source = UUID(uuidString: String(value.dropFirst("muty-button:".count))) else { return false }
-                            do { return try store.move(source, before: button.id) }
-                            catch { model.errorMessage = error.localizedDescription; return false }
-                        }
                     }
                     if let error = store.loadError { Text("Button Bar unavailable").foregroundStyle(.red).help(error) }
                     if store.loadError == nil && !store.document.buttons.contains(where: { $0.setID == selectedSet }) {
@@ -449,7 +607,8 @@ struct SendStringButtonBar: View {
             }.scrollIndicators(.hidden)
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             Button { edit(nil) } label: { Image(systemName: "plus") }
-                .help("New Send String Button").disabled(store.loadError != nil)
+                .disabled(store.loadError != nil)
+                .modifier(ButtonBarHelp(text: "New Send String Button"))
             Divider().frame(height: 18)
                 .padding(.horizontal, 2)
             setPicker
@@ -457,6 +616,34 @@ struct SendStringButtonBar: View {
         .font(.system(size: 12)).controlSize(.small)
         .padding(.horizontal, 8).padding(.vertical, 4).frame(height: 32)
         .background(.bar).contentShape(Rectangle())
+        // Render above the bar so the horizontal scroll view cannot clip the preview.
+        .overlayPreferenceValue(ButtonBarTip.self) { tip in
+            if let tip {
+                GeometryReader { proxy in
+                    let bounds = proxy[tip.bounds]
+                    let rightEdge = proxy.size.width - 6
+                    if bounds.intersects(CGRect(origin: .zero, size: proxy.size)) {
+                        Text(verbatim: tip.text)
+                            .font(.system(size: 12))
+                            .lineLimit(14)
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
+                            .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .visualEffect { content, geometry in
+                                let width = geometry.size.width
+                                let x = max(6, min(bounds.midX - width / 2, rightEdge - width))
+                                return content.offset(x: x, y: -3)
+                            }
+                            .frame(maxWidth: 380, alignment: .leading)
+                            .frame(height: 0, alignment: .bottom)
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
         .background(ButtonSetsPanel(isPresented: $managingSets, content: AnyView(
             setManager.alert(setToRename == nil ? "New Button Set" : "Rename Button Set", isPresented: $editingSet) {
                 setNameActions
@@ -529,7 +716,9 @@ private struct ButtonSetsPanel: NSViewRepresentable {
             return
         }
         guard isPresented else { return }
-        let panel = CancellableModalPanel(title: "Manage Button Sets", width: 540, height: 350)
+        let panel = CancellableModalPanel(title: "Manage Button Sets", width: 680, height: 400)
+        panel.styleMask.insert(.resizable)
+        panel.contentMinSize = NSSize(width: 600, height: 300)
         let host = NSHostingView(rootView: content)
         panel.contentView = host
         coordinator.panel = panel
@@ -551,9 +740,9 @@ private struct ButtonSetsPanel: NSViewRepresentable {
 }
 
 private struct ConnectedSendButton: View {
-    @ObservedObject var connection: SSHConnection
+    let connection: SSHConnection
     let button: SendStringButton
-    @ObservedObject var model: AppModel
+    let model: AppModel
     private var canSend: Bool {
         connection.running && !connection.showingSFTP &&
             (connection.profile.connectionType != .ssh ||
@@ -562,12 +751,12 @@ private struct ConnectedSendButton: View {
     var body: some View {
         Button(button.title) {
             guard model.selectedConnection?.id == connection.id, canSend else { return }
-            let pid = connection.terminal.process.shellPid
+            let target = connection.terminal.inputTarget
             if button.confirm == true {
                 guard model.confirm("Send Button Command?", text: connection.profile.name + "\n" + connection.profile.endpoint + "\n\n" + button.string, action: "Send") else { return }
             }
             guard model.selectedConnection?.id == connection.id, canSend,
-                  connection.terminal.process.shellPid == pid else { return }
+                  connection.terminal.inputTarget == target else { return }
             do {
                 let actions = try SendStringButton.actions(button.string)
                 connection.terminal.sendButtonActions(actions) {
@@ -578,7 +767,7 @@ private struct ConnectedSendButton: View {
         }
         .tint(button.color.map { Color(nsColor: OutputHighlightStore.color($0)) })
         .foregroundStyle(button.color.map { Color(nsColor: OutputHighlightStore.color($0)) } ?? .primary)
-        .disabled(!canSend).help(button.string.count > 240 ? String(button.string.prefix(240)) + "…\nEdit button to view the full command." : button.string)
+        .disabled(!canSend)
     }
 }
 

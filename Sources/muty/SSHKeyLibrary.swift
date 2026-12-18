@@ -1,6 +1,8 @@
+import Observation
 import Foundation
 import AppKit
 import Darwin
+import CLibSSH
 
 struct SSHKeyRecord: Codable, Identifiable, Equatable, Sendable {
     var id: UUID
@@ -13,10 +15,11 @@ struct SSHKeyRecord: Codable, Identifiable, Equatable, Sendable {
 }
 
 @MainActor
-final class SSHKeyLibrary: ObservableObject {
-    @Published private(set) var keys: [SSHKeyRecord] = []
-    @Published private(set) var busy = false
-    @Published private(set) var loadError: String?
+@Observable
+final class SSHKeyLibrary {
+    private(set) var keys: [SSHKeyRecord] = []
+    private(set) var busy = false
+    private(set) var loadError: String?
     let directory: URL
     private var catalog: URL { directory.appendingPathComponent("keys.json") }
 
@@ -102,64 +105,36 @@ final class SSHKeyLibrary: ObservableObject {
 
     private func verifyKey(_ key: SSHKeyRecord) async throws -> String? {
         let file = key.imported ? directory.appendingPathComponent(key.id.uuidString) : URL(fileURLWithPath: key.path)
-        let helper = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("muty-askpass")
-        guard let helper, FileManager.default.isExecutableFile(atPath: helper.path) else {
-            throw MutyError("ASKPASS helper is missing.")
-        }
-        let broker = AskpassBroker(credentials: vault)
-        let auth = try broker.start(connectionID: UUID(), profileID: key.id)
-        defer { broker.stop() }
-        broker.useSavedPassword = false
-        var saved: String?
-        defer { saved = nil }
-        var cancelled = false
-        broker.interactivePrompt = { _, _, _, _ in
-            let panel = NativeSSHPasswordPanel(endpoint: key.name, prompt: "Passphrase:",
-                                              canSave: true, replaceSaved: false, passphrase: true)
-            defer { panel.clearSecrets() }
-            guard panel.run() == .OK, let (secret, remember) = panel.result else {
-                cancelled = true
-                return nil
-            }
-            saved = remember ? secret : nil
-            return secret
-        }
-        var environment = ProcessInfo.processInfo.environment
-        for name in Array(environment.keys) where name.hasPrefix("MUTY_ASKPASS_") || name.hasPrefix("SSH_ASKPASS") {
-            environment.removeValue(forKey: name)
-        }
-        environment.merge(auth) { _, new in new }
-        environment["SSH_ASKPASS"] = helper.path
-        environment["SSH_ASKPASS_REQUIRE"] = "force"
-        environment["DISPLAY"] = "muty:0"
-        environment["LC_ALL"] = "C"
-        let worker = Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-            process.arguments = ["-y", "-f", file.path]
-            process.environment = environment
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            let deadline = Date().addingTimeInterval(180)
-            while process.isRunning && Date() < deadline && !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 20_000_000)
-            }
-            if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        }
-        let success = try await withTaskCancellationHandler {
-            let result = try await worker.value
+
+        func canUnlock(with passphrase: String) async throws -> Bool {
+            let result = await Task.detached(priority: .userInitiated) {
+                Self.canImportPrivateKey(file, passphrase: passphrase)
+            }.value
             try Task.checkCancellation()
             return result
-        } onCancel: {
-            worker.cancel()
         }
-        if cancelled { throw CancellationError() }
-        guard success else { throw MutyError("Cannot unlock the SSH key. Check its passphrase and add it again.") }
-        return saved
+
+        if try await canUnlock(with: "") { return nil }
+
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            let panel = NativeSSHPasswordPanel(endpoint: key.name,
+                                              prompt: attempt == 0 ? "Passphrase:" : "Passphrase rejected. Try again:",
+                                              canSave: true, replaceSaved: false, passphrase: true)
+            let result = panel.run() == .OK ? panel.result : nil
+            panel.clearSecrets()
+            guard let (secret, remember) = result else { throw CancellationError() }
+            try Task.checkCancellation()
+            if try await canUnlock(with: secret) { return remember ? secret : nil }
+        }
+        throw MutyError("Cannot unlock the SSH key. Check its passphrase and add it again.")
+    }
+
+    nonisolated static func canImportPrivateKey(_ file: URL, passphrase: String) -> Bool {
+        guard !passphrase.utf8.contains(0) else { return false }
+        var key: ssh_key?
+        defer { if let key { ssh_key_free(key) } }
+        return ssh_pki_import_privkey_file(file.path, passphrase, nil, nil, &key) == SSH_OK && key != nil
     }
 
     private func register(_ key: SSHKeyRecord) throws -> SSHKeyRecord {
@@ -189,7 +164,7 @@ final class SSHKeyLibrary: ObservableObject {
             throw MutyError("Select an OpenSSH/PEM private key, not a .pub or PuTTY .ppk file. Convert .ppk with PuTTYgen first.")
         }
         let fingerprint: String
-        do { fingerprint = try Self.fingerprint(file) }
+        do { fingerprint = try Self.fingerprint(text) }
         catch {
             let encryptedPEM = text.hasPrefix("-----BEGIN ENCRYPTED PRIVATE KEY-----") ||
                 (text.contains("Proc-Type: 4,ENCRYPTED") && text.contains("DEK-Info:"))
@@ -270,27 +245,68 @@ final class SSHKeyLibrary: ObservableObject {
         keys = updated
     }
 
-    nonisolated private static func fingerprint(_ file: URL) throws -> String {
-        let process = Process(); let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keygen")
-        process.arguments = ["-l", "-E", "sha256", "-f", file.path]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output; process.standardError = FileHandle.nullDevice
-        try process.run()
-        let deadline = Date().addingTimeInterval(5)
-        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
-        guard !process.isRunning else {
-            _ = kill(process.processIdentifier, SIGKILL)
-            process.waitUntilExit()
-            throw MutyError("Key inspection timed out. Ensure cloud files are downloaded locally.")
+    nonisolated private static func fingerprint(_ text: String) throws -> String {
+        var key: ssh_key?
+        defer { if let key { ssh_key_free(key) } }
+        if text.hasPrefix("-----BEGIN OPENSSH PRIVATE KEY-----") {
+            key = try openSSHPublicKey(text)
+        } else {
+            guard ssh_pki_import_privkey_base64(text, "", nil, nil, &key) == SSH_OK, key != nil else {
+                throw MutyError("Cannot inspect this private key.")
+            }
         }
-        guard process.terminationStatus == 0 else {
-            throw MutyError("Cannot inspect this key. Select an OpenSSH key; encrypted PEM may need conversion to OpenSSH first.")
-        }
-        let value = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        guard let sha = value.split(whereSeparator: \.isWhitespace).first(where: { $0.hasPrefix("SHA256:") }) else {
+
+        var hash: UnsafeMutablePointer<UInt8>?
+        var length = 0
+        defer { ssh_clean_pubkey_hash(&hash) }
+        guard ssh_get_publickey_hash(key, SSH_PUBLICKEY_HASH_SHA256, &hash, &length) == SSH_OK,
+              let hash, let fingerprint = ssh_get_fingerprint_hash(SSH_PUBLICKEY_HASH_SHA256, hash, length) else {
             throw MutyError("Cannot read key fingerprint.")
         }
-        return String(sha)
+        defer { ssh_string_free_char(fingerprint) }
+        return String(cString: fingerprint)
+    }
+
+    // The OpenSSH container stores its public key outside the encrypted section.
+    nonisolated private static func openSSHPublicKey(_ text: String) throws -> ssh_key {
+        let invalid = MutyError("Cannot inspect this OpenSSH private key.")
+        let lines = text.split(whereSeparator: \.isNewline)
+        let magic = Data("openssh-key-v1\0".utf8)
+        guard lines.last == "-----END OPENSSH PRIVATE KEY-----",
+              let container = Data(base64Encoded: lines.dropFirst().dropLast().joined()),
+              container.starts(with: magic) else { throw invalid }
+
+        func readUInt32(_ bytes: inout Data.SubSequence) throws -> Int {
+            guard bytes.count >= 4 else { throw invalid }
+            let value = bytes.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+            bytes = bytes.dropFirst(4)
+            return value
+        }
+
+        func readField(_ bytes: inout Data.SubSequence) throws -> Data.SubSequence {
+            let length = try readUInt32(&bytes)
+            guard bytes.count >= length else { throw invalid }
+            let field = bytes.prefix(length)
+            bytes = bytes.dropFirst(length)
+            return field
+        }
+
+        var fields = container.dropFirst(magic.count)
+        for _ in 0..<3 { _ = try readField(&fields) } // cipher name, KDF name, KDF options
+        guard try readUInt32(&fields) == 1 else { throw invalid }
+        let publicBlob = try readField(&fields)
+        let privateBlob = try readField(&fields)
+        guard !privateBlob.isEmpty, fields.isEmpty else { throw invalid }
+
+        var publicFields = publicBlob
+        let algorithm = try readField(&publicFields)
+        guard !algorithm.contains(0), let name = String(data: algorithm, encoding: .utf8) else { throw invalid }
+        var key: ssh_key?
+        let status = ssh_pki_import_pubkey_base64(publicBlob.base64EncodedString(), ssh_key_type_from_name(name), &key)
+        guard status == SSH_OK, let key else {
+            if let key { ssh_key_free(key) }
+            throw invalid
+        }
+        return key
     }
 }

@@ -36,10 +36,16 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     var filesShowHidden: Bool?
     var connectionType: ConnectionType = .ssh
     var forwards: [PortForward] = []
+    var allowLegacySHA1 = true
     var x11Forwarding = false
     var tunnelOnly = false
     var jumpHostID: UUID?
     var authentication: AuthenticationMode = .password
+    func displayEndpoint(includeUser: Bool = true) -> String {
+        let address = port == 22 ? host : PortForward.address(host) + ":\(port)"
+        return includeUser ? "\(user)@\(address)" : address
+    }
+
     var endpoint: String { connectionType == .files ? "Files" : connectionType == .localShell ? "Local Shell" : "\(user)@\(host):\(port)" }
     var iconSymbol: String {
         if let icon, SessionIcon(rawValue: icon) != nil { return icon }
@@ -49,7 +55,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case sftpLocalPath, filesLeftPath, filesRightPath, filesShowHidden, x11Forwarding, buttonBarSet, terminalTheme, id, credentialID, name, description, sshEnabled, sftpEnabled, host, port, user, savePassword, folder, favorite, identityFile, keyID, color, icon, authentication, connectionType, forwards, tunnelOnly, jumpHostID
+        case sftpLocalPath, filesLeftPath, filesRightPath, filesShowHidden, allowLegacySHA1, x11Forwarding, buttonBarSet, terminalTheme, id, credentialID, name, description, sshEnabled, sftpEnabled, host, port, user, savePassword, folder, favorite, identityFile, keyID, color, icon, authentication, connectionType, forwards, tunnelOnly, jumpHostID
     }
 
     init(from decoder: Decoder) throws {
@@ -73,6 +79,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         buttonBarSet = try c.decodeIfPresent(String.self, forKey: .buttonBarSet)
         terminalTheme = try c.decodeIfPresent(String.self, forKey: .terminalTheme)
         forwards = try c.decodeIfPresent([PortForward].self, forKey: .forwards) ?? []
+        allowLegacySHA1 = try c.decodeIfPresent(Bool.self, forKey: .allowLegacySHA1) ?? true
         x11Forwarding = try c.decodeIfPresent(Bool.self, forKey: .x11Forwarding) ?? false
         tunnelOnly = try c.decodeIfPresent(Bool.self, forKey: .tunnelOnly) ?? false
         jumpHostID = try c.decodeIfPresent(UUID.self, forKey: .jumpHostID)
@@ -82,8 +89,17 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         filesShowHidden = try c.decodeIfPresent(Bool.self, forKey: .filesShowHidden)
         let type = try c.decodeIfPresent(String.self, forKey: .connectionType) ?? ConnectionType.ssh.rawValue
         connectionType = type == "sftp" ? .ssh : (ConnectionType(rawValue: type) ?? .ssh)
-        authentication = try c.decodeIfPresent(AuthenticationMode.self, forKey: .authentication)
-            ?? .password
+        switch try c.decodeIfPresent(String.self, forKey: .authentication) {
+        case nil:
+            authentication = .password
+        case "automatic", "agent":
+            authentication = keyID != nil || !(identityFile ?? "").isEmpty ? .identityFile : .password
+        case let raw?:
+            guard let mode = AuthenticationMode(rawValue: raw) else {
+                throw DecodingError.dataCorruptedError(forKey: .authentication, in: c, debugDescription: "Unsupported authentication method.")
+            }
+            authentication = mode
+        }
     }
 
     func validated() throws -> SessionProfile {
@@ -95,11 +111,8 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         p.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
         p.user = user.trimmingCharacters(in: .whitespacesAndNewlines)
         p.folder = Self.canonicalFolder(folder)
-        if p.authentication == .automatic || p.authentication == .agent {
-            p.authentication = (p.keyID != nil || !(p.identityFile ?? "").isEmpty) ? .identityFile : .password
-        }
         if !p.connectionType.usesSSH {
-            p.forwards = []; p.x11Forwarding = false; p.tunnelOnly = false; p.jumpHostID = nil
+            p.allowLegacySHA1 = false; p.forwards = []; p.x11Forwarding = false; p.tunnelOnly = false; p.jumpHostID = nil
             p.savePassword = false; p.identityFile = nil; p.keyID = nil; p.credentialID = nil
             p.authentication = .password
             if p.name.isEmpty { p.name = p.connectionType.title }
@@ -118,7 +131,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
             }
         }
         if !p.authentication.supportsPassword { p.credentialID = nil }
-        if p.keyID == nil && (p.authentication == .identityFile || (p.authentication == .agentAndPassword && p.identityFile != nil)) {
+        if p.keyID == nil && (p.authentication == .identityFile || (p.authentication == .keyAndPassword && p.identityFile != nil)) {
             guard let path = p.identityFile, !path.isEmpty, !path.contains("\0") else {
                 throw MutyError("Choose an SSH identity file.")
             }
@@ -188,21 +201,18 @@ enum SessionIcon: String, CaseIterable, Identifiable {
 typealias FolderIcon = SessionIcon
 
 enum AuthenticationMode: String, Codable, CaseIterable, Identifiable {
-    case automatic
     case password
-    case agentAndPassword
-    case agent
     case identityFile
-    static var selectable: [AuthenticationMode] { [.password, .identityFile, .agentAndPassword] }
-    var supportsPassword: Bool { self == .password || self == .agentAndPassword }
-    var supportsKey: Bool { self == .identityFile || self == .agentAndPassword }
+    // Keep the persisted value compatible with existing profiles and backups.
+    case keyAndPassword = "agentAndPassword"
+
+    var supportsPassword: Bool { self == .password || self == .keyAndPassword }
+    var supportsKey: Bool { self == .identityFile || self == .keyAndPassword }
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .automatic: return "Automatic"
         case .password: return "Password"
-        case .agentAndPassword: return "SSH Key + Password"
-        case .agent: return "SSH agent"
+        case .keyAndPassword: return "SSH Key + Password"
         case .identityFile: return "SSH Key"
         }
     }

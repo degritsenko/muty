@@ -53,43 +53,6 @@ struct PortForward: Codable, Identifiable, Equatable {
 enum SSHNetworking {
     static var knownHostsFile: URL { ProfileStore().directory.appendingPathComponent("known_hosts") }
 
-    static func transportArguments(_ p: SessionProfile, knownHostsFile: URL = SSHNetworking.knownHostsFile) throws -> [String] {
-        if p.authentication.supportsKey, let file = p.identityFile, !file.isEmpty {
-            try SSHKeyLibrary.validateConnectionKey(URL(fileURLWithPath: file))
-        }
-        let path = knownHostsFile.path.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "%", with: "%%")
-        var args = ["-F", "/dev/null", "-o", "UserKnownHostsFile=\"" + path + "\"",
-                    "-o", "GlobalKnownHostsFile=/dev/null",
-                    "-o", "StrictHostKeyChecking=ask", "-o", "ConnectTimeout=20",
-                    "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
-                    "-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "KexAlgorithms=+diffie-hellman-group14-sha1",
-                    "-o", "IdentityAgent=none",
-                    "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ForwardAgent=no",
-                    "-p", String(p.port), "-l", p.user]
-        if p.authentication == .identityFile {
-            guard let file = p.identityFile, FileManager.default.isReadableFile(atPath: file) else {
-                throw MutyError("Choose a readable identity file.")
-            }
-            args += ["-i", file, "-o", "IdentitiesOnly=yes", "-o", "PreferredAuthentications=publickey",
-                     "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no"]
-        } else if p.authentication == .agentAndPassword {
-            if let file = p.identityFile, !file.isEmpty {
-                guard FileManager.default.isReadableFile(atPath: file) else { throw MutyError("Choose a readable identity file.") }
-                args += ["-i", file, "-o", "IdentitiesOnly=yes"]
-            } else {
-                throw MutyError("Choose an SSH identity file.")
-            }
-            args += ["-o", "PreferredAuthentications=publickey,password", "-o", "PubkeyAuthentication=yes",
-                     "-o", "PasswordAuthentication=yes", "-o", "KbdInteractiveAuthentication=no",
-                     "-o", "NumberOfPasswordPrompts=3"]
-        } else {
-            args += ["-o", "PreferredAuthentications=password", "-o", "PasswordAuthentication=yes",
-                     "-o", "PubkeyAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
-                     "-o", "IdentityFile=none", "-o", "NumberOfPasswordPrompts=3"]
-        }
-        return args
-    }
     static func x11Configuration() throws -> (display: String, xauth: String) {
         let environment = ProcessInfo.processInfo.environment
         var display = environment["DISPLAY"] ?? ""

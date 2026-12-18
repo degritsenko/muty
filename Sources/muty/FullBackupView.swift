@@ -9,7 +9,7 @@ extension AppModel {
 }
 
 struct FullBackupExportView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @ViewState private var includePasswords = true
     @ViewState private var encrypted = false
@@ -18,7 +18,7 @@ struct FullBackupExportView: View {
     @ViewState private var acknowledged = false
     @ViewState private var busy = false
     @ViewState private var error: String?
-    @StateObject private var log = BackupOperationLog()
+    @ViewState private var log = BackupOperationLog()
     private var ready: Bool {
         encrypted ? !password.isEmpty && password.utf8.count <= 1024 && password == confirmation : (!includePasswords || acknowledged)
     }
@@ -128,7 +128,7 @@ struct FullBackupExportView: View {
 }
 
 struct BackupUnlockView: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let backup: LockedBackup
     @Environment(\.dismiss) private var dismiss
     @ViewState private var password = ""

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct JumpHostPicker: View {
     @Binding var selection: UUID?
-    @ObservedObject var model: AppModel
+    let model: AppModel
     var excluding: UUID? = nil
     @ViewState private var showingChoices = false
     @ViewState private var query = ""

@@ -70,9 +70,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct MutyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel()
-    @StateObject private var updateChecker = UpdateChecker()
-    @ObservedObject private var highlights = OutputHighlightStore.shared
+    @ViewState private var model = AppModel()
+    @ViewState private var updateChecker = UpdateChecker()
+    @Bindable private var highlights = OutputHighlightStore.shared
     @ViewState private var showingSettings = false
     @AppStorage("showButtonBar") private var showButtonBar = false
     @AppStorage("showStatusBar") private var showStatusBar = true
@@ -133,6 +133,11 @@ struct MutyApp: App {
                 Button("Import MobaXterm Sessions…") { model.chooseMobaXtermImport() }.disabled(model.readOnly)
             }
             CommandGroup(replacing: .textEditing) {
+                Button("Find Saved Session…") {
+                    guard mainWindowIsKey, let field = model.savedSessionSearchField,
+                          field.window === NSApp.keyWindow else { return }
+                    field.selectText(nil)
+                }.keyboardShortcut("k", modifiers: [.command, .shift]).disabled(showingSettings)
                 Button(model.selectedConnection?.showingSFTP == true ? "Filter Files…" : "Find in Terminal…") {
                     if mainWindowIsKey { model.requestFind() }
                 }.keyboardShortcut("f", modifiers: .command).disabled(showingSettings || model.selectedConnection == nil)
@@ -167,6 +172,13 @@ struct MutyApp: App {
                     }.disabled(model.tabs.count < 2)
                 }
                 Button("Single Pane") { model.split("none") }.disabled(model.splitMode == "none")
+                Divider()
+                Button("Focus Previous Pane") { focusPane(-1) }
+                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                    .disabled(showingSettings || model.splitGroups.count < 2)
+                Button("Focus Next Pane") { focusPane(1) }
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                    .disabled(showingSettings || model.splitGroups.count < 2)
                 Divider()
                 Button("Next Tab") { cycle(1) }.keyboardShortcut(.tab, modifiers: .control)
                 Button("Previous Tab") { cycle(-1) }.keyboardShortcut(.tab, modifiers: [.control, .shift])
@@ -219,6 +231,15 @@ struct MutyApp: App {
     private func resizeFont(_ delta: Double) {
         fontSize = min(30, max(9, (fontSize.isFinite ? fontSize : 13) + delta))
     }
+    private func focusPane(_ direction: Int) {
+        let count = model.splitGroups.count
+        guard mainWindowIsKey, count > 1, NSApp.keyWindow?.makeFirstResponder(nil) == true else { return }
+        model.focusGroup((model.activeSplitIndex + direction + count) % count)
+        if let connection = model.selectedConnection, connection.showingSFTP {
+            connection.fileBrowser?.focusActivePane()
+        }
+    }
+
     private func cycle(_ direction: Int) {
         model.cycleTab(direction)
     }

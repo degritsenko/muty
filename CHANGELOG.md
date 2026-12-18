@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.0.0
+
+### Added
+
+- Press ⌘⇧K to find a saved session. Use ⌘⌥← and ⌘⌥→ to switch focus between split panes.
+- See TCP round-trip time, total traffic and X11 forwarding status in the terminal status bar. Right-click for connection details and negotiated algorithms. With a jump host, TCP metrics describe the connection to the jump host.
+- Added support for servers that require keyboard-interactive password authentication.
+
+### Fixed
+
+- Cancel superseded SFTP directory requests without interrupting active transfers or file previews.
+- Limit how long disconnect waits for temporary upload cleanup. Report files that could not be removed, including after switching SFTP privileges.
+- Retry password authentication when a server offers keyboard-interactive but rejects it without asking for a password.
+- Release SSH transport resources when a disconnected tab stays open.
+
+### Changed
+
+- muty now uses bundled libssh for SSH, SFTP channels, forwarding and SSH key handling. The terminal, SFTP and tunnels share one SSH session to the destination. A jump host uses a separate session.
+- Review **Settings → Host Keys** if you imported OpenSSH keys. Hashed names, patterns, certificates and revoked keys in muty's known_hosts file block all SSH connections. Errors identify the line and reason. Imports containing unsupported entries are rejected in full.
+- Update file panes independently and simplify SFTP controls.
+- Reorder buttons and sets in **Manage Sets…** with the arrow controls or ⌥↑ and ⌥↓. General stays first, and its buttons can be reordered. Dragging on the Button Bar no longer changes the order.
+- Preview button colors and commands in the resizable manager. On the Button Bar, command previews appear after 800 ms and disappear on press.
+
+Requires Apple silicon and macOS 14 or later. The ZIP contains an ad-hoc signed app without Apple notarization.
+
 ## 1.0.0-rc.4
 
 ### Added

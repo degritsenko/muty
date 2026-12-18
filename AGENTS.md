@@ -20,6 +20,7 @@
 | --- | --- |
 | Docs and instructions | `git diff --check` and changed links. |
 | App changes | Smallest existing check covering the change. Add tests only on request, when CI or the release gate requires them, or for a concrete regression or critical security or data loss risk. Run full suites on request, when CI or the gate requires them, or when targeted checks are insufficient. |
+| SSH dependency changes | On an authorized build, use `lipo -archs` and `vtool -show-build` to verify that `muty`, libssh, and libcrypto are arm64 and target macOS 14.0. Use `otool -L` to verify that non-system libraries resolve inside `dist/muty.app` without Homebrew or build-directory paths. Verify the bundle with `codesign --verify --deep --strict dist/muty.app`. |
 | Runnable app handover | With build authorization, run `scripts/build-app.sh` and `codesign --verify --deep --strict dist/muty.app`. Follow [versioning and retry rules](docs/release.md#versioning-and-build-batches). Honor explicit build deferrals; do not claim an unbuilt app is verified. |
 | Release | Follow the [release runbook](docs/release.md). Run `bash scripts/check-release.sh` before publication. |
 

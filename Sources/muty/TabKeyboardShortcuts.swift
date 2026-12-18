@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 struct TabKeyboardShortcuts: NSViewRepresentable {
-    @ObservedObject var model: AppModel
+    let model: AppModel
 
     final class MonitorView: NSView {
         weak var model: AppModel?

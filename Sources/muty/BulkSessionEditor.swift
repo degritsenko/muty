@@ -8,8 +8,8 @@ struct BulkEditRequest: Identifiable {
 }
 
 struct BulkSessionEditor: View {
-    @ObservedObject var model: AppModel
-    @ObservedObject private var buttonStore = SendStringButtonStore.shared
+    let model: AppModel
+    private let buttonStore = SendStringButtonStore.shared
     let request: BulkEditRequest
     @Environment(\.dismiss) private var dismiss
     @ViewState private var changeColor = false

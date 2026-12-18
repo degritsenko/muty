@@ -1,4 +1,4 @@
-import Combine
+import Observation
 import Foundation
 
 struct SFTPProgress {
@@ -69,15 +69,16 @@ extension SFTPTransferExecuting {
 }
 
 @MainActor
-final class SFTPTransferQueue: ObservableObject {
-  @Published private(set) var items: [SFTPTransfer] = []
-  @Published private(set) var awaitingStart = false
-  @Published private(set) var persistenceError: String?
-  @Published private(set) var completionNotice: OperationNotice?
-  private var completionDismissal: Task<Void, Never>?
+@Observable
+final class SFTPTransferQueue {
+  private(set) var items: [SFTPTransfer] = []
+  private(set) var awaitingStart = false
+  private(set) var persistenceError: String?
+  private(set) var completionNotice: OperationNotice?
+  @ObservationIgnored private var completionDismissal: Task<Void, Never>?
   let recoveryStore: SFTPTransferQueueStore?
   private let save: (([SFTPTransfer], [UUID]) throws -> Void)?
-  private var pendingRemovals = Set<UUID>()
+  @ObservationIgnored private var pendingRemovals = Set<UUID>()
 
   init(recoveryStore: SFTPTransferQueueStore? = nil, loadError: Error? = nil,
        save: (([SFTPTransfer], [UUID]) throws -> Void)? = nil) {
@@ -119,10 +120,10 @@ final class SFTPTransferQueue: ObservableObject {
     guard self.owner == owner, operation == nil else { return }
     awaitingStart = false
   }
-  @Published private(set) var paused = false
-  @Published private(set) var running = false
-  @Published private(set) var transferredBytes: [UUID: UInt64] = [:]
-  @Published private(set) var bytesPerSecond: Double?
+  private(set) var paused = false
+  private(set) var running = false
+  private(set) var transferredBytes: [UUID: UInt64] = [:]
+  private(set) var bytesPerSecond: Double?
   private var speedSamples: [(time: TimeInterval, bytes: UInt64)] = []
 
   var fileCount: Int { items.filter { $0.countsProgress }.count }
@@ -159,12 +160,12 @@ final class SFTPTransferQueue: ObservableObject {
 
   var localPath: String?
   var remotePath: String?
-  private var owner: UUID?
-  private var privilege: SFTPTransfer.Privilege?
-  private var executor: (any SFTPTransferExecuting)?
-  private var operation: UUID?
-  private var isolatedTransfer: UUID?
-  @Published private(set) var cancelled = false
+  @ObservationIgnored private var owner: UUID?
+  @ObservationIgnored private var privilege: SFTPTransfer.Privilege?
+  @ObservationIgnored private var executor: (any SFTPTransferExecuting)?
+  @ObservationIgnored private var operation: UUID?
+  @ObservationIgnored private var isolatedTransfer: UUID?
+  private(set) var cancelled = false
 
   var hasPending: Bool { items.contains { $0.state == .waiting } }
 

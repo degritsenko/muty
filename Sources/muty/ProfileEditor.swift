@@ -3,8 +3,8 @@ import AppKit
 
 struct ProfileEditor: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var model: AppModel
-    @ObservedObject private var buttonStore = SendStringButtonStore.shared
+    let model: AppModel
+    private let buttonStore = SendStringButtonStore.shared
     @AppStorage("terminalTheme") private var globalTerminalTheme = TerminalColorScheme.mutyDark.rawValue
     @AppStorage("terminalFontSize") private var terminalFontSize = 13.0
     @AppStorage("terminalFontName") private var terminalFontName = ""
@@ -19,9 +19,6 @@ struct ProfileEditor: View {
         self.model = model; self.draft = draft
         self.onSave = onSave
         var initial = draft.profile
-        if initial.authentication == .agent || initial.authentication == .automatic {
-            initial.authentication = (initial.keyID != nil || !(initial.identityFile ?? "").isEmpty) ? .identityFile : .password
-        }
         if draft.original == nil && initial.folder == nil { initial.folder = model.selectedFolder }
         _profile = State(initialValue: initial)
         _port = State(initialValue: String(initial.port))
@@ -258,7 +255,7 @@ struct ProfileEditor: View {
                                     GridRow {
                                         fieldLabel("Method")
                                         Picker("Method", selection: $profile.authentication) {
-                                            ForEach(AuthenticationMode.selectable) { Text($0.title).tag($0) }
+                                            ForEach(AuthenticationMode.allCases) { Text($0.title).tag($0) }
                                         }.labelsHidden()
                                     }
                                     if profile.authentication.supportsKey && profile.authentication.supportsPassword {

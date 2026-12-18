@@ -27,8 +27,8 @@ struct CredentialsSettingsView: View {
         let host: String
         let shared: Bool
     }
-    @ObservedObject var model: AppModel
-    @ObservedObject var vault: VaultStore
+    let model: AppModel
+    let vault: VaultStore
     @ViewState private var selected: UUID?
     @ViewState private var search = ""
     @ViewState private var filter = "All"
@@ -184,7 +184,7 @@ struct CredentialsSettingsView: View {
 }
 
 private struct CredentialEditor: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @ViewState private var value: SavedCredential
     @ViewState private var confirmation: String
@@ -213,7 +213,7 @@ private struct CredentialEditor: View {
 }
 
 struct SavedPasswordView: View {
-    @ObservedObject var vault: VaultStore
+    let vault: VaultStore
     let passwordID: UUID
     @ViewState private var revealedPassword: String?
     @ViewState private var error: String?
@@ -275,7 +275,7 @@ struct SavedPasswordView: View {
 }
 
 struct CredentialSelectionView: View {
-    @ObservedObject var vault: VaultStore
+    let vault: VaultStore
     @Binding var credentialID: UUID?
     var sessionCredentialsTitle = "Session credentials"
     var autoSelectOnlyCredential = false

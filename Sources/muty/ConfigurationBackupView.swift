@@ -28,7 +28,7 @@ extension AppModel {
 
 struct ConfigurationImportView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let backup: ConfigurationBackup
     @ViewState private var selected: Set<UUID>
     @ViewState private var bindings: [UUID: UUID]
@@ -37,7 +37,7 @@ struct ConfigurationImportView: View {
     @ViewState private var replacePasswords = false
     @ViewState private var bulkKey: UUID?
     @ViewState private var error: String?
-    @StateObject private var log = BackupOperationLog()
+    @ViewState private var log = BackupOperationLog()
     private var keys: [SSHKeyRecord] { model.keyLibrary.keys.filter { $0.pendingDeletion != true } }
     private var plan: ConfigurationImportPlan {
         ConfigurationImportPlan(backup: backup, existing: model.profiles, selected: selected, keyBindings: bindings, availableKeys: Set(keys.map(\.id)))

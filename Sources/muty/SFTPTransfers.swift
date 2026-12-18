@@ -1,8 +1,8 @@
 import SwiftUI
 
 struct SFTPTransfersView: View {
-    @ObservedObject var queue: SFTPTransferQueue
-    @ObservedObject var browser: SFTPBrowserModel
+    let queue: SFTPTransferQueue
+    let browser: SFTPBrowserModel
     @ViewState private var expanded = false
 
     private var canDismiss: Bool {
@@ -180,9 +180,9 @@ struct SFTPTransfersView: View {
 }
 
 private struct SFTPQueueRecoveryView: View {
-    @ObservedObject var store: SFTPTransferQueueStore
-    @ObservedObject var queue: SFTPTransferQueue
-    @ObservedObject var browser: SFTPBrowserModel
+    let store: SFTPTransferQueueStore
+    let queue: SFTPTransferQueue
+    let browser: SFTPBrowserModel
 
     var body: some View {
         if store.hasRecoverableTransfers && !browser.disconnected {

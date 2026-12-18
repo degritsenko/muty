@@ -224,7 +224,7 @@ extension AppModel {
 
 struct SessionImportView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let preview: SessionImportPreview
     @ViewState private var error: String?
     @ViewState private var importPasswords = false

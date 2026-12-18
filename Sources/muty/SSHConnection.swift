@@ -1,45 +1,39 @@
 import AppKit
 import SwiftUI
 import Combine
+import Observation
 import SwiftTerm
 import Darwin
 
 @MainActor
-final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProcessTerminalViewDelegate {
+@Observable
+final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDelegate {
     nonisolated static let cleanup = DispatchGroup()
     let id = UUID()
     let transferQueueID: UUID
-    @Published var profile: SessionProfile
+    var profile: SessionProfile
     private(set) var connectedJumpProfile: SessionProfile?
-    var resolveJumpProfile: ((UUID) throws -> SessionProfile)?
-    var onSaveJumpPassword: ((SessionProfile, String) throws -> Void)?
-    private var jumpBroker: AskpassBroker?
-    private var proxyDirectory: URL?
-    var onSavePassword: ((String) throws -> Void)?
-    var onLogError: ((String) -> Void)?
-    @Published var tabName: String?
-    @Published var buttonBarSelection: ButtonBarSelection?
+    @ObservationIgnored var resolveJumpProfile: ((UUID) throws -> SessionProfile)?
+    @ObservationIgnored var onSaveJumpPassword: ((SessionProfile, String) throws -> Void)?
+    @ObservationIgnored var onSavePassword: ((String) throws -> Void)?
+    @ObservationIgnored var onLogError: ((String) -> Void)?
+    var tabName: String?
+    var buttonBarSelection: ButtonBarSelection?
     let manual: Bool
     let temporary: Bool
-    private(set) var ownsMasterProcess = false
     private let deferredStart: Bool
-    private(set) var ignoreSavedPassword: Bool
-    private var targetReceipt: SSHAuthenticationReceipt?
-    private var jumpReceipt: SSHAuthenticationReceipt?
-    var onSaveKeyPassphrase: ((UUID, String) throws -> Void)?
-    private var pendingKeyPassphrases: [UUID: String] = [:]
-    private var pendingTargetPassword: (() throws -> Void)?
-    private var pendingJumpPassword: (() throws -> Void)?
-    @Published var showingSFTP = false { didSet { if !showingSFTP { restoreSFTPOnReady = false; onTerminalShown?() } } }
-    @Published private(set) var fileBrowser: SFTPBrowserModel?
+    @ObservationIgnored private(set) var ignoreSavedPassword: Bool
+    @ObservationIgnored var onSaveKeyPassphrase: ((UUID, String) throws -> Void)?
+    @ObservationIgnored private var pendingKeyPassphrases: [UUID: String] = [:]
+    @ObservationIgnored private var pendingTargetPassword: (() throws -> Void)?
+    @ObservationIgnored private var pendingJumpPassword: (() throws -> Void)?
+    var showingSFTP = false { didSet { if !showingSFTP { restoreSFTPOnReady = false; onTerminalShown?() } } }
+    private(set) var fileBrowser: SFTPBrowserModel?
     var hasActiveFilesOperation: Bool {
         profile.connectionType == .files && (fileBrowser?.copyingFiles == true || fileBrowser?.removing == true || fileBrowser?.transferQueue.running == true)
     }
-    private var tunnelObservation: AnyCancellable?
-    @Published private(set) var activeTunnels: ActiveTunnelManager? {
-        didSet { tunnelObservation = activeTunnels?.objectWillChange.sink { [weak self] in self?.objectWillChange.send() } }
-    }
-    var initialTunnelStartOverrides: [UUID: Bool] = [:]
+    private(set) var activeTunnels: ActiveTunnelManager?
+    @ObservationIgnored var initialTunnelStartOverrides: [UUID: Bool] = [:]
 
     func tunnelStartOverrides(for rules: [PortForward]) -> [UUID: Bool] {
         if let activeTunnels { return activeTunnels.reconnectOverrides(for: rules) }
@@ -47,61 +41,58 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         return initialTunnelStartOverrides.filter { unchangedIDs.contains($0.key) }
     }
 
-    @Published private(set) var canOpenSFTP = false { didSet { if canOpenSFTP { onSFTPReady?() } } }
-    var transportReady: Bool { sharedTransport?.isReady == true }
-    private var sharedTransport: SSHSharedTransport?
-    @Published private(set) var status = "Not Started"
-    @Published private(set) var negotiatedCipher: String?
-    @Published private(set) var running = false
-    @Published private(set) var error: String?
-    @Published private(set) var remoteTitle: String?
-    @Published var hasUnreadOutput = false
-    var hasDisplayedTerminal = false
-    var onTerminalOutput: (() -> Void)?
-    var restoreSFTPOnReady = false
-    var onSFTPReady: (() -> Void)?
-    var onTerminalShown: (() -> Void)?
-    @Published private(set) var isLogging = false
-    @Published private(set) var logURL: URL?
-    private var outputLog: SessionOutputLog?
-    @Published private(set) var finishingLog = false
-    var onLogNotice: ((String, URL?) -> Void)?
-    private var lastLogOutput = ContinuousClock.now
-    private var logDrain: Task<Void, Never>?
+    private(set) var canOpenSFTP = false { didSet { if canOpenSFTP { onSFTPReady?() } } }
+    @ObservationIgnored private var nativeDriver: LibSSHDriver?
+    private(set) var serverSoftware: String?
+    private(set) var authenticationMethod: String?
+    private(set) var negotiatedMAC: String?
+    private(set) var negotiatedKex: String?
+    private(set) var tcpMetrics: (rttMilliseconds: UInt32, rx: UInt64, tx: UInt64)?
+    @ObservationIgnored private var wakeObserver: AnyCancellable?
+    var transportReady: Bool { connectedAt != nil && nativeDriver != nil }
+    private(set) var connectedAt: ContinuousClock.Instant?
+    private(set) var status = "Not Started"
+    private(set) var negotiatedCipher: String?
+    private(set) var running = false
+    private(set) var error: String?
+    private(set) var remoteTitle: String?
+    var hasUnreadOutput = false
+    @ObservationIgnored var hasDisplayedTerminal = false
+    @ObservationIgnored var onTerminalOutput: (() -> Void)?
+    @ObservationIgnored var restoreSFTPOnReady = false
+    @ObservationIgnored var onSFTPReady: (() -> Void)?
+    @ObservationIgnored var onTerminalShown: (() -> Void)?
+    private(set) var isLogging = false
+    private(set) var logURL: URL?
+    @ObservationIgnored private var outputLog: SessionOutputLog?
+    private(set) var finishingLog = false
+    @ObservationIgnored var onLogNotice: ((String, URL?) -> Void)?
+    @ObservationIgnored private var lastLogOutput = ContinuousClock.now
+    @ObservationIgnored private var logDrain: Task<Void, Never>?
 
     private let startTime = Date()
     let terminal = ReconnectTerminalView(frame: .zero)
-    private var broker: AskpassBroker?
-    private var started = false
-    private var stopping = false
-    private var disconnectCleanupPending = false
-    private var disconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var started = false
+    @ObservationIgnored private var stopping = false
+    @ObservationIgnored private var disconnectCleanupPending = false
+    @ObservationIgnored private var disconnectTask: Task<Void, Never>?
     private let disconnectCompletion = DispatchGroup()
-    private var authenticationGeneration = UUID()
-    private var childPID: pid_t = 0
-    private var statusTimer: Timer?
-    var keyLibrary: SSHKeyLibrary?
+    @ObservationIgnored private var authenticationGeneration = UUID()
+    @ObservationIgnored private var childPID: pid_t = 0
+    @ObservationIgnored var keyLibrary: SSHKeyLibrary?
     private let credentials: any CredentialStore
-    private let sshOptions: [String]
     private let knownHostsFile: URL
-    private var shellEnvironment: [String]?
-    private var shellExtraArguments = ["-x"]
 
     init(profile: SessionProfile, manual: Bool, temporary: Bool = false,
-         credentials: any CredentialStore, knownHostsFile: URL = SSHNetworking.knownHostsFile, sshOptions: [String] = [], deferredStart: Bool = false, ignoreSavedPassword: Bool = false, transferQueueID: UUID = UUID(),
-         transport: SSHSharedTransport? = nil) {
+         credentials: any CredentialStore, knownHostsFile: URL = SSHNetworking.knownHostsFile, deferredStart: Bool = false, ignoreSavedPassword: Bool = false, transferQueueID: UUID = UUID()) {
         self.transferQueueID = transferQueueID
         self.credentials = credentials
-        self.sshOptions = sshOptions
         self.knownHostsFile = knownHostsFile
         self.profile = profile; self.manual = manual; self.temporary = temporary
         self.deferredStart = deferredStart
-        self.sharedTransport = transport
-        self.connectedJumpProfile = transport?.jumpProfile
         self.ignoreSavedPassword = ignoreSavedPassword
-        if deferredStart { status = "Restored" }
         super.init()
-        transport?.retain(self)
+        if deferredStart { status = "Restored" }
         terminal.processDelegate = self
         terminal.configureScrollBar()
         terminal.onOutput = { [weak self] data in
@@ -144,28 +135,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
                 p.identityFile = try keyLibrary.path(for: keyID)
             }
             try KnownHostsStore.prepare(file: knownHostsFile)
-            var args = sshOptions + (try SSHNetworking.transportArguments(p, knownHostsFile: knownHostsFile))
-            if p.authentication.supportsPassword {
-                targetReceipt = try SSHAuthenticationReceipt()
-                args = targetReceipt!.arguments + args
-            }
-            args += ["-N", "-T"]
-            var env = ProcessInfo.processInfo.environment
-            for key in Array(env.keys) where key.hasPrefix("MUTY_ASKPASS_") || key.hasPrefix("SSH_ASKPASS") {
-                env.removeValue(forKey: key)
-            }
-            env["TERM"] = "xterm-256color"; env["COLORTERM"] = "truecolor"
-            let targetAuth = try askpassEnvironment(for: p, jump: false)
-            env.merge(targetAuth) { _, new in new }
-            if p.x11Forwarding && p.sshEnabled && !p.tunnelOnly {
-                let x11 = try SSHNetworking.x11Configuration()
-                env["DISPLAY"] = x11.display
-                let xauthPath = x11.xauth.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-                args += ["-Y", "-o", "XAuthLocation=\"" + xauthPath + "\""]
-                shellExtraArguments = ["-Y", "-o", "XAuthLocation=\"" + xauthPath + "\""]
-            } else {
-                args += ["-x"]
-            }
+            var resolvedJump: SessionProfile?
             if let jumpID = p.jumpHostID {
                 guard let resolveJumpProfile else { throw MutyError("Jump host is unavailable.") }
                 var jump = try resolveJumpProfile(jumpID).validated()
@@ -177,55 +147,117 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
                     guard let keyLibrary else { throw MutyError("SSH key library unavailable.") }
                     jump.identityFile = try keyLibrary.path(for: keyID)
                 }
-                let jumpAuth = try askpassEnvironment(for: jump, jump: true)
-                let destination = PortForward.address(p.host) + ":" + String(p.port)
-                var jumpArgs = try SSHNetworking.transportArguments(jump, knownHostsFile: knownHostsFile) + ["-W", destination, "--", jump.host]
-                if jump.authentication.supportsPassword {
-                    jumpReceipt = try SSHAuthenticationReceipt()
-                    jumpArgs = jumpReceipt!.arguments + jumpArgs
-                }
-                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("muty-proxy-" + id.uuidString)
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                proxyDirectory = dir
-                let script = dir.appendingPathComponent("jump.sh")
-                var contents = "#!/bin/sh\n"
-                for (key, value) in jumpAuth.sorted(by: { $0.key < $1.key }) {
-                    contents += "export " + key + "=" + SSHNetworking.quote(value) + "\n"
-                }
-                let proxyHelper = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0])
-                    .deletingLastPathComponent().appendingPathComponent("muty-ssh-proxy").path
-                guard FileManager.default.isExecutableFile(atPath: proxyHelper) else { throw MutyError("SSH proxy helper is missing. Rebuild muty.app.") }
-                contents += "exec " + SSHNetworking.quote(proxyHelper) + " " + jumpArgs.map(SSHNetworking.quote).joined(separator: " ") + "\n"
-                try Data(contents.utf8).write(to: script, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-                // ProxyCommand contains only our generated path; user data stays in the quoted launcher.
-                args += ["-o", "ProxyCommand=/bin/sh " + SSHNetworking.quote(script.path).replacingOccurrences(of: "%", with: "%%")]
+                resolvedJump = jump
             }
-            do {
-                let transport = try SSHSharedTransport(profile: p, jumpProfile: connectedJumpProfile)
-                sharedTransport = transport
-                transport.retain(self)
-                ownsMasterProcess = true
-                args = transport.masterArguments + args
+            guard PortForward.validHost(p.host), resolvedJump.map({ PortForward.validHost($0.host) }) ?? true else {
+                throw MutyError("Unsupported SSH host name.")
             }
-            args += ["--", p.host]
-            shellEnvironment = env.map { "\($0.key)=\($0.value)" }
-            status = "Connecting"; running = true
-            statusTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.refreshStatus() }
-            }
-            guard let transport = sharedTransport else { throw MutyError("SSH transport is unavailable.") }
-            terminal.onTransportInput = { [weak transport] data in transport?.send(data) }
-            try transport.start(arguments: args, environment: env.map { "\($0.key)=\($0.value)" },
-                                onData: { [weak self] data in self?.terminal.feedOutput(data) },
-                                onExit: { [weak self] in self?.transportEnded() })
+            try SSHHostKeyStore.validate(file: knownHostsFile)
+            try startNative(p, jump: resolvedJump)
         } catch {
             discardPendingPasswords()
             releaseTransport()
             self.error = error.localizedDescription; status = "Start Failed"; running = false
-            statusTimer?.invalidate(); statusTimer = nil
-            broker?.stop(); broker = nil; stopJumpResources()
         }
+    }
+
+    private func nativePrompt(_ node: SessionProfile, jump: Bool) -> LibSSHDriver.Ask {
+        let generation = authenticationGeneration
+        return { [weak self] challenge in
+            guard let self, !self.stopping, self.authenticationGeneration == generation else { return nil }
+            switch challenge {
+            case .trust(let fingerprint):
+                let alert = NSAlert()
+                alert.messageText = "Trust Server Key?"
+                alert.informativeText = "Verify the server fingerprint before trusting this host.\n\n" + fingerprint
+                alert.addButton(withTitle: "Trust and Connect")
+                alert.addButton(withTitle: "Cancel")
+                guard alert.runWithoutAnimation() == .alertFirstButtonReturn, !self.stopping,
+                      self.authenticationGeneration == generation else { return nil }
+                return "yes"
+            case .passphrase(let rejected):
+                if let id = node.keyID { self.pendingKeyPassphrases[id] = nil }
+                if !rejected, let keyID = node.keyID,
+                   let id = self.keyLibrary?.keys.first(where: { $0.id == keyID })?.passphraseID,
+                   let stored = try self.credentials.read(id: id) { return stored }
+                let panel = NativeSSHPasswordPanel(endpoint: node.endpoint, prompt: "Passphrase:",
+                    canSave: node.keyID != nil && self.onSaveKeyPassphrase != nil, replaceSaved: false, passphrase: true)
+                defer { panel.clearSecrets() }
+                guard panel.run() == .OK, !self.stopping, generation == self.authenticationGeneration,
+                      let (secret, remember) = panel.result else { return nil }
+                if remember, let id = node.keyID { self.pendingKeyPassphrases[id] = secret }
+                return secret
+            case .password(let rejected):
+                if jump { self.pendingJumpPassword = nil } else { self.pendingTargetPassword = nil }
+                let saved = node.savePassword || node.credentialID != nil
+                if !rejected, !self.ignoreSavedPassword, saved,
+                   let value = try self.credentials.read(id: node.credentialID ?? node.id) { return value }
+                let save: ((String) -> Void)?
+                if jump {
+                    save = self.onSaveJumpPassword.map { action in
+                        { [weak self] secret in self?.pendingJumpPassword = { try action(node, secret) } }
+                    }
+                } else {
+                    save = self.onSavePassword.map { action in
+                        { [weak self] secret in self?.pendingTargetPassword = { try action(secret) } }
+                    }
+                }
+                return self.promptForSecret("Password:", allowSave: true, endpoint: node.endpoint,
+                    save: save, canSave: jump || !self.temporary, replaceSaved: node.savePassword && (rejected || self.ignoreSavedPassword),
+                    passwordRejected: rejected)
+            }
+        }
+    }
+
+    private func startNative(_ node: SessionProfile, jump: SessionProfile?) throws {
+        let generation = authenticationGeneration
+        let driver = try LibSSHDriver(profile: node, hosts: knownHostsFile, ask: nativePrompt(node, jump: false), notify: { [weak self] event in
+            guard let self, self.nativeDriver != nil else { return }
+            switch event {
+            case .jumpAuthenticated(let usedPassword):
+                guard !self.stopping, self.authenticationGeneration == generation else { return }
+                if usedPassword, let action = self.pendingJumpPassword {
+                    self.pendingJumpPassword = nil
+                    do { try action() } catch { self.error = "Jump-host password was not saved: " + error.localizedDescription }
+                }
+            case .ready(let cipher, let mac, let kex, let server, let authentication):
+                guard !self.stopping, self.authenticationGeneration == generation else { return }
+                self.connectedAt = .now
+                self.negotiatedCipher = cipher
+                self.serverSoftware = server
+                self.authenticationMethod = authentication.method
+                self.negotiatedMAC = mac
+                self.negotiatedKex = kex
+                if let driver = self.nativeDriver {
+                    if node.sshEnabled && !node.tunnelOnly { self.terminal.attachNative(driver) }
+                    self.activeTunnels = ActiveTunnelManager(driver: driver, rules: node.forwards, reconnectOverrides: self.initialTunnelStartOverrides)
+                    self.activeTunnels?.startConfigured()
+                }
+                self.status = "Connected"
+                self.commitAuthenticatedPasswords(nativePassword: authentication.usedPassword)
+                self.canOpenSFTP = node.sftpEnabled && !node.tunnelOnly
+            case .output(let bytes):
+                self.terminal.dataReceived(slice: bytes[...])
+            case .metrics(let rtt, let rx, let tx):
+                self.tcpMetrics = (rtt, rx, tx)
+            case .ended(let reason):
+                guard !self.stopping else { return }
+                self.drainLogAfterExit()
+                self.disconnect()
+                if let reason {
+                    self.error = reason
+                    self.terminal.feedOutput(Array(("\r\n" + reason + "\r\n").utf8)[...])
+                }
+            }
+        })
+        if let jump { try driver.via(jump, ask: nativePrompt(jump, jump: true)) }
+        wakeObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak driver] _ in driver?.didWake() }
+        nativeDriver = driver
+        status = "Connecting"
+        running = true
+        let screen = terminal.getTerminal()
+        driver.start(cols: screen.cols, rows: screen.rows)
     }
 
     func openFileBrowser(app: AppModel, initialDirectories: (left: String, right: String)? = nil, present: Bool = true) {
@@ -259,7 +291,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             return
         }
         guard profile.connectionType == .ssh, profile.sftpEnabled, !profile.tunnelOnly,
-              running, let transport = sharedTransport, transport.isReady else {
+              running, transportReady else {
             showingSFTP = false
             app.errorMessage = "Wait for SSH authentication to finish, or reconnect first."
             return
@@ -276,8 +308,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     }
 
     func makeSFTPBrowser(app: AppModel) -> SFTPBrowserModel? {
-        guard canOpenSFTP, running, let transport = sharedTransport, transport.isReady else { return nil }
-        let args = transport.clientArguments() + ["-T", "-p", String(profile.port), "-l", profile.user, "-s", "--", profile.host, "sftp"]
+        guard canOpenSFTP, running, transportReady else { return nil }
         let stateID = transferQueueID
         let queue = app.transferQueue(for: stateID, profileID: temporary ? nil : profile.id, endpoint: profile.endpoint, jump: connectedJumpProfile)
         queue.localPath = FileManager.default.homeDirectoryForCurrentUser.path
@@ -288,85 +319,32 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             let server = raw + "printf '%s' " + SSHNetworking.quote(sudoReadyMarker) + "; exec \"$1\" 2>/dev/null"
             return raw + "for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/lib/sftp-server; do if test -x \"$p\"; then exec env LC_ALL=C sudo -S -p 'MUTY_SUDO_PASSWORD:' -- sh -c " + SSHNetworking.quote(server) + " muty-sftp \"$p\"; fi; done; printf 'External sftp-server not found' >&2; exit 1"
         }
-        let destination = ["-p", String(profile.port), "-l", profile.user, "--", profile.host]
-        let sudoArgs = transport.clientArguments() + ["-T"] + destination + [sudoScript(pty: false)]
-        let sudoPTYArgs = transport.clientArguments() + ["-tt", "-e", "none"] + destination + [sudoScript(pty: true)]
-        let browser = SFTPBrowserModel(sudoArguments: profile.user == "root" ? nil : sudoArgs,
-                                      sudoPTYArguments: profile.user == "root" ? nil : sudoPTYArgs,
+        return SFTPBrowserModel(sudoArguments: profile.user == "root" ? nil : [sudoScript(pty: false)],
+                                      sudoPTYArguments: profile.user == "root" ? nil : [sudoScript(pty: true)],
                                       sudoReadyMarker: sudoReadyMarker, loginIsRoot: profile.user == "root",
-                                      client: SFTPClient(arguments: args), app: app, sessionID: profile.id,
+                                      client: SFTPClient(arguments: [], driver: nativeDriver), app: app, sessionID: profile.id,
                                       transferQueue: queue, endpoint: profile.endpoint,
                                       jumpEndpoint: connectedJumpProfile?.endpoint, temporary: temporary)
-        browser.serverRemovalArguments = transport.clientArguments() + ["-T"] + destination
-        return browser
     }
 
     private func releaseTransport() {
+        connectedAt = nil
         canOpenSFTP = false
-        if let transport = sharedTransport {
+        if let driver = nativeDriver {
+            activeTunnels?.connectionEnded()
+            terminal.detachNative()
+            nativeDriver = nil
+            serverSoftware = nil
+            authenticationMethod = nil
+            negotiatedMAC = nil
+            negotiatedKex = nil
+            wakeObserver = nil
+            tcpMetrics = nil
             let completion = disconnectCompletion
             completion.enter()
-            transport.release(self) { completion.leave() }
-            sharedTransport = nil
+            Self.cleanup.enter()
+            driver.stop { completion.leave(); SSHConnection.cleanup.leave() }
         }
-    }
-
-    private func askpassEnvironment(for node: SessionProfile, jump: Bool) throws -> [String: String] {
-        if manual { return ["SSH_ASKPASS_REQUIRE": "never"] }
-        let helper = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0])
-            .deletingLastPathComponent().appendingPathComponent("muty-askpass").path
-        guard FileManager.default.isExecutableFile(atPath: helper) else { throw MutyError("ASKPASS helper is missing.") }
-        let server = AskpassBroker(credentials: credentials)
-        let extra = try server.start(connectionID: jump ? UUID() : id, profileID: node.credentialID ?? node.id)
-        if let keyID = node.keyID, node.authentication.supportsKey {
-            server.keyPassphraseID = keyLibrary?.keys.first { $0.id == keyID }?.passphraseID
-        }
-        server.useSavedPassword = node.authentication.supportsPassword && (node.savePassword || node.credentialID != nil) && !ignoreSavedPassword
-        server.interactivePrompt = { [weak self] prompt, isPassword, replacingSavedPassword, passwordRejected in
-            guard let self else { return nil }
-            if !isPassword, prompt.hasPrefix("Enter passphrase for key "), let keyID = node.keyID {
-                self.pendingKeyPassphrases[keyID] = nil
-                let generation = self.authenticationGeneration
-                let panel = NativeSSHPasswordPanel(endpoint: node.endpoint, prompt: "Passphrase:",
-                                                  canSave: self.onSaveKeyPassphrase != nil, replaceSaved: false, passphrase: true)
-                defer { panel.clearSecrets() }
-                guard panel.run() == .OK, !self.stopping, generation == self.authenticationGeneration,
-                      let (secret, remember) = panel.result else { return nil }
-                if remember { self.pendingKeyPassphrases[keyID] = secret }
-                return secret
-            }
-            // A new prompt means the preceding candidate was rejected.
-            if jump { self.pendingJumpPassword = nil }
-            else { self.pendingTargetPassword = nil }
-            let save: ((String) throws -> Void)?
-            if jump {
-                if let handler = self.onSaveJumpPassword { save = { try handler(node, $0) } }
-                else { save = nil }
-            } else { save = self.onSavePassword }
-            let stage: ((String) -> Void)? = save.map { action in
-                { [weak self] secret in
-                    if jump { self?.pendingJumpPassword = { try action(secret) } }
-                    else { self?.pendingTargetPassword = { try action(secret) } }
-                }
-            }
-            let replacing = self.ignoreSavedPassword || replacingSavedPassword
-            return self.promptForSecret(prompt, allowSave: isPassword && node.authentication.supportsPassword,
-                                        endpoint: node.endpoint, save: stage, canSave: jump || !self.temporary,
-                                        replaceSaved: replacing && node.savePassword, passwordRejected: passwordRejected)
-
-        }
-        server.onError = { [weak self] message in
-            guard let self, !self.stopping else { return }
-            self.error = message
-        }
-        if jump { jumpBroker = server } else { broker = server }
-        return extra.merging(["SSH_ASKPASS": helper, "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": "muty:0", "LC_ALL": "C"]) { _, new in new }
-    }
-
-    private func stopJumpResources() {
-        jumpBroker?.stop(); jumpBroker = nil
-        if let directory = proxyDirectory { try? FileManager.default.removeItem(at: directory) }
-        proxyDirectory = nil
     }
 
     private func promptForSecret(_ prompt: String, allowSave: Bool, endpoint: String,
@@ -383,7 +361,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         return secret
     }
 
-    private func commitAuthenticatedPasswords() {
+    private func commitAuthenticatedPasswords(nativePassword: Bool = false) {
         if transportReady {
             let pending = pendingKeyPassphrases
             pendingKeyPassphrases.removeAll()
@@ -392,11 +370,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
                 catch { self.error = "Key passphrase was not saved: " + error.localizedDescription }
             }
         }
-        if jumpReceipt?.authenticated == true, let action = pendingJumpPassword {
-            pendingJumpPassword = nil
-            do { try action() } catch { self.error = "Jump-host password was not saved: " + error.localizedDescription }
-        }
-        if targetReceipt?.authenticated == true, let action = pendingTargetPassword {
+        if nativePassword, let action = pendingTargetPassword {
             pendingTargetPassword = nil
             do { try action(); ignoreSavedPassword = false }
             catch { self.error = "Password was not saved: " + error.localizedDescription }
@@ -405,8 +379,6 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     private func discardPendingPasswords() {
         pendingKeyPassphrases.removeAll()
         pendingTargetPassword = nil; pendingJumpPassword = nil
-        targetReceipt?.clear(); targetReceipt = nil
-        jumpReceipt?.clear(); jumpReceipt = nil
     }
 
     private func startLocalShell() throws {
@@ -417,7 +389,7 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         let workingDirectory = FileManager.default.homeDirectoryForCurrentUser.path
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: workingDirectory, isDirectory: &isDirectory),
-              isDirectory.boolValue, access(workingDirectory, R_OK | X_OK) == 0 else {
+              isDirectory.boolValue, Darwin.access(workingDirectory, R_OK | X_OK) == 0 else {
             throw MutyError("Working directory is unavailable or inaccessible: \(workingDirectory)")
         }
         var env = ProcessInfo.processInfo.environment
@@ -441,7 +413,6 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         authenticationReusable = false
         authenticationGeneration = UUID()
         discardPendingPasswords()
-        broker?.stop(); broker = nil; stopJumpResources()
         if profile.connectionType == .ssh && !transportReady {
             disconnect()
             status = "Settings Changed"
@@ -468,7 +439,6 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         if running { error = nil }
         if logDrain == nil { stopLogging() }
         terminal.cancelPendingPaste()
-        statusTimer?.invalidate(); statusTimer = nil
         canOpenSFTP = false
         let foreground = profile.connectionType == .localShell && running
             ? tcgetpgrp(terminal.process.childfd) : -1
@@ -522,32 +492,16 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
     }
 
     private func finishDisconnect() {
-        let retainMaster = ownsMasterProcess && sharedTransport?.hasOtherOwners == true
         discardPendingPasswords()
-        broker?.stop(); broker = nil
         releaseTransport()
         terminal.onTransportInput = nil
         stopChildProcess()
-        if !retainMaster { stopJumpResources(); ownsMasterProcess = false }
         running = false
         status = profile.connectionType == .localShell ? "Shell Stopped" : "Disconnected"
         negotiatedCipher = nil
     }
 
-    func finishRetainedTransport() {
-        stopJumpResources()
-        ownsMasterProcess = false
-    }
-
-    private func transportEnded() {
-        guard !stopping else { return }
-        if let diagnostic = sharedTransport?.diagnosticOutput, !diagnostic.isEmpty {
-            terminal.feedOutput(Array(("\r\n" + diagnostic + "\r\n").utf8)[...])
-        }
-        disconnect()
-    }
-
-    private(set) var authenticationReusable = true
+    @ObservationIgnored private(set) var authenticationReusable = true
 
     private func stopChildProcess() {
         let pid = childPID
@@ -692,38 +646,6 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
         terminal.optionAsMetaKey = enabled
     }
 
-    private func refreshStatus() {
-        guard running else { return }
-        commitAuthenticatedPasswords()
-        // A live child alone cannot prove SSH authentication. Do not infer success
-        // by scanning shell prompts or remote-controlled terminal output.
-        if activeTunnels == nil, let transport = sharedTransport, transport.isReady {
-            if transport.tunnelManager == nil {
-                transport.tunnelManager = ActiveTunnelManager(transport: transport, rules: profile.forwards, reconnectOverrides: initialTunnelStartOverrides)
-                transport.tunnelManager?.startConfigured()
-            }
-            activeTunnels = transport.tunnelManager
-        }
-        let ready = transportReady
-        let sftpAvailable = profile.sftpEnabled && !profile.tunnelOnly && ready
-        if canOpenSFTP != sftpAvailable { canOpenSFTP = sftpAvailable }
-        if ready {
-            if terminal.onTransportInput != nil { terminal.onTransportInput = nil }
-            if profile.sshEnabled, !profile.tunnelOnly, childPID == 0,
-               let transport = sharedTransport {
-                let arguments = transport.clientArguments() + shellExtraArguments + ["-tt", "-p", String(profile.port), "-l", profile.user, "--", profile.host]
-                terminal.startProcess(executable: "/usr/bin/ssh", args: arguments, environment: shellEnvironment,
-                                      currentDirectory: FileManager.default.homeDirectoryForCurrentUser.path)
-                childPID = terminal.process.shellPid
-                if childPID <= 0 { disconnect(); return }
-            }
-            if negotiatedCipher == nil, let cipher = sharedTransport?.negotiatedCipher {
-                negotiatedCipher = cipher
-            }
-            if status != "Connected" { status = "Connected" }
-        }
-    }
-
     nonisolated func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
     nonisolated func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
         DispatchQueue.main.async { [weak self] in self?.remoteTitle = title }
@@ -738,10 +660,6 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             childPID = 0
             return
         }
-        if !stopping, exitCode != 0, let transport = sharedTransport {
-            let diagnostics = transport.diagnosticOutput
-            if !diagnostics.isEmpty { terminal.feedOutput(Array(diagnostics.utf8)[...]) }
-        }
         negotiatedCipher = nil
         drainLogAfterExit()
         terminal.cancelPendingPaste()
@@ -752,18 +670,31 @@ final class SSHConnection: NSObject, ObservableObject, Identifiable, LocalProces
             disconnect()
             return
         }
-        let retainMaster = ownsMasterProcess && sharedTransport?.hasOtherOwners == true
         releaseTransport()
-        broker?.stop(); broker = nil
-        if !retainMaster { stopJumpResources(); ownsMasterProcess = false }
         running = false; childPID = 0
-        statusTimer?.invalidate(); statusTimer = nil
         guard !stopping else { status = profile.connectionType == .localShell ? "Shell Stopped" : "Disconnected"; return }
         status = profile.connectionType == .localShell ? "Shell Stopped" : "Disconnected"
     }
 }
 
 final class ReconnectTerminalView: LocalProcessTerminalView {
+    private var nativeDelegate: NativeTerminalDelegate?
+    enum InputTarget: Equatable { case process(pid_t), native(ObjectIdentifier) }
+    var inputTarget: InputTarget? {
+        if let nativeDelegate { return .native(ObjectIdentifier(nativeDelegate)) }
+        return process.running ? .process(process.shellPid) : nil
+    }
+    func attachNative(_ driver: LibSSHDriver) {
+        cancelPendingPaste()
+        nativeDelegate = NativeTerminalDelegate(driver)
+        terminalDelegate = nativeDelegate
+        driver.resize(cols: getTerminal().cols, rows: getTerminal().rows)
+    }
+    func detachNative() {
+        cancelPendingPaste()
+        terminalDelegate = self
+        nativeDelegate = nil
+    }
     var onTransportInput: ((ArraySlice<UInt8>) -> Void)? { didSet { cancelPendingPaste() } }
     var onConsoleInput: ((String) -> Void)?
     var onConsolePaste: ((String, MultilinePasteOptions) -> Void)?
@@ -776,7 +707,9 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
     }
 
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        if let onTransportInput {
+        if let nativeDelegate {
+            nativeDelegate.send(source: self, data: data)
+        } else if let onTransportInput {
             onTransportInput(data)
         } else if let onConsoleInput {
             onConsoleInput(String(decoding: data, as: UTF8.self))
@@ -1037,26 +970,27 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
     private var scrollMonitor: Any?
     private var pasteTask: Task<Void, Never>?
     private var pasteGeneration = UUID()
-    private var pasteBracketPID: pid_t?
+    private var bracketTarget: InputTarget?
 
     func cancelPendingPaste() {
         pasteTask?.cancel(); pasteTask = nil; pasteGeneration = UUID()
-        if let pid = pasteBracketPID, process.running, process.shellPid == pid {
+        if let target = bracketTarget, inputTarget != nil, inputTarget == target {
             send(txt: "\u{1b}[201~")
         }
-        pasteBracketPID = nil
+        bracketTarget = nil
     }
     override func paste(_ sender: Any) {
-        guard process.running || onConsolePaste != nil || onTransportInput != nil,
+        guard inputTarget != nil || onConsolePaste != nil || onTransportInput != nil,
               let text = NSPasteboard.general.string(forType: .string) else { return }
         cancelPendingPaste()
         guard PasteSafety.needsConfirmation(text) else {
             if let onTransportInput { onTransportInput(Array(text.utf8)[...]) }
             else if let onConsolePaste { onConsolePaste(text, MultilinePasteOptions.load()) }
+            else if nativeDelegate != nil { sendConfirmedPaste(text, options: MultilinePasteOptions()) }
             else { super.paste(sender) }
             return
         }
-        let pid = process.shellPid
+        let target = inputTarget
         let generation = pasteGeneration
         var pastedText = text
         var options = MultilinePasteOptions.load()
@@ -1078,7 +1012,7 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
             return
         }
         // Send the confirmed editor contents, never a newer clipboard value or a new process.
-        guard process.running, process.shellPid == pid else { return }
+        guard inputTarget != nil, inputTarget == target else { return }
         sendConfirmedPaste(pastedText, options: options)
     }
     private func sendTransportPaste(_ text: String, options: MultilinePasteOptions,
@@ -1104,26 +1038,46 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
 
     func sendConfirmedPaste(_ text: String, options: MultilinePasteOptions) {
         cancelPendingPaste()
-        guard process.running, !text.isEmpty else { return }
-        let pid = process.shellPid
+        guard inputTarget != nil, !text.isEmpty else { return }
+        let target = inputTarget
         let bracketed = getTerminal().bracketedPasteMode
         if bracketed { send(txt: "\u{1b}[200~") }
-        guard options.delayEnabled && options.delayMilliseconds > 0 else {
+        let delayed = options.delayEnabled && options.delayMilliseconds > 0
+        guard nativeDelegate != nil || delayed else {
             send(txt: text)
             if bracketed { send(txt: "\u{1b}[201~") }
             return
         }
-        if bracketed { pasteBracketPID = pid }
+        if bracketed { bracketTarget = target }
         let generation = pasteGeneration
         let milliseconds = options.delayMilliseconds
-        let chunks = PasteSafety.lineChunks(text)
+        let chunks = delayed ? PasteSafety.lineChunks(text) : [text]
         pasteTask = Task { [weak self] in
             guard let self else { return }
             defer { if self.pasteGeneration == generation { self.cancelPendingPaste() } }
             for (index, chunk) in chunks.enumerated() {
                 guard !Task.isCancelled, self.pasteGeneration == generation,
-                      self.process.running, self.process.shellPid == pid else { return }
-                self.send(txt: chunk)
+                      self.inputTarget != nil, self.inputTarget == target else { return }
+                if let driver = self.nativeDelegate?.driver {
+                    var bytes = chunk.utf8[...]
+                    while !bytes.isEmpty {
+                        let part = Array(bytes.prefix(32768))
+                        while true {
+                            guard !Task.isCancelled, self.pasteGeneration == generation, self.inputTarget == target else { return }
+                            switch driver.enqueuePaste(part[...]) {
+                            case .closed: return
+                            case .sent: break
+                            case .wait:
+                                do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+                                continue
+                            }
+                            break
+                        }
+                        bytes = bytes.dropFirst(part.count)
+                    }
+                } else {
+                    self.send(txt: chunk)
+                }
                 if index < chunks.count - 1 {
                     do { try await Task.sleep(nanoseconds: UInt64(milliseconds) * 1_000_000) }
                     catch { return }
@@ -1133,15 +1087,15 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
     }
     func sendButtonActions(_ actions: [SendStringAction], canContinue: @escaping @MainActor () -> Bool) {
         cancelPendingPaste()
-        guard process.running else { return }
-        let pid = process.shellPid
+        guard inputTarget != nil else { return }
+        let target = inputTarget
         let generation = pasteGeneration
         pasteTask = Task { [weak self] in
             guard let self else { return }
             defer { if self.pasteGeneration == generation { self.cancelPendingPaste() } }
             for action in actions {
                 guard !Task.isCancelled, self.pasteGeneration == generation, canContinue(),
-                      self.process.running, self.process.shellPid == pid else { return }
+                      self.inputTarget != nil, self.inputTarget == target else { return }
                 switch action {
                 case .text(let text): self.send(txt: text)
                 case .pause:
@@ -1186,4 +1140,38 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
     }
+}
+
+// LocalProcessTerminalView ignores resize without a live local PTY.
+// Forward the other delegate events to the existing view unchanged.
+private final class NativeTerminalDelegate: TerminalViewDelegate {
+    let driver: LibSSHDriver
+    init(_ driver: LibSSHDriver) { self.driver = driver }
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        if !driver.send(data) { NSSound.beep() }
+    }
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        driver.resize(cols: newCols, rows: newRows)
+    }
+    func setTerminalTitle(source: TerminalView, title: String) {
+        (source as? ReconnectTerminalView)?.setTerminalTitle(source: source, title: title)
+    }
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        (source as? ReconnectTerminalView)?.hostCurrentDirectoryUpdate(source: source, directory: directory)
+    }
+    func scrolled(source: TerminalView, position: Double) {
+        (source as? ReconnectTerminalView)?.scrolled(source: source, position: position)
+    }
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
+    func clipboardCopy(source: TerminalView, content: Data) {
+        (source as? ReconnectTerminalView)?.clipboardCopy(source: source, content: content)
+    }
+    func clipboardRead(source: TerminalView) -> Data? {
+        (source as? ReconnectTerminalView)?.clipboardRead(source: source)
+    }
+    func requestOpenLink(source: TerminalView, link: String, params: [String:String]) {
+        (source as? ReconnectTerminalView)?.requestOpenLink(source: source, link: link, params: params)
+    }
+    func bell(source: TerminalView) { NSSound.beep() }
 }

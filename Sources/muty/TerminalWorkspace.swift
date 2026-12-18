@@ -44,7 +44,7 @@ struct TerminalWorkspace<Pane: View>: View {
         let location: CGPoint
     }
 
-    @ObservedObject var model: AppModel
+    @Bindable var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let pane: (SSHConnection) -> Pane
     @ViewState private var sessionPickerIndex: Int?
@@ -473,7 +473,7 @@ private enum TabStripFramesKey: PreferenceKey {
 }
 
 struct SavedSessionPickerTree<Row: View>: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let search: String
     @ViewBuilder var row: (SessionProfile) -> Row
     @AppStorage("sessionManagerFontSize") private var managerFontSize = 12
@@ -536,7 +536,7 @@ struct PaneSessionBranch<Row: View>: View {
     let parent: String?
     let profiles: [SessionProfile]
     let searching: Bool
-    @ObservedObject var model: AppModel
+    let model: AppModel
     @ViewBuilder var row: (SessionProfile) -> Row
 
     private var children: [String] {
@@ -584,7 +584,7 @@ extension PaneSessionBranch where Row == PaneSessionButton {
 }
 
 private struct PaneSessionFolder<Row: View>: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let folder: String
     let profiles: [SessionProfile]
     let row: (SessionProfile) -> Row
@@ -659,7 +659,7 @@ private struct PaneTabStrip<Content: View>: View {
     let selected: UUID?
     @ViewBuilder var content: () -> Content
     @ViewState private var contentWidth: CGFloat = 0
-    @StateObject private var scrolling = TabStripScrolling()
+    @ViewState private var scrolling = TabStripScrolling()
 
     var body: some View {
         GeometryReader { geometry in
@@ -717,7 +717,7 @@ private struct PaneTabStrip<Content: View>: View {
     }
 }
 
-private final class TabStripScrolling: ObservableObject {
+private final class TabStripScrolling {
     weak var scrollView: NSScrollView?
     func scroll(direction: CGFloat) {
         guard let scrollView, let document = scrollView.documentView else { return }

@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 import Darwin
 
 struct SFTPBrowserView: View {
-    @ObservedObject var browser: SFTPBrowserModel
+    let browser: SFTPBrowserModel
     let endpoint: String
     var visible = true
     @ViewState private var visibleOperationID: UUID?
@@ -21,9 +21,9 @@ struct SFTPBrowserView: View {
             GeometryReader { geometry in
                     ScrollView(.horizontal) {
                         HSplitView {
-                            SFTPFilePane(browser: browser, queue: browser.transferQueue, remote: false, title: browser.leftTitle, visible: visible)
+                            SFTPFilePane(browser: browser, remote: false, title: browser.leftTitle, visible: visible)
                                 .background(SFTPDividerCursor(enabled: visible, startsCentered: browser.localOnly))
-                            SFTPFilePane(browser: browser, queue: browser.transferQueue, remote: true, title: browser.localOnly ? browser.rightTitle : "Remote · " + endpoint, visible: visible)
+                            SFTPFilePane(browser: browser, remote: true, title: browser.localOnly ? browser.rightTitle : endpoint, visible: visible)
                         }
                         .frame(width: max(640, geometry.size.width), height: geometry.size.height)
                     }
@@ -53,8 +53,8 @@ struct SFTPBrowserView: View {
                     .font(.caption).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
             }
-            if let notice = browser.linkNotice {
-                Label(notice, systemImage: "link")
+            if let notice = browser.temporaryNotice {
+                Label(notice, systemImage: "info.circle")
                     .font(.caption).foregroundStyle(.secondary)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -105,9 +105,9 @@ struct SFTPBrowserView: View {
 }
 
 private struct SFTPBookmarksMenu: View {
-    @ObservedObject var browser: SFTPBrowserModel
+    let browser: SFTPBrowserModel
     let remote: Bool
-    @ObservedObject private var bookmarks = SFTPBookmarks.shared
+    private let bookmarks = SFTPBookmarks.shared
 
     private var destinationBookmarks: [SFTPBookmark] {
         guard let destination = browser.bookmarkDestination(remote: remote) else { return [] }
@@ -157,10 +157,24 @@ private struct SFTPBookmarksMenu: View {
     }
 }
 
+private struct ShowTransfersButton: View {
+    let queue: SFTPTransferQueue
+    let show: () -> Void
+
+    var body: some View {
+        if !queue.items.isEmpty {
+            Button(action: show) {
+                Label("Show Transfers", systemImage: "list.bullet")
+            }
+            .labelStyle(.iconOnly)
+            .help("Show transfers")
+        }
+    }
+}
+
 private struct SFTPFilePane: View {
     static let dragType = "local.muty.sftp-items"
-    @ObservedObject var browser: SFTPBrowserModel
-    @ObservedObject var queue: SFTPTransferQueue
+    @Bindable var browser: SFTPBrowserModel
     let remote: Bool
     let title: String
     let visible: Bool
@@ -184,6 +198,7 @@ private struct SFTPFilePane: View {
     @ViewState private var propertiesPrompt = false
     @ViewState private var renaming: BrowserFile?
     @ViewState private var sortOrder = [KeyPathComparator(\BrowserFile.name)]
+    @ViewState private var filterVisible = false
     @ViewState private var nameFilter = ""
     @FocusState private var filterFocused: Bool
     @ViewState private var files: [BrowserFile] = []
@@ -268,7 +283,7 @@ private struct SFTPFilePane: View {
                         permissionRow("Group", read: $groupRead, write: $groupWrite, execute: $groupExecute)
                         permissionRow("Other", read: $otherRead, write: $otherWrite, execute: $otherExecute)
                     }
-                }.formStyle(.grouped)
+                }.formStyle(.grouped).disabled(browser.busy || browser.disconnected)
                     .scrollBounceBehavior(.basedOnSize, axes: .vertical)
                     .persistentScrollIndicators()
                 if !browser.localOnly {
@@ -281,7 +296,7 @@ private struct SFTPFilePane: View {
                     Button("Apply") {
                         if let file = propertiesFile { browser.changePermissions(file, mode: permissions) }
                         propertiesPrompt = false
-                    }.disabled(UInt32(permissions, radix: 8).map { $0 <= 0o7777 } != true)
+                    }.disabled(browser.busy || browser.disconnected || UInt32(permissions, radix: 8).map { $0 <= 0o7777 } != true)
                 }
             }
         }.padding(20).frame(width: 520, height: 650)
@@ -324,25 +339,26 @@ private struct SFTPFilePane: View {
             Button { newItem(file: false) } label: { Label("New folder", systemImage: "folder.badge.plus") }
                 .labelStyle(.iconOnly).help("New folder").disabled(unavailable || !browser.canBrowse)
             Divider().frame(height: 16)
-            Button("Copy · F5", systemImage: remote ? "arrow.left" : "arrow.right") {
+            Button("Copy", systemImage: remote ? "arrow.left" : "arrow.right") {
                 transfer(selection.wrappedValue)
             }
             .help("Copy selected items to the other pane (F5, or Fn+F5)")
             .disabled(!canCopyToOtherPane)
-            Button("Move · F6", systemImage: remote ? "arrow.left" : "arrow.right") {
+            Button("Move", systemImage: remote ? "arrow.left" : "arrow.right") {
                 browser.moveSelection(remote: remote)
             }
             .help("Move selected items to the other pane (F6, or Fn+F6)")
             .disabled(!canMoveToOtherPane)
+            navigationButton("line.3.horizontal.decrease.circle", "Filter names (⌘F)") {
+                if filterVisible { closeFilter() } else { openFilter() }
+            }
             if browser.bookmarkDestination(remote: remote) != nil {
                 SFTPBookmarksMenu(browser: browser, remote: remote)
             }
-            if remote && browser.transferStatusDismissed && !queue.items.isEmpty {
-                Button { browser.transferStatusDismissed = false } label: {
-                    Label("Show Transfers", systemImage: "list.bullet")
+            if remote && browser.transferStatusDismissed {
+                ShowTransfersButton(queue: browser.transferQueue) {
+                    browser.transferStatusDismissed = false
                 }
-                .labelStyle(.iconOnly)
-                .help("Show transfers")
             }
             if browser.localOnly && !remote {
                 Button { browser.showHidden.toggle() } label: {
@@ -356,6 +372,31 @@ private struct SFTPFilePane: View {
         .frame(height: 24)
     }
 
+    private func openFilter() {
+        browser.activePaneRemote = remote
+        if filterVisible { filterFocused = true }
+        filterVisible = true
+    }
+
+    private func closeFilter() {
+        nameFilter = ""
+        filterFocused = false
+        filterVisible = false
+        browser.activePaneRemote = remote
+        focusRequest = UUID()
+    }
+
+    private func navigationButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .frame(width: 26, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(NavigationIconStyle())
+        .help(title)
+        .accessibilityLabel(title)
+    }
+
     private var paneHeading: some View {
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 2)
@@ -367,6 +408,52 @@ private struct SFTPFilePane: View {
                 .foregroundStyle(browser.activePaneRemote == remote ? Color.accentColor : Color.primary)
                 .help(title)
         }
+    }
+
+    private var fileTable: some View {
+        Table(of: BrowserFile.self, selection: selection, sortOrder: $sortOrder) {
+            TableColumn("Name", value: \.name) { file in
+                HStack(spacing: 5) {
+                    Image(systemName: file.isSymlink ? "link" : file.isDirectory ? "folder.fill" : "doc")
+                        .foregroundStyle(file.isDirectory ? Color.accentColor : Color.secondary)
+                    if file.id == creationID {
+                        SFTPInlineNameField(text: $creationName, enabled: !creating,
+                                            request: focusRequest,
+                                            canFocus: { visible && browser.activePaneRemote == remote },
+                                            submit: submitCreation, cancel: cancelCreation)
+                            .accessibilityLabel(renaming != nil ? "Rename item" : creationIsDirectory ? "New folder name" : "New file name")
+                    } else {
+                        TruncatedFileName(name: file.name)
+                    }
+                }
+            }.width(min: 110, ideal: 300)
+            TableColumn("Size", value: \.sortSize) { file in
+                Text(file.id == creationID && renaming == nil ? "" : file.isDirectory ? "—" : file.size.map(SFTPBrowserView.bytes) ?? "—")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }.width(min: 55, ideal: 64, max: 80)
+            TableColumn("Modified", value: \.sortModified) { file in
+                Text(file.id == creationID && renaming == nil ? "" : file.modified?.formatted(date: .numeric, time: .shortened) ?? "—")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }.width(min: 95, ideal: 116, max: 132)
+        } rows: {
+            ForEach(rows) { file in TableRow(file).itemProvider { file.name == ".." || creationID != nil ? nil : drag(file) } }
+                .onInsert(of: remote ? [.fileURL] : [UTType(exportedAs: Self.dragType, conformingTo: .data)]) { _, providers in _ = drop(providers) }
+        }
+    }
+
+    private func openSelection(_ ids: Set<String>) {
+        guard creationID == nil, !navigationUnavailable, ids.count == 1, let file = rows.first(where: { ids.contains($0.id) }) else { return }
+        if browser.localOnly && file.isSymlink {
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: file.path, isDirectory: &directory) else {
+                browser.showUnavailableLink(file.name)
+                return
+            }
+            if directory.boolValue { navigate(file.path) }
+            else if !unavailable { NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) }
+        } else if file.isDirectory || file.isSymlink { navigate(file.path) }
+        else if browser.localOnly && !unavailable { NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) }
+        else if !unavailable { if remote { browser.openEditor(file, readOnly: false) } else { browser.openLocalEditor(file, readOnly: false) } }
     }
 
     var body: some View {
@@ -387,15 +474,15 @@ private struct SFTPFilePane: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 6) {
-                Button { browser.navigateHistory(remote: remote, forward: false) } label: {
-                    Image(systemName: "chevron.left")
-                }.help("Back").accessibilityLabel("Back")
-                    .disabled(!browser.canNavigateHistory(remote: remote, forward: false))
-                Button { browser.navigateHistory(remote: remote, forward: true) } label: {
-                    Image(systemName: "chevron.right")
-                }.help("Forward").accessibilityLabel("Forward")
-                    .disabled(!browser.canNavigateHistory(remote: remote, forward: true))
-                Button { home() } label: { Image(systemName: "house") }.help("Home directory")
+                navigationButton("chevron.left", "Back") {
+                    browser.navigateHistory(remote: remote, forward: false)
+                }
+                .disabled(!browser.canNavigateHistory(remote: remote, forward: false))
+                navigationButton("chevron.right", "Forward") {
+                    browser.navigateHistory(remote: remote, forward: true)
+                }
+                .disabled(!browser.canNavigateHistory(remote: remote, forward: true))
+                navigationButton("house", "Home directory") { home() }
                 if browser.localOnly {
                     locationsMenu
                 }
@@ -411,60 +498,35 @@ private struct SFTPFilePane: View {
                 .menuStyle(.borderlessButton).fixedSize()
                 .help("Directory history").accessibilityLabel("Directory history")
                 .disabled(browser.directoryHistory(remote: remote).isEmpty)
-                Button { navigate(directory) } label: { Image(systemName: "arrow.clockwise") }.help("Refresh")
+                navigationButton("arrow.clockwise", "Refresh") { navigate(directory) }
                 if remote && !browser.localOnly {
-                    Button(browser.rootPrivileges ? "SFTP · root" : "Sudo", systemImage: browser.rootPrivileges ? "lock.open.fill" : "lock.shield") { browser.toggleSudo() }
+                    if browser.rootPrivileges && !browser.sudoEnabled {
+                        Label("root", systemImage: "lock.open.fill")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Button(browser.sudoEnabled ? "root" : "Sudo", systemImage: browser.sudoEnabled ? "lock.open.fill" : "lock.shield") {
+                            browser.toggleSudo()
+                        }
+                        .buttonStyle(.borderless)
                         .disabled(!browser.canSwitchSudo)
                         .help("Switch SFTP privileges. Close remote editors and finish transfers first.")
+                    }
                 }
             }.frame(height: 24)
                 .disabled(!browser.canBrowse || (remote && browser.disconnected))
-            HStack(spacing: 6) {
-                Image(systemName: "line.3.horizontal.decrease").foregroundStyle(.secondary)
-                TextField("Filter names", text: $nameFilter)
-                    .focused($filterFocused)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(minHeight: 24, maxHeight: 24)
-                    .accessibilityLabel(browser.localOnly ? (remote ? "Filter right filenames" : "Filter left filenames") : (remote ? "Filter remote filenames" : "Filter local filenames"))
-                if !nameFilter.isEmpty {
-                    Button { nameFilter = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).help("Clear filter")
+            if filterVisible {
+                HStack(spacing: 6) {
+                    TextField("Filter names", text: $nameFilter)
+                        .focused($filterFocused)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Filter names in " + title)
+                        .onAppear { filterFocused = true }
+                        .onExitCommand { closeFilter() }
+                    navigationButton("xmark.circle.fill", "Clear and close filter (Esc)") { closeFilter() }
                 }
+                .frame(height: 24)
             }
-            .frame(height: 24)
-            .onChange(of: nameFilter) { _, _ in
-                revealedCreatedPath = nil
-                updateFiles(remote ? browser.remoteFiles : browser.localFiles)
-                selection.wrappedValue.formIntersection(Set(files.map(\.id) + (creationID.map { [$0] } ?? [])))
-            }
-            Table(of: BrowserFile.self, selection: selection, sortOrder: $sortOrder) {
-                TableColumn("Name", value: \.name) { file in
-                    HStack(spacing: 5) {
-                        Image(systemName: file.isSymlink ? "link" : file.isDirectory ? "folder.fill" : "doc")
-                            .foregroundStyle(file.isDirectory ? Color.accentColor : Color.secondary)
-                        if file.id == creationID {
-                            SFTPInlineNameField(text: $creationName, enabled: !creating,
-                                                request: focusRequest,
-                                                canFocus: { visible && browser.activePaneRemote == remote },
-                                                submit: submitCreation, cancel: cancelCreation)
-                                .accessibilityLabel(renaming != nil ? "Rename item" : creationIsDirectory ? "New folder name" : "New file name")
-                        } else {
-                            TruncatedFileName(name: file.name)
-                        }
-                    }
-                }.width(min: 110, ideal: 300)
-                TableColumn("Size", value: \.sortSize) { file in
-                    Text(file.id == creationID && renaming == nil ? "" : file.isDirectory ? "—" : file.size.map(SFTPBrowserView.bytes) ?? "—")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }.width(min: 55, ideal: 64, max: 80)
-                TableColumn("Modified", value: \.sortModified) { file in
-                    Text(file.id == creationID && renaming == nil ? "" : file.modified?.formatted(date: .numeric, time: .shortened) ?? "—")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }.width(min: 95, ideal: 116, max: 132)
-            } rows: {
-                ForEach(rows) { file in TableRow(file).itemProvider { file.name == ".." || creationID != nil ? nil : drag(file) } }
-                    .onInsert(of: remote ? [.fileURL] : [UTType(exportedAs: Self.dragType, conformingTo: .data)]) { _, providers in _ = drop(providers) }
-            }
+            fileTable
             .scrollIndicators(.visible, axes: .vertical)
             .overlay {
                 if files.isEmpty, creationID == nil, renaming == nil, !directory.isEmpty,
@@ -485,9 +547,9 @@ private struct SFTPFilePane: View {
                                                 focusTable: creationID == nil,
                                                 canFocus: { visible && browser.activePaneRemote == remote },
                                                 editActions: [
-                "copy:": { guard visible, !unavailable, creationID == nil, !selectedFiles.isEmpty else { return nil }
+                "copy:": { guard visible, !navigationUnavailable, creationID == nil, !selectedFiles.isEmpty else { return nil }
                     return { browser.copyFiles(selectedFiles, remote: remote, cut: false) } },
-                "cut:": { guard visible, !unavailable, creationID == nil, !selectedFiles.isEmpty else { return nil }
+                "cut:": { guard visible, !navigationUnavailable, creationID == nil, !selectedFiles.isEmpty else { return nil }
                     return { browser.copyFiles(selectedFiles, remote: remote, cut: true) } },
                 "paste:": { guard visible, !unavailable, creationID == nil, browser.canPasteFiles else { return nil }
                     return { browser.pasteFiles(remote: remote) } },
@@ -499,7 +561,7 @@ private struct SFTPFilePane: View {
                         browser.removeSelection(remote: remote, permanently: browser.localOnly && isSMBVolume)
                     } }
             ]))
-            .background(SessionManagerCommands(active: visible && !unavailable && creationID == nil,
+            .background(SessionManagerCommands(active: visible && !navigationUnavailable && creationID == nil,
                 fileTableIdentifier: tableIdentifier,
                 copy: { browser.copyFiles(selectedFiles, remote: remote, cut: false) },
                 cut: { browser.copyFiles(selectedFiles, remote: remote, cut: true) },
@@ -521,7 +583,7 @@ private struct SFTPFilePane: View {
                         }
                         Button("View…") {
                             if let file = files.first(where: { ids.contains($0.id) }) { if remote { browser.openEditor(file, readOnly: true) } else { browser.openLocalEditor(file, readOnly: true) } }
-                        }.disabled(ids.count != 1 || unavailable || files.contains { ids.contains($0.id) && ($0.isDirectory || ($0.isSymlink && !browser.localOnly)) })
+                        }.disabled(ids.count != 1 || navigationUnavailable || files.contains { ids.contains($0.id) && ($0.isDirectory || ($0.isSymlink && !browser.localOnly)) })
                         Button("Edit…") {
                             if let file = files.first(where: { ids.contains($0.id) }) { if remote { browser.openEditor(file, readOnly: false) } else { browser.openLocalEditor(file, readOnly: false) } }
                         }.disabled(ids.count != 1 || unavailable || files.contains { ids.contains($0.id) && ($0.isDirectory || ($0.isSymlink && !browser.localOnly)) })
@@ -530,12 +592,12 @@ private struct SFTPFilePane: View {
                             if let file = files.first(where: { ids.contains($0.id) }) {
                                 showProperties(file)
                             }
-                        }.disabled(ids.count != 1 || unavailable)
+                        }.disabled(ids.count != 1 || navigationUnavailable)
                         }
                         Divider()
                     }
-                    Button("Copy") { browser.copyFiles(ids, remote: remote, cut: false) }.disabled(ids.isEmpty || unavailable)
-                    Button("Cut") { browser.copyFiles(ids, remote: remote, cut: true) }.disabled(ids.isEmpty || unavailable)
+                    Button("Copy") { browser.copyFiles(ids, remote: remote, cut: false) }.disabled(ids.isEmpty || navigationUnavailable)
+                    Button("Cut") { browser.copyFiles(ids, remote: remote, cut: true) }.disabled(ids.isEmpty || navigationUnavailable)
                     Button("Paste") { browser.pasteFiles(remote: remote) }.disabled(!browser.canPasteFiles)
                     Divider()
                     Button("Copy to " + browser.copyDestinationTitle(remote: !remote)) { transfer(ids) }
@@ -557,20 +619,7 @@ private struct SFTPFilePane: View {
                         }.disabled(ids.isEmpty || unavailable || browser.removing)
                     }
                 }
-            } primaryAction: { ids in
-                guard creationID == nil, !navigationUnavailable, ids.count == 1, let file = rows.first(where: { ids.contains($0.id) }) else { return }
-                if browser.localOnly && file.isSymlink {
-                    var directory: ObjCBool = false
-                    guard FileManager.default.fileExists(atPath: file.path, isDirectory: &directory) else {
-                        browser.showUnavailableLink(file.name)
-                        return
-                    }
-                    if directory.boolValue { navigate(file.path) }
-                    else if !unavailable { NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) }
-                } else if file.isDirectory || file.isSymlink { navigate(file.path) }
-                else if browser.localOnly && !unavailable { NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) }
-                else if !unavailable { if remote { browser.openEditor(file, readOnly: false) } else { browser.openLocalEditor(file, readOnly: false) } }
-            }
+            } primaryAction: { openSelection($0) }
             .onKeyPress(keys: [.return]) { press in
                 guard press.modifiers.isEmpty, visible, !filterFocused, creationID == nil,
                       !navigationUnavailable, selection.wrappedValue.count == 1,
@@ -600,6 +649,11 @@ private struct SFTPFilePane: View {
         }
         .padding(8).frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
         .simultaneousGesture(TapGesture().onEnded { browser.activePaneRemote = remote })
+        .onChange(of: nameFilter) { _, _ in
+            revealedCreatedPath = nil
+            updateFiles(remote ? browser.remoteFiles : browser.localFiles)
+            selection.wrappedValue.formIntersection(Set(files.map(\.id) + (creationID.map { [$0] } ?? [])))
+        }
         .onChange(of: filterFocused) { _, focused in
             if focused { browser.activePaneRemote = remote; returnFocusAfterCreation = false }
         }
@@ -616,7 +670,7 @@ private struct SFTPFilePane: View {
             focusRequest = UUID()
         }
         .onChange(of: browser.filterFocusRequest) { _, _ in
-            if browser.activePaneRemote == remote { filterFocused = true }
+            if visible && browser.activePaneRemote == remote { openFilter() }
         }
         .onChange(of: selection.wrappedValue) { previous, values in
             let createdPath = (try? BrowserFile.join(directory, creationName)).map(BrowserFile.selectionID)
@@ -642,7 +696,9 @@ private struct SFTPFilePane: View {
         }
         .onDrop(of: remote ? [UTType.fileURL.identifier] : [Self.dragType], isTargeted: nil, perform: drop)
         .controlSize(.small)
-        .onReceive(remote ? browser.$remoteFiles : browser.$localFiles) { updateFiles($0) }
+        .onChange(of: remote ? browser.remoteFilesRevision : browser.localFilesRevision, initial: true) {
+            updateFiles(remote ? browser.remoteFiles : browser.localFiles)
+        }
         .onChange(of: browser.showHidden) { _, _ in updateFiles(remote ? browser.remoteFiles : browser.localFiles) }
         .onChange(of: sortOrder) { _, _ in updateFiles(remote ? browser.remoteFiles : browser.localFiles) }
         .onAppear {
@@ -936,7 +992,7 @@ private struct SFTPFilePane: View {
                 if canCopyToOtherPane { transfer(selectedFiles) }
                 return .handled
             }
-            if browser.localOnly, press.key == KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)) {
+            if press.key == KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)) {
                 if canMoveToOtherPane { browser.moveSelection(remote: remote) }
                 return .handled
             }
@@ -955,7 +1011,7 @@ private struct SFTPFilePane: View {
     }
 
     private func openSelectedProperties() {
-        guard !unavailable, selectedFiles.count == 1,
+        guard !navigationUnavailable, selectedFiles.count == 1,
               let file = files.first(where: { selectedFiles.contains($0.id) }) else { return }
         browser.activePaneRemote = remote
         showProperties(file)
@@ -1387,5 +1443,22 @@ private struct TruncatedFileName: NSViewRepresentable {
             let naturalWidth = (stringValue as NSString).size(withAttributes: [.font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)]).width
             toolTip = naturalWidth > max(0, bounds.width - 4) ? stringValue : nil
         }
+    }
+}
+
+private struct NavigationIconStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @ViewState private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(Color.primary.opacity(enabled ? 1 : 0.35))
+            .background {
+                if enabled && (hovered || configuration.isPressed) {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.primary.opacity(configuration.isPressed ? 0.16 : 0.09))
+                }
+            }
+            .onHover { hovered = $0 }
     }
 }

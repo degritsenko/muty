@@ -33,7 +33,7 @@ private final class SessionSuggestionsPanel: NSPanel {
 
 struct SavedSessionSearchField: NSViewRepresentable {
     static let toolbarFont = NSFont.systemFont(ofSize: 13)
-    @ObservedObject var model: AppModel
+    let model: AppModel
     var onSelect: ((SessionProfile) -> Void)? = nil
     var selectedName: String? = nil
     var focusOnAppear = false
@@ -52,6 +52,7 @@ struct SavedSessionSearchField: NSViewRepresentable {
         field.sendsSearchStringImmediately = false
         field.sendsWholeSearchString = true
         context.coordinator.field = field
+        model.savedSessionSearchField = field
         if focusOnAppear {
             DispatchQueue.main.async { field.window?.makeFirstResponder(field) }
         }
@@ -112,7 +113,12 @@ struct SavedSessionSearchField: NSViewRepresentable {
             if command == #selector(NSResponder.cancelOperation(_:)) {
                 dismiss()
                 field?.stringValue = ""
-                field?.window?.makeFirstResponder(nil)
+                if let connection = model?.selectedConnection, !connection.showingSFTP,
+                   connection.terminal.window === field?.window {
+                    field?.window?.makeFirstResponder(connection.terminal)
+                } else {
+                    field?.window?.makeFirstResponder(nil)
+                }
                 return true
             }
             if command == #selector(NSResponder.insertNewline(_:)) {

@@ -103,7 +103,7 @@ extension AppModel {
 
 struct MobaXtermImportView: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var model: AppModel
+    let model: AppModel
     let preview: MobaXtermImport
     @ViewState private var username = ""
     @ViewState private var error: String?

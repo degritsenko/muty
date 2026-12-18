@@ -1,6 +1,12 @@
 import AppKit
 import Carbon.HIToolbox
 
+enum TextDocumentReadError: LocalizedError {
+    case nonRegularFile
+
+    var errorDescription: String? { "Only regular files can be opened in the editor." }
+}
+
 struct RemoteTextSnapshot: Equatable {
     static let maximumBytes: UInt64 = 1_048_576
     let bytes: Data

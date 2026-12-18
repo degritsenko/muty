@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 struct TerminalPane: NSViewRepresentable {
-    @ObservedObject var connection: SSHConnection
+    let connection: SSHConnection
     var fontSize: Double
     var visible: Bool
     var selected: Bool
