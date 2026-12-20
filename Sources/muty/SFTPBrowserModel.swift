@@ -856,101 +856,61 @@ final class SFTPBrowserModel {
             }
         }
     }
-    private struct FileClipboard {
-        let id = UUID()
-        var files: [BrowserFile]
-        let remote: Bool
-        let cut: Bool
-    }
-    private struct PendingMoveCleanup {
-        let clipboardID: UUID
-        let source: String
-        let target: String
-        let sourceRemote: Bool
-        let sourceSnapshot: [String: BrowserFile]
-        var targetSnapshot: [String: BrowserFile]?
 
-        var notice: String { "Copy saved at " + target + ". Source cleanup incomplete at " + source + "." }
-
-        func removeSource(using client: SFTPClient, retry: Bool, progress: (String) -> Void) throws {
-            if sourceRemote {
-                if try client.attributes(source) != nil {
-                    try client.removeTree(source, expected: sourceSnapshot, progress: progress)
-                }
-            } else {
-                try SFTPMoveVerification.remove(Array(sourceSnapshot.values), allowMissing: retry,
-                                                checkCancellation: client.checkCancellation, progress: progress)
-            }
-        }
-
-        func snapshotTarget(using client: SFTPClient) throws -> [String: BrowserFile] {
-            if !sourceRemote { return try client.moveSourceSnapshot(target) }
-            let entries = try SFTPMoveVerification.snapshot(URL(fileURLWithPath: target),
-                                                           checkCancellation: client.checkCancellation)
-            return Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0) })
-        }
-    }
     private var pendingMoveCleanup: PendingMoveCleanup?
-    private var fileClipboard: FileClipboard?
-    var canPasteFiles: Bool { !loadingLocal && pendingMoveCleanup == nil && fileClipboard != nil && !busy && !disconnected && !removing }
+    private let fileClipboard = BrowserClipboard()
+    var canPasteFiles: Bool { !loadingLocal && pendingMoveCleanup == nil && fileClipboard.hasFiles && !busy && !disconnected && !removing }
     var moveCleanupNotice: String? { pendingMoveCleanup?.notice }
     var canRetryMoveCleanup: Bool { pendingMoveCleanup?.targetSnapshot != nil && !busy && !disconnected && !removing }
 
     func keepMoveCopy() {
         guard !busy, let move = pendingMoveCleanup else { return }
-        completeMove(move.source, clipboardID: move.clipboardID)
+        fileClipboard.completeMove(move.source, clipboardID: move.clipboardID)
         pendingMoveCleanup = nil
         error = nil
     }
 
     func retryMoveCleanup() {
-        guard canRetryMoveCleanup, let move = pendingMoveCleanup, let expected = move.targetSnapshot else { return }
-        if move.sourceRemote {
-            do { try requireClosedEditors(for: [move.source]) }
-            catch { self.error = error.localizedDescription; return }
-        }
+        guard canRetryMoveCleanup, let move = pendingMoveCleanup else { return }
+        do { try requireClosedEditors(for: [move.source], remote: move.sourceRemote) }
+        catch { self.error = error.localizedDescription; return }
         let sink = SFTPProgressSink { [weak self] in self?.progress = $0 }
         run("Removing move source…", refreshAfter: true, work: { client in
-            guard try move.snapshotTarget(using: client) == expected else {
-                throw MutyError("The saved copy changed or is missing. " + move.notice)
-            }
-            do {
-                try move.removeSource(using: client, retry: true) { path in
-                    sink.update(name: "Removing… " + path, bytes: 1, total: nil)
-                }
-            } catch {
-                throw MutyError(move.notice + " " + error.localizedDescription)
+            try move.retry(using: client) { path in
+                sink.update(name: "Removing… " + path, bytes: 1, total: nil)
             }
             DispatchQueue.main.sync { [weak self] in
-                self?.completeMove(move.source, clipboardID: move.clipboardID)
+                self?.fileClipboard.completeMove(move.source, clipboardID: move.clipboardID)
                 self?.pendingMoveCleanup = nil
             }
         })
     }
 
-    private func completeMove(_ path: String, clipboardID: UUID) {
-        guard fileClipboard?.id == clipboardID else { return }
-        fileClipboard?.files.removeAll { $0.id == BrowserFile.selectionID(path) }
-        if fileClipboard?.files.isEmpty == true { fileClipboard = nil }
+    private func validateMove(_ paths: [String], remote: Bool) throws {
+        try requireClosedEditors(for: paths, remote: remote)
     }
 
-    func copyFiles(_ ids: Set<String>, remote: Bool, cut: Bool) {
-        guard remote || !loadingLocal else { return }
-        let files = (pane(remote: remote).files).filter { ids.contains($0.id) }
-        guard !files.isEmpty else { return }
-        if cut {
-            do { try requireClosedEditors(for: files.map(\.path), remote: remote) }
-            catch { self.error = error.localizedDescription; return }
+    @discardableResult
+    func copyFiles(_ ids: Set<String>, remote: Bool, cut: Bool) -> Bool {
+        guard remote || !loadingLocal else { return false }
+        do {
+            return try fileClipboard.copy(ids, from: pane(remote: remote), remote: remote, cut: cut,
+                                          validateMove: validateMove)
+        } catch {
+            self.error = error.localizedDescription
+            return false
         }
-        fileClipboard = FileClipboard(files: files, remote: remote, cut: cut)
     }
 
     func pasteFiles(remote: Bool, confirmMoveConflicts: Bool = false) {
-        guard !loadingLocal else { return }
-        guard canPasteFiles, let clipboard = fileClipboard else { return }
-        if clipboard.cut {
-            do { try requireClosedEditors(for: clipboard.files.map(\.path), remote: clipboard.remote) }
-            catch { self.error = error.localizedDescription; return }
+        guard canPasteFiles else { return }
+        let clipboard: BrowserClipboard.Snapshot
+        do {
+            guard let snapshot = try fileClipboard.snapshotForPaste(validateMove: validateMove) else { return }
+            clipboard = snapshot
+        } catch {
+            self.error = error.localizedDescription
+            return
         }
         let destination = remote ? remotePath : localPath
         guard !destination.isEmpty else { return }
@@ -961,266 +921,30 @@ final class SFTPBrowserModel {
             processTransfers(request: request)
             return
         }
-        let action = clipboard.cut ? "Moving" : "Copying"
-        let crossPaneMove = clipboard.cut && !localOnly && clipboard.remote != remote
-        var copiedFiles = 0
-        var movedFiles = 0
-        var lastCopyProgress = SFTPProgress(name: "", bytes: 0, total: nil)
-        let sink = SFTPProgressSink { [weak self] in self?.progress = $0 }
-        let report: (String, UInt64, UInt64?) -> Void = { name, bytes, total in
-            lastCopyProgress = SFTPProgress(name: name, bytes: bytes, total: total)
-            let count = crossPaneMove ? "\(movedFiles) moved · \(copiedFiles) files copied · " : ""
-            sink.update(name: count + action + "… " + name, bytes: bytes, total: total)
-        }
-        let fileCopied: (() -> Void)? = crossPaneMove ? {
-            copiedFiles += 1
-            report(lastCopyProgress.name, lastCopyProgress.bytes, lastCopyProgress.total)
-        } : nil
-        let removalProgress: (String) -> Void = { path in
-            let count = crossPaneMove ? "\(movedFiles) moved · \(copiedFiles) files copied · " : ""
-            sink.update(name: count + "Removing… " + path, bytes: 1, total: nil)
-        }
-        let completeMove: (BrowserFile) -> Void = { [weak self] file in
-            DispatchQueue.main.async { [weak self] in
-                self?.completeMove(file.path, clipboardID: clipboard.id)
-            }
-        }
-        let destinationRoute = remote ? remoteNavigationPath : destination
         var movedCount = 0
-        let recordMove: @MainActor () -> Void = { movedCount += 1 }
-        run(action + "…", refreshAfter: true, copying: true,
-            interruptedMoveCount: clipboard.cut ? { movedCount } : nil, work: { client in
-            try BrowserDirectory.checkRoute(destinationRoute, expected: destination, client: client)
-            var moveChoices: [MoveConflictKind: MoveConflictChoice] = [:]
-            for file in clipboard.files {
-                try client.checkCancellation()
-                report(file.path, 0, nil)
-                var target = try BrowserFile.join(destination, file.name)
-                if (self.localOnly || clipboard.remote == remote), file.isDirectory,
-                   target.hasPrefix(file.path + "/") {
-                    throw MutyError("A folder cannot be pasted into itself or its subfolders.")
-                }
-                let exists: (String) throws -> Bool = { path in
-                    if remote || self.localOnly { return try client.attributes(path) != nil }
-                    return FileManager.default.fileExists(atPath: path)
-                }
-                if clipboard.cut && (self.localOnly || clipboard.remote == remote) && target == file.path { continue }
-                if confirmMoveConflicts {
-                    if try self.moveLocalItem(file.path, to: target, client: client, report: report, recordMove: recordMove, choices: &moveChoices) {
-                        completeMove(file)
-                    }
-                    continue
-                }
-                if try exists(target) {
-                    target = try self.availableCopyDestination(target, exists: exists)
-                }
-                var moveSnapshot: [String: BrowserFile] = [:]
-                if !self.localOnly && clipboard.cut && clipboard.remote != remote {
-                    if clipboard.remote { moveSnapshot = try client.moveSourceSnapshot(file.path) }
-                    else {
-                        let entries = try SFTPMoveVerification.snapshot(URL(fileURLWithPath: file.path), checkCancellation: client.checkCancellation)
-                        moveSnapshot = Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0) })
-                    }
-                }
-                if self.localOnly {
-                    try SFTPTransferAdapter.validateLocalCopy(file.path, to: target, directory: file.isDirectory)
-                    if clipboard.cut {
-                        guard renamex_np(file.path, target, UInt32(RENAME_EXCL)) == 0 else {
-                            if errno == EXDEV { throw MutyError("Move across volumes is not supported. Copy the items first, then move the originals to Trash.") }
-                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                        }
-                    }
-                    else { try client.upload(URL(fileURLWithPath: file.path), to: target, replace: false, progress: report) }
-                } else if clipboard.remote && remote && clipboard.cut {
-                    try client.rename(file.path, target)
-                } else if !clipboard.remote && !remote {
-                    if clipboard.cut { try FileManager.default.moveItem(atPath: file.path, toPath: target) }
-                    else { try FileManager.default.copyItem(atPath: file.path, toPath: target) }
-                } else {
-                    let staging = FileManager.default.temporaryDirectory.appendingPathComponent("muty-paste-" + UUID().uuidString, isDirectory: true)
-                    defer { try? FileManager.default.removeItem(at: staging) }
-                    if clipboard.remote {
-                        if remote, try client.copyRemote(file.path, to: target, progress: report) {
-                            // Server-side copy completed without local staging.
-                        } else if remote {
-                            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-                            let temporary = staging.appendingPathComponent("item", isDirectory: file.isDirectory)
-                            try client.download(file.path, to: temporary, replace: false, progress: report)
-                            try client.upload(temporary, to: target, replace: false, progress: report)
-                        } else {
-                            try client.download(file.path, to: URL(fileURLWithPath: target), replace: false, fileCopied: fileCopied, progress: report)
-                        }
-                    } else {
-                        try client.upload(URL(fileURLWithPath: file.path), to: target, replace: false, fileCopied: fileCopied, progress: report)
-                    }
-                    if clipboard.cut {
-                        var move = PendingMoveCleanup(clipboardID: clipboard.id, source: file.path, target: target,
-                                                      sourceRemote: clipboard.remote, sourceSnapshot: moveSnapshot)
-                        var sourceCleanupStarted = false
-                        do {
-                            let snapshot = try move.snapshotTarget(using: client)
-                            guard !snapshot.isEmpty else { throw MutyError("The saved copy is missing.") }
-                            move.targetSnapshot = snapshot
-                            try client.checkCancellation()
-                            try move.removeSource(using: client, retry: false) { path in
-                                sourceCleanupStarted = true
-                                removalProgress(path)
-                            }
-                        } catch {
-                            let cancelled = (try? client.checkCancellation()) == nil || error is CancellationError
-                            if cancelled && !sourceCleanupStarted {
-                                DispatchQueue.main.sync { [weak self] in
-                                    self?.error = "Move cancelled. The copy was saved and the source was kept."
-                                }
-                                throw CancellationError()
-                            }
-                            let message = cancelled ? "Move cancelled. " + move.notice : move.notice + " " + error.localizedDescription
-                            DispatchQueue.main.sync { [weak self] in
-                                self?.pendingMoveCleanup = move
-                                self?.error = message
-                            }
-                            throw MutyError(message)
-                        }
-                    }
-                }
-                if clipboard.cut {
-                    movedFiles += moveSnapshot.values.filter { !$0.isDirectory }.count
-                    DispatchQueue.main.sync { recordMove() }
-                    completeMove(file)
-                }
-            }
-            return movedFiles
-        }, success: { moved in
-            if crossPaneMove {
+        let operation = BrowserPasteOperation(
+            clipboard: clipboard, directory: pane(remote: remote).directory, remote: remote,
+            localOnly: localOnly, confirmMoveConflicts: confirmMoveConflicts,
+            sink: SFTPProgressSink { [weak self] in self?.progress = $0 },
+            validateEditors: { paths, action in
+                try self.requireClosedEditors(for: paths, remote: false, action: action)
+            },
+            recordMove: { movedCount += 1 },
+            completeMove: { [weak self] file in
+                self?.fileClipboard.completeMove(file.path, clipboardID: clipboard.id)
+            },
+            reportFailure: { [weak self] move, message in
+                if let move { self?.pendingMoveCleanup = move }
+                self?.error = message
+            })
+        run(operation.action + "…", refreshAfter: true, copying: true,
+            interruptedMoveCount: clipboard.cut ? { movedCount } : nil,
+            work: operation.perform, success: { moved in
+            if operation.crossPaneMove {
                 let message = moved == 1 ? "Moved 1 file" : "Moved \(moved) files"
                 self.transferQueue.showCompletion(owner: self.id, message: message, kind: .success)
             }
         })
-    }
-
-    nonisolated private func availableCopyDestination(_ path: String, exists: (String) throws -> Bool) throws -> String {
-        let source = URL(fileURLWithPath: path)
-        let parent = source.deletingLastPathComponent().path
-        let name = source.lastPathComponent
-        for index in 1...10_000 {
-            let suffix = index == 1 ? "_copy" : "_copy_\(index)"
-            let candidateName = name + suffix
-            let candidate = try BrowserFile.join(parent, candidateName)
-            if try !exists(candidate) { return candidate }
-        }
-        throw MutyError("Could not choose a free copy name for " + name)
-    }
-
-    private struct MoveIdentity: Equatable {
-        let device: dev_t
-        let inode: ino_t
-        let type: mode_t
-
-        static func read(_ path: String) throws -> Self? {
-            var info = stat()
-            guard lstat(path, &info) == 0 else {
-                if errno == ENOENT { return nil }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            return Self(device: info.st_dev, inode: info.st_ino, type: info.st_mode & S_IFMT)
-        }
-    }
-
-    nonisolated private func moveLocalItem(_ source: String, to destination: String, client: SFTPClient,
-                                          report: (String, UInt64, UInt64?) -> Void,
-                                          recordMove: @MainActor () -> Void,
-                                          choices: inout [MoveConflictKind: MoveConflictChoice], depth: Int = 0) throws -> Bool {
-        guard depth < 64 else { throw MutyError("Folder nesting exceeds 64 levels.") }
-        try client.checkCancellation()
-        guard let sourceID = try MoveIdentity.read(source) else { throw POSIXError(.ENOENT) }
-        let directory = sourceID.type == S_IFDIR
-        if source == destination { return false }
-        try SFTPTransferAdapter.validateLocalCopy(source, to: destination, directory: directory)
-        report(source, 0, nil)
-        var target = destination
-        var replacementID: MoveIdentity?
-        if let targetID = try MoveIdentity.read(destination) {
-            let sameVolume = sourceID.device == targetID.device
-            let canMerge = sameVolume && directory && targetID.type == S_IFDIR
-            let canReplace = sameVolume && sourceID.type == S_IFREG && targetID.type == S_IFREG
-            let kind: MoveConflictKind = canMerge ? .folders : canReplace ? .files : .other
-            let choice: MoveConflictChoice
-            if let remembered = choices[kind] {
-                choice = remembered
-            } else {
-                let resolution = DispatchQueue.main.sync { Self.resolveMoveConflict(destination, kind: kind) }
-                choice = resolution.choice
-                if resolution.applyToAll { choices[kind] = choice }
-            }
-            try client.checkCancellation()
-            guard try MoveIdentity.read(source) == sourceID, try MoveIdentity.read(destination) == targetID else {
-                throw MutyError("The source or destination changed. Select the items and try again.")
-            }
-            switch choice {
-            case .skip: return false
-            case .cancel: throw CancellationError()
-            case .keepBoth:
-                target = try availableCopyDestination(destination) { try MoveIdentity.read($0) != nil }
-            case .replace: replacementID = targetID
-            case .merge:
-                for name in try FileManager.default.contentsOfDirectory(atPath: source).sorted() {
-                    guard try MoveIdentity.read(source) == sourceID, try MoveIdentity.read(destination) == targetID else {
-                        throw MutyError("A folder changed during the move. Try again.")
-                    }
-                    _ = try moveLocalItem(BrowserFile.join(source, name), to: BrowserFile.join(destination, name),
-                                          client: client, report: report, recordMove: recordMove, choices: &choices, depth: depth + 1)
-                }
-                try client.checkCancellation()
-                return try DispatchQueue.main.sync {
-                    try self.requireClosedEditors(for: [source], remote: false, action: "moving")
-                    guard try MoveIdentity.read(source) == sourceID else { throw MutyError("The source folder changed.") }
-                    if rmdir(source) == 0 { return true }
-                    if errno == ENOTEMPTY { return false }
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-            }
-        }
-        let finalTarget = target
-        let expectedTarget = replacementID
-        let replacing = expectedTarget != nil
-        try DispatchQueue.main.sync {
-            try self.requireClosedEditors(for: replacing ? [source, finalTarget] : [source], remote: false, action: "moving or replacing")
-            guard try MoveIdentity.read(source) == sourceID else { throw MutyError("The source changed.") }
-            if let expectedTarget, try MoveIdentity.read(finalTarget) != expectedTarget { throw MutyError("The destination changed.") }
-            let result = replacing ? Darwin.rename(source, finalTarget) : renamex_np(source, finalTarget, UInt32(RENAME_EXCL))
-            guard result == 0 else {
-                if errno == EXDEV { throw MutyError("Move across volumes is not supported. Copy the items first, then move the originals to Trash.") }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            recordMove()
-        }
-        return true
-    }
-
-    private enum MoveConflictKind: Hashable { case files, folders, other }
-    private enum MoveConflictChoice { case skip, keepBoth, replace, merge, cancel }
-
-    private static func resolveMoveConflict(_ path: String, kind: MoveConflictKind) -> (choice: MoveConflictChoice, applyToAll: Bool) {
-        let alert = NSAlert()
-        alert.messageText = "An item already exists"
-        alert.informativeText = path
-        alert.addButton(withTitle: "Skip")
-        alert.addButton(withTitle: "Keep Both")
-        if kind == .folders { alert.addButton(withTitle: "Merge") }
-        if kind == .files { alert.addButton(withTitle: "Replace") }
-        let cancel = alert.addButton(withTitle: "Cancel Move")
-        cancel.keyEquivalent = "\u{1b}"
-        alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "Apply to all conflicts of this type"
-        let choice: MoveConflictChoice
-        switch alert.runWithoutAnimation() {
-        case .alertFirstButtonReturn: choice = .skip
-        case .alertSecondButtonReturn: choice = .keepBoth
-        case .alertThirdButtonReturn where kind == .folders: choice = .merge
-        case .alertThirdButtonReturn where kind == .files: choice = .replace
-        default: choice = .cancel
-        }
-        return (choice, alert.suppressionButton?.state == .on)
     }
 
     func moveSelection(remote: Bool) {
@@ -1235,8 +959,7 @@ final class SFTPBrowserModel {
         guard confirm("Move to " + destinationTitle + "?", names + "\n\nDestination: " + destination, action: "Move"),
               destination == (remote ? localPath : remotePath) else { return }
         error = nil
-        copyFiles(selection, remote: remote, cut: true)
-        guard error == nil else { return }
+        guard copyFiles(selection, remote: remote, cut: true) else { return }
         pasteFiles(remote: !remote, confirmMoveConflicts: localOnly)
     }
 
@@ -1289,20 +1012,6 @@ final class SFTPBrowserModel {
         transferQueue.retry(owner: self.id, id: id, approved: Set(changed.map(\.id)))
         processTransfers(only: isolated)
     }
-    private func resolveConflict(_ transfer: SFTPTransfer) -> SFTPConflictResolution {
-        let directoryConflict = localOnly && transfer.isDirectory
-        let canReplace = transfer.replacementAllowed != false
-        let alert = NSAlert(); alert.messageText = directoryConflict ? "Folder already exists" : "File already exists"
-        alert.informativeText = transfer.destination
-        if canReplace { alert.addButton(withTitle: "Replace") }
-        alert.addButton(withTitle: "Skip")
-        alert.addButton(withTitle: "Keep Both"); alert.addButton(withTitle: "Cancel Queue")
-        alert.showsSuppressionButton = true; alert.suppressionButton?.title = "Apply to all conflicts in this batch"
-        let index = alert.runWithoutAnimation().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-        let choices: [SFTPConflictResolution.Choice] = canReplace ? [.replace, .skip, .keepBoth, .cancel] : [.skip, .keepBoth, .cancel]
-        return SFTPConflictResolution(choice: choices.indices.contains(index) ? choices[index] : .cancel,
-                                      applyToAll: alert.suppressionButton?.state == .on)
-    }
     private func processTransfers(request: SFTPTransferRequest? = nil, only transferID: UUID? = nil) {
         guard !busy, !removing, !disconnected, !remotePath.isEmpty,
               request != nil || (transferQueue.hasPending && !transferQueue.paused &&
@@ -1324,7 +1033,8 @@ final class SFTPBrowserModel {
                     try await client.perform { try BrowserDirectory.checkRoute(route, expected: target, client: $0) }
                     try Task.checkCancellation()
                 }
-                try await transferQueue.run(owner: id, request: request, only: transferID, resolveConflict: resolveConflict,
+                try await transferQueue.run(owner: id, request: request, only: transferID,
+                    resolveConflict: { BrowserTransferConflicts.resolveConflict($0, localOnly: self.localOnly) },
                     progress: { [weak self] value in
                         if self?.localOnly == true { self?.progress = value }
                     }, status: { message in
@@ -1403,10 +1113,7 @@ final class SFTPBrowserModel {
         guard let permissions = UInt32(mode, radix: 8), permissions <= 0o7777 else { error = "Enter Unix permissions in octal, for example 0644."; return }
         let route = localOnly ? nil : remoteNavigationPath
         run("Changing permissions…", refreshAfter: true, work: { client in
-            if let route {
-                try BrowserDirectory.checkRoute(route, expected: (file.path as NSString).deletingLastPathComponent, client: client)
-            }
-            try client.setPermissions(file.path, permissions)
+            try BrowserFileOperations.changePermissions(file, permissions: permissions, route: route, client: client)
         })
     }
     func openLocalEditor(_ file: BrowserFile, readOnly: Bool) {
@@ -1549,14 +1256,41 @@ final class SFTPBrowserModel {
         }
     }
     func createItem(_ name: String, directory: Bool, remote: Bool) async throws -> String {
+        try await changeItem(.create(directory: directory), name: name, remote: remote)
+    }
+
+    func renameItem(_ file: BrowserFile, to name: String, remote: Bool, reportWarning: ((String) -> Void)? = nil) async throws -> String {
+        try await changeItem(.rename(source: file.path), name: name, remote: remote, reportWarning: reportWarning)
+    }
+
+    private func changeItem(_ change: BrowserFileOperations.NameChange, name: String, remote: Bool,
+                            reportWarning: ((String) -> Void)? = nil) async throws -> String {
         guard !busy, !removing, remote || !loadingLocal, !remote || !disconnected else {
             throw MutyError("Wait for the current SFTP operation to finish.")
         }
-        let parent = remote ? remotePath : localPath
+        let directory = pane(remote: remote).directory
+        let parent = directory.canonicalPath
         guard !parent.isEmpty else { throw MutyError("Open a directory first.") }
         let target = try BrowserFile.join(parent, name)
+        let success: String
+        switch change {
+        case .create(let folder):
+            status = folder ? "Creating folder…" : "Creating file…"
+            success = "Created " + name
+        case .rename(let source):
+            guard target != source else { return target }
+            try requireClosedEditors(for: [source], remote: remote, action: "renaming")
+            guard (source as NSString).deletingLastPathComponent == parent else {
+                throw MutyError("The directory changed. Select the item again.")
+            }
+            status = "Renaming…"
+            success = "Renamed to " + name
+        }
         busy = true; error = nil; progress = nil
-        status = directory ? "Creating folder…" : "Creating file…"
+        func warn(_ failure: Error) {
+            let warning = success + ", but could not refresh the directory: " + failure.localizedDescription
+            if let reportWarning { reportWarning(warning) } else { error = warning }
+        }
         var changed = false
         defer {
             busy = false
@@ -1566,13 +1300,8 @@ final class SFTPBrowserModel {
         }
         do {
             if remote {
-                let route = remoteNavigationPath
                 try await client.perform { channel in
-                    try BrowserDirectory.checkRoute(route, expected: parent, client: channel)
-                    try Self.performRemoteNameChange(channel, target: target, name: name) {
-                        if directory { try channel.mkdir(target) }
-                        else { try channel.createFile(target) }
-                    }
+                    try change.performRemote(channel, in: directory, target: target, name: name)
                 }
                 do {
                     let listing = try await client.perform { try $0.directoryListing(parent) }
@@ -1581,22 +1310,11 @@ final class SFTPBrowserModel {
                         right.selection = [BrowserFile.selectionID(target)]
                     }
                 } catch {
-                    if !disconnected, remotePath == parent {
-                        self.error = "Created " + name + ", but could not refresh the directory: " + error.localizedDescription
-                    }
+                    if !disconnected, remotePath == parent { warn(error) }
                 }
             } else {
                 let listing = try await Task.detached(priority: .userInitiated) {
-                    try Task.checkCancellation()
-                    if directory {
-                        guard Darwin.mkdir(target, 0o700) == 0 else {
-                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                        }
-                    } else {
-                        let fd = open(target, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-                        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                        guard close(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                    }
+                    try change.performLocal(target: target)
                     return Result { try Self.readLocalDirectory(parent) }
                 }.value
                 if localPath == parent {
@@ -1605,105 +1323,16 @@ final class SFTPBrowserModel {
                         left.replaceFiles(contents.files, available: contents.available)
                         left.selection = [BrowserFile.selectionID(target)]
                     case .failure(let failure):
-                        error = "Created " + name + ", but could not refresh the directory: " + failure.localizedDescription
+                        warn(failure)
                     }
                 }
             }
-            status = "Created " + name
+            status = success
             changed = true
             return target
         } catch {
             status = "Failed"
-            throw Self.itemNameError(error, name: name)
-        }
-    }
-    func renameItem(_ file: BrowserFile, to name: String, remote: Bool, reportWarning: ((String) -> Void)? = nil) async throws -> String {
-        guard !busy, !removing, remote || !loadingLocal, !remote || !disconnected else {
-            throw MutyError("Wait for the current SFTP operation to finish.")
-        }
-        let parent = remote ? remotePath : localPath
-        let target = try BrowserFile.join(parent, name)
-        guard target != file.path else { return target }
-        try requireClosedEditors(for: [file.path], remote: remote, action: "renaming")
-        guard (file.path as NSString).deletingLastPathComponent == parent else {
-            throw MutyError("The directory changed. Select the item again.")
-        }
-        busy = true; error = nil; progress = nil; status = "Renaming…"
-        var changed = false
-        defer {
-            busy = false
-            if changed { refreshOtherLocalPane(actingRemote: remote) }
-            refreshAfterRemovalIfNeeded()
-            processTransfers()
-        }
-        do {
-            if remote {
-                let route = remoteNavigationPath
-                try await client.perform { channel in
-                    try BrowserDirectory.checkRoute(route, expected: parent, client: channel)
-                    try Self.performRemoteNameChange(channel, target: target, name: name) {
-                        try channel.rename(file.path, target)
-                    }
-                }
-                do {
-                    let listing = try await client.perform { try $0.directoryListing(parent) }
-                    if !disconnected, remotePath == parent {
-                        applyRemoteListing(listing)
-                        right.selection = [BrowserFile.selectionID(target)]
-                    }
-                } catch {
-                    if !disconnected, remotePath == parent {
-                        let warning = "Renamed to " + name + ", but could not refresh the directory: " + error.localizedDescription
-                        if let reportWarning { reportWarning(warning) } else { self.error = warning }
-                    }
-                }
-            } else {
-                let listing = try await Task.detached(priority: .userInitiated) {
-                    try Task.checkCancellation()
-                    guard renamex_np(file.path, target, UInt32(RENAME_EXCL)) == 0 else {
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    }
-                    return Result { try Self.readLocalDirectory(parent) }
-                }.value
-                if localPath == parent {
-                    switch listing {
-                    case .success(let contents):
-                        left.replaceFiles(contents.files, available: contents.available)
-                        left.selection = [BrowserFile.selectionID(target)]
-                    case .failure(let failure):
-                        let warning = "Renamed to " + name + ", but could not refresh the directory: " + failure.localizedDescription
-                        if let reportWarning { reportWarning(warning) } else { error = warning }
-                    }
-                }
-            }
-            status = "Renamed to " + name
-            changed = true
-            return target
-        } catch {
-            status = "Failed"
-            throw Self.itemNameError(error, name: name)
-        }
-    }
-
-    nonisolated private static func itemNameError(_ error: Error, name: String) -> Error {
-        let failure = error as NSError
-        if (failure.domain == NSPOSIXErrorDomain && failure.code == Int(EEXIST)) ||
-            (failure.domain == NSCocoaErrorDomain && failure.code == NSFileWriteFileExistsError) {
-            return MutyError("An item named “" + name + "” already exists. Choose a different name.")
-        }
-        return error
-    }
-
-    nonisolated private static func performRemoteNameChange(_ client: SFTPClient, target: String, name: String,
-                                                          operation: () throws -> Void) throws {
-        let conflict = MutyError("An item named “" + name + "” already exists. Choose a different name.")
-        guard try client.attributes(target) == nil else { throw conflict }
-        do { try operation() }
-        catch let failure as SFTPStatus {
-            if failure.code == 11 || (failure.code == 4 && (try? client.attributes(target)) != nil) {
-                throw conflict
-            }
-            throw failure
+            throw BrowserFileOperations.itemNameError(error, name: name)
         }
     }
 
@@ -1724,14 +1353,14 @@ final class SFTPBrowserModel {
             do { try requireClosedEditors(for: files.map(\.path), remote: remote, action: "deleting") }
             catch { self.error = error.localizedDescription; return }
             run("Deleting…", refreshAfter: true) { client in
-                for file in files { try client.removeTree(file.path, confirmed: file) }
+                try BrowserFileOperations.deletePermanently(files, client: client)
             }
         } else if permanent {
             guard !busy, !removing, !disconnected else { return }
             do { try requireClosedEditors(for: files.map(\.path), remote: true, action: "deleting") }
             catch { self.error = error.localizedDescription; return }
             let useServerRemoval = hasRemoteFolders && client.driver != nil
-            let route = remoteNavigationPath, parent = remotePath
+            let directory = right.directory
             let elevateRemoval = sudoEnabled
             let removalPassword = elevateRemoval ? sudoPasswordInMemory : nil
             let channel = client.independentChannel()
@@ -1754,17 +1383,9 @@ final class SFTPBrowserModel {
                 }
                 do {
                     try await channel.perform { client in
-                        try BrowserDirectory.checkRoute(route, expected: parent, client: client)
-                        for file in files {
-                            if useServerRemoval, file.isDirectory, !file.isSymlink {
-                                progress.update(name: file.path, bytes: 0, total: nil)
-                                if try client.removeDirectoryViaSSH(file.path,
-                                                                    elevate: elevateRemoval, sudoPassword: removalPassword) {
-                                    continue
-                                }
-                            }
-                            try client.removeTree(file.path, confirmed: file) { progress.update(name: $0, bytes: 1, total: nil) }
-                        }
+                        try BrowserFileOperations.removeRemote(files, in: directory, client: client,
+                            useServerRemoval: useServerRemoval, elevate: elevateRemoval,
+                            password: removalPassword, progress: progress)
                     }
                 } catch is CancellationError {
                     if channel.hasUnconfirmedSSHRemoval {
@@ -1781,7 +1402,7 @@ final class SFTPBrowserModel {
         } else {
             error = nil
             do {
-                for file in files { try FileManager.default.trashItem(at: URL(fileURLWithPath: file.path), resultingItemURL: nil) }
+                try BrowserFileOperations.trash(files)
             } catch { self.error = error.localizedDescription }
             navigateLocal(localPath, preservingError: true, recoveringMissingDirectory: localOnly)
             if localOnly {
@@ -1818,61 +1439,3 @@ final class SFTPBrowserModel {
     }
 }
 struct RemoteFileDrag: Codable { let browser: UUID; let paths: [String] }
-
-
-private enum SFTPMoveVerification {
-    static func snapshot(_ source: URL, depth: Int = 0,
-                         checkCancellation: () throws -> Void) throws -> [BrowserFile] {
-        try checkCancellation()
-        guard depth < 128 else { throw MutyError("Folder nesting exceeds 128 levels.") }
-        guard FileManager.default.fileExists(atPath: source.path) else { return [] }
-        guard source.resolvingSymlinksInPath().path == source.standardizedFileURL.path else { throw MutyError("The move source became a symbolic link.") }
-        let attrs = try source.resourceValues(forKeys: [
-            .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey
-        ])
-        guard attrs.isSymbolicLink == false, attrs.isDirectory == true || attrs.isRegularFile == true else {
-            throw MutyError("The move source changed: " + source.path)
-        }
-        let entry = BrowserFile(name: source.lastPathComponent, path: source.path,
-                                isDirectory: attrs.isDirectory == true, isSymlink: false,
-                                size: attrs.fileSize.map { UInt64($0) }, modified: attrs.contentModificationDate)
-        var entries = [entry]
-        if entry.isDirectory {
-            for child in try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
-                entries += try snapshot(child, depth: depth + 1, checkCancellation: checkCancellation)
-            }
-        }
-        return entries
-    }
-    static func remove(_ expected: [BrowserFile], allowMissing: Bool, checkCancellation: () throws -> Void,
-                       progress: (String) -> Void) throws {
-        for entry in expected.sorted(by: { $0.path.count > $1.path.count }) {
-            try checkCancellation()
-            let source = URL(fileURLWithPath: entry.path)
-            guard source.resolvingSymlinksInPath().path == source.standardizedFileURL.path else { throw MutyError("The move source became a symbolic link.") }
-            let attrs: URLResourceValues
-            do {
-                attrs = try source.resourceValues(forKeys: [
-                    .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey
-                ])
-            } catch let error as NSError where allowMissing && error.domain == NSCocoaErrorDomain &&
-                (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError) {
-                continue
-            }
-            guard attrs.isSymbolicLink == false, (attrs.isDirectory == true) == entry.isDirectory,
-                  entry.isDirectory || (attrs.isRegularFile == true && attrs.fileSize.map { UInt64($0) } == entry.size &&
-                                        attrs.contentModificationDate == entry.modified) else {
-                throw MutyError("The move source changed: " + entry.path)
-            }
-            try checkCancellation()
-            // rmdir refuses newly added files instead of recursively deleting them.
-            let result = entry.isDirectory ? Darwin.rmdir(entry.path) : Darwin.unlink(entry.path)
-            if result != 0 {
-                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
-                if allowMissing && code == .ENOENT { continue }
-                throw POSIXError(code)
-            }
-            progress(entry.path)
-        }
-    }
-}

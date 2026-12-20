@@ -885,7 +885,9 @@ final class SFTPClient: @unchecked Sendable {
         var entries = [path: entry]
         if attrs.isDirectory {
             for child in try list(path) {
-                entries.merge(try moveSourceSnapshot(child.path, depth: depth + 1)) { _, latest in latest }
+                try entries.merge(moveSourceSnapshot(child.path, depth: depth + 1)) { _, _ in
+                    throw MutyError("Cannot safely verify filenames that differ only in Unicode normalization.")
+                }
             }
         }
         return entries

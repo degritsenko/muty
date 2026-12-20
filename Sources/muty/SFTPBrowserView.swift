@@ -936,11 +936,7 @@ private struct SFTPFilePane: View {
     }
 
     private func copyPaths(_ ids: Set<String>) {
-        let paths = ids.isEmpty ? [directory] : files.filter { ids.contains($0.id) }.map { file in
-            (try? currentDirectory.childPath(file.name)) ?? file.path
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+        BrowserClipboard.copyPaths(ids, files: files, directory: currentDirectory)
     }
 
     private func openSelectedProperties() {
