@@ -3,11 +3,33 @@ import AppKit
 import Carbon.HIToolbox
 
 struct SessionManagerCommands: NSViewRepresentable {
+    enum FileAction {
+        case goToFolder, parent, open, back, forward, refresh, newFile, newFolder, toggleHidden, copyPath
+
+        init?(key: Int, modifiers: NSEvent.ModifierFlags) {
+            switch (key, modifiers) {
+            case (kVK_ANSI_G, [.command, .shift]): self = .goToFolder
+            case (kVK_UpArrow, .option): self = .parent
+            case (kVK_DownArrow, .option): self = .open
+            case (kVK_ANSI_LeftBracket, .command): self = .back
+            case (kVK_ANSI_RightBracket, .command): self = .forward
+            case (kVK_ANSI_R, .command): self = .refresh
+            case (kVK_ANSI_N, [.command, .option]): self = .newFile
+            case (kVK_ANSI_N, [.command, .shift]): self = .newFolder
+            case (kVK_ANSI_Period, [.command, .shift]): self = .toggleHidden
+            case (kVK_ANSI_C, [.command, .option]): self = .copyPath
+            default: return nil
+            }
+        }
+    }
+
     var active: Bool
     var fileTableIdentifier: NSUserInterfaceItemIdentifier?
     var copy: () -> Void
     var cut: () -> Void
     var paste: () -> Void
+    var filterFocused = false
+    var fileAction: ((FileAction) -> Void)? = nil
     var properties: (() -> Void)? = nil
     final class Coordinator {
         var monitor: Any?
@@ -22,9 +44,19 @@ struct SessionManagerCommands: NSViewRepresentable {
         context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak coordinator = context.coordinator] event in
             guard let coordinator, coordinator.parent.active, event.window === coordinator.view?.window else { return event }
             let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
+            if coordinator.parent.filterFocused, let perform = coordinator.parent.fileAction,
+               FileAction(key: Int(event.keyCode), modifiers: modifiers) == .goToFolder {
+                if !event.isARepeat { perform(.goToFolder) }
+                return nil
+            }
             guard let table = event.window?.firstResponder as? NSTableView else { return event }
             if let expectedIdentifier = coordinator.parent.fileTableIdentifier {
                 guard table.identifier == expectedIdentifier else { return event }
+                if let perform = coordinator.parent.fileAction,
+                   let action = FileAction(key: Int(event.keyCode), modifiers: modifiers) {
+                    if !event.isARepeat { perform(action) }
+                    return nil
+                }
             } else {
                 guard table.autosaveName != SFTPFileTableIdentity.name(remote: false),
                       table.autosaveName != SFTPFileTableIdentity.name(remote: true) else { return event }

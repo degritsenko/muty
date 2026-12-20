@@ -59,7 +59,7 @@ final class RegressionTests {
         }
         browser.start()
         try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
-        browser.localSelection = [browser.localFiles.first { $0.name == "demo" }!.id]
+        browser.left.selection = [browser.left.files.first { $0.name == "demo" }!.id]
         var started = false
         assert(!queue.running)
         withObservationTracking {
@@ -78,7 +78,7 @@ final class RegressionTests {
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "missing-target")
         let navigation = browser.navigateLocal(left.path)
         try runSFTPTest { await navigation?.value }
-        browser.localSelection = [browser.localFiles.first { $0.name == "link" }!.id]
+        browser.left.selection = [browser.left.files.first { $0.name == "link" }!.id]
         DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
         browser.uploadSelection()
         try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
@@ -88,7 +88,7 @@ final class RegressionTests {
         guard mkfifo(pipe.path, 0o600) == 0 else { throw POSIXError(.EIO) }
         let reload = browser.navigateLocal(left.path)
         try runSFTPTest { await reload?.value }
-        browser.localSelection = [browser.localFiles.first { $0.name == "unsupported" }!.id]
+        browser.left.selection = [browser.left.files.first { $0.name == "unsupported" }!.id]
         DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
         browser.uploadSelection()
         try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
@@ -97,7 +97,7 @@ final class RegressionTests {
         try Data(repeating: 42, count: 64 * 1024 * 1024).write(to: cancellable)
         let refresh = browser.navigateLocal(left.path)
         try runSFTPTest { await refresh?.value }
-        browser.localSelection = [browser.localFiles.first { $0.name == "cancellable" }!.id]
+        browser.left.selection = [browser.left.files.first { $0.name == "cancellable" }!.id]
         var paused = false
         @MainActor func pauseOnProgress() {
             let bytes = withObservationTracking {
@@ -114,7 +114,7 @@ final class RegressionTests {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { browser.cancel() }
         }
         pauseOnProgress()
-        browser.copyFiles(browser.localSelection, remote: false, cut: false)
+        browser.copyFiles(browser.left.selection, remote: false, cut: false)
         browser.pasteFiles(remote: true)
         try runSFTPTest { while browser.busy || browser.loadingLocal || queue.paused { try await Task.sleep(for: .milliseconds(5)) } }
         assert(paused, "Copy did not publish progress")
@@ -1128,7 +1128,7 @@ final class RegressionTests {
         }
         browser.start()
         try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
-        browser.remoteSelection = [remote.appendingPathComponent("tree").path]
+        browser.right.selection = [remote.appendingPathComponent("tree").path]
         DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
         browser.removeSelection(remote: true)
         assert(browser.removing && !browser.busy)
@@ -1468,19 +1468,19 @@ final class RegressionTests {
         }
         browser.retryTransfers()
         try wait { browser.busy && queue.running && FileManager.default.fileExists(atPath: local.appendingPathComponent("arriving").path) }
-        try wait { browser.localFiles.contains { $0.name == "arriving" } && browser.remoteFiles.contains { $0.name == "arriving" } }
+        try wait { browser.left.files.contains { $0.name == "arriving" } && browser.right.files.contains { $0.name == "arriving" } }
         assert(browser.copyingFiles && browser.canBrowse)
         let status = browser.status
         browser.navigateLocal(local.appendingPathComponent("arriving").path)
         browser.navigateRemote(remote.appendingPathComponent("arriving").path)
         try wait { browser.localPath == local.appendingPathComponent("arriving").path && browser.remotePath == remote.appendingPathComponent("arriving").path }
         assert(browser.busy && queue.running && browser.status == status)
-        assert(browser.localFiles.contains { $0.name == "first.txt" } && browser.remoteFiles.contains { $0.name == "first.txt" })
+        assert(browser.left.files.contains { $0.name == "first.txt" } && browser.right.files.contains { $0.name == "first.txt" })
         for path in [local, remote] { try Data("next".utf8).write(to: path.appendingPathComponent("arriving/next.txt")) }
-        browser.localSelection = [local.appendingPathComponent("arriving/first.txt").path]
-        browser.remoteSelection = [remote.appendingPathComponent("arriving/first.txt").path]
-        try wait { browser.localFiles.contains { $0.name == "next.txt" } && browser.remoteFiles.contains { $0.name == "next.txt" } }
-        assert(browser.localSelection.count == 1 && browser.remoteSelection.count == 1)
+        browser.left.selection = [local.appendingPathComponent("arriving/first.txt").path]
+        browser.right.selection = [remote.appendingPathComponent("arriving/first.txt").path]
+        try wait { browser.left.files.contains { $0.name == "next.txt" } && browser.right.files.contains { $0.name == "next.txt" } }
+        assert(browser.left.selection.count == 1 && browser.right.selection.count == 1)
         // A superseded remote request must not jump back after the next one.
         browser.navigateRemote(remote.path)
         browser.navigateRemote(remote.appendingPathComponent("arriving").path)
@@ -1546,7 +1546,7 @@ final class RegressionTests {
         browser.start(); try waitForBrowser()
         for isRemote in [false, true] {
             let directory = isRemote ? remote : local
-            let files = isRemote ? browser.remoteFiles : browser.localFiles
+            let files = isRemote ? browser.right.files : browser.left.files
             browser.copyFiles(Set(files.map(\.id)), remote: isRemote, cut: false)
             for suffix in ["_copy", "_copy_2"] {
                 browser.pasteFiles(remote: isRemote); try waitForBrowser()
@@ -1559,11 +1559,11 @@ final class RegressionTests {
                 assert(FileManager.default.fileExists(atPath: directory.appendingPathComponent("folder.ext" + suffix).path))
             }
         }
-        let file = browser.remoteFiles.first { $0.name == "config.cfg" }!
+        let file = browser.right.files.first { $0.name == "config.cfg" }!
         browser.copyFiles([file.id], remote: true, cut: true)
         browser.openEditor(file, readOnly: false); try waitForBrowser()
         assert(browser.openEditorCount == 1)
-        browser.remoteSelection = [file.id]
+        browser.right.selection = [file.id]
         browser.removeSelection(remote: true)
         assert(browser.error?.contains("Close the remote editor") == true && !browser.removing)
         browser.error = nil
@@ -1574,7 +1574,7 @@ final class RegressionTests {
             catch { assert(error.localizedDescription.contains("Close the remote editor")) }
         }
         browser.navigateRemote(root.path); try waitForBrowser()
-        browser.remoteSelection = [remote.path]
+        browser.right.selection = [remote.path]
         browser.removeSelection(remote: true)
         assert(browser.error?.contains("Close the remote editor") == true && !browser.removing)
         assert(FileManager.default.fileExists(atPath: file.path))
@@ -1584,7 +1584,7 @@ final class RegressionTests {
         assert(window.isVisible && window.firstResponder is NSTextView)
         window.close()
         assert(browser.openEditorCount == 0)
-        try runSFTPTest { _ = try await browser.renameItem(browser.remoteFiles.first { $0.path == remote.path }!, to: "renamed", remote: true) }
+        try runSFTPTest { _ = try await browser.renameItem(browser.right.files.first { $0.path == remote.path }!, to: "renamed", remote: true) }
         assert(FileManager.default.fileExists(atPath: root.appendingPathComponent("renamed/config.cfg").path))
     }
 
@@ -1638,7 +1638,7 @@ final class RegressionTests {
         }
         let localNavigationMove = moving.navigateLocal(destination.path)
         try runSFTPTest { await localNavigationMove?.value }
-        moving.copyFiles(Set(moving.remoteFiles.filter { $0.name == "folder" }.map(\.id)), remote: true, cut: true)
+        moving.copyFiles(Set(moving.right.files.filter { $0.name == "folder" }.map(\.id)), remote: true, cut: true)
         moving.pasteFiles(remote: false)
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
@@ -1673,7 +1673,7 @@ final class RegressionTests {
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         }
-        moving.copyFiles(Set(moving.remoteFiles.filter { $0.name == "folder" }.map(\.id)), remote: true, cut: true)
+        moving.copyFiles(Set(moving.right.files.filter { $0.name == "folder" }.map(\.id)), remote: true, cut: true)
         moving.pasteFiles(remote: false)
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }

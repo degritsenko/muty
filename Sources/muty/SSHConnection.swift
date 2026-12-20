@@ -21,6 +21,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     var buttonBarSelection: ButtonBarSelection?
     let manual: Bool
     let temporary: Bool
+    let shellDirectory: String?
     private let deferredStart: Bool
     @ObservationIgnored private(set) var ignoreSavedPassword: Bool
     @ObservationIgnored var onSaveKeyPassphrase: ((UUID, String) throws -> Void)?
@@ -85,7 +86,9 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     private let knownHostsFile: URL
 
     init(profile: SessionProfile, manual: Bool, temporary: Bool = false,
-         credentials: any CredentialStore, knownHostsFile: URL = SSHNetworking.knownHostsFile, deferredStart: Bool = false, ignoreSavedPassword: Bool = false, transferQueueID: UUID = UUID()) {
+         credentials: any CredentialStore, knownHostsFile: URL = SSHNetworking.knownHostsFile, deferredStart: Bool = false, ignoreSavedPassword: Bool = false, transferQueueID: UUID = UUID(),
+         shellDirectory: String? = nil) {
+        self.shellDirectory = shellDirectory
         self.transferQueueID = transferQueueID
         self.credentials = credentials
         self.knownHostsFile = knownHostsFile
@@ -390,7 +393,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         guard shell.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: shell) else {
             throw MutyError("Your default shell is not executable: \(shell)")
         }
-        let workingDirectory = FileManager.default.homeDirectoryForCurrentUser.path
+        let workingDirectory = shellDirectory ?? FileManager.default.homeDirectoryForCurrentUser.path
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: workingDirectory, isDirectory: &isDirectory),
               isDirectory.boolValue, Darwin.access(workingDirectory, R_OK | X_OK) == 0 else {

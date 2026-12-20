@@ -57,6 +57,9 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
     var group: UInt32? = nil
     var linkCount: UInt64? = nil
     var listingDate: String? = nil
+    // Presentation only. Transfers and mutations must still see the link itself.
+    var linkTarget: LinkTarget? = nil
+
     var sortSize: UInt64 { size ?? 0 }
     var sortModified: Date { modified ?? .distantPast }
     static func validName(_ name: String) -> Bool {
@@ -67,7 +70,7 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
         return (directory == "/" ? "/" : directory + "/") + name
     }
     static func sorted(_ values: [Self]) -> [Self] {
-        values.sorted { $0.isDirectory != $1.isDirectory ? $0.isDirectory : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        values.sorted { $0.displaysAsFolder != $1.displaysAsFolder ? $0.displaysAsFolder : $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }
 
@@ -149,6 +152,14 @@ final class SFTPClient: @unchecked Sendable {
     }
     func independentChannel() -> SFTPClient {
         SFTPClient(localFilesystem: localFilesystem, executable: executable, arguments: arguments, driver: driver, sudoPTYArguments: sudoPTYArguments, sudoReadyMarker: sudoReadyMarker, sudoPassword: sudoPassword)
+    }
+
+    func linkLookupChannel(cachedPassword: String?) -> SFTPClient {
+        guard sudoPassword != nil else { return independentChannel() }
+        return SFTPClient(arguments: arguments, driver: driver, sudoPTYArguments: sudoPTYArguments,
+                          sudoReadyMarker: sudoReadyMarker, sudoPassword: { rejected in
+            rejected ? nil : cachedPassword
+        })
     }
 
     func perform<T>(_ action: @escaping (SFTPClient) throws -> T) async throws -> T {
@@ -444,7 +455,7 @@ final class SFTPClient: @unchecked Sendable {
     }
     // Only the protocol queue calls this method. Drain ordinary failures before
     // returning so the next request cannot consume another operation's reply.
-    private func pipeline(_ requests: [(UInt8, SFTPPacket)],
+    private func pipeline(_ requests: [(UInt8, SFTPPacket)], tolerateStatFailures: Bool = false,
                           response: (Int, UInt8, inout SFTPReader) throws -> Void) throws {
         guard requests.count <= 32 else { throw MutyError("SFTP request window exceeded.") }
         // Long path requests and REALPATH replies must fit the pipe window.
@@ -452,8 +463,8 @@ final class SFTPClient: @unchecked Sendable {
         let controlBytes = requests.reduce(0) { $0 + ($1.0 == 6 ? 128 : $1.1.data.count + 9) }
         if controlBytes > 8192 && requests.count > 1 {
             let middle = requests.count / 2
-            try pipeline(Array(requests[..<middle]), response: response)
-            try pipeline(Array(requests[middle...])) { index, kind, reply in
+            try pipeline(Array(requests[..<middle]), tolerateStatFailures: tolerateStatFailures, response: response)
+            try pipeline(Array(requests[middle...]), tolerateStatFailures: tolerateStatFailures) { index, kind, reply in
                 try response(index + middle, kind, &reply)
             }
             return
@@ -482,6 +493,7 @@ final class SFTPClient: @unchecked Sendable {
                         let code = try reply.u32()
                         let message = try reply.text()
                         _ = try reply.string()
+                        if tolerateStatFailures && requests[index].0 == 17 && code != 0 { continue }
                         if code != 0 { throw SFTPStatus(code: code, message: message) }
                     }
                     try response(index, kind, &reply)
@@ -511,6 +523,13 @@ final class SFTPClient: @unchecked Sendable {
         return try reply.attributes()
     }
     private func close(_ handle: Data) throws { try status(4) { $0.string(handle) } }
+    func linkDestination(_ path: String) throws -> String {
+        if localFilesystem { return try FileManager.default.destinationOfSymbolicLink(atPath: path) }
+        var (kind, reply) = try request(19) { $0.string(path) } // SSH_FXP_READLINK
+        guard kind == 104, try reply.u32() == 1 else { throw MutyError("Invalid SFTP link response.") }
+        return try reply.text()
+    }
+
     func canonical(_ path: String) throws -> String {
         if localFilesystem {
             let expanded = path == "." ? FileManager.default.homeDirectoryForCurrentUser.path : NSString(string: path).expandingTildeInPath
@@ -547,6 +566,29 @@ final class SFTPClient: @unchecked Sendable {
             return try response.attributes()
         } catch let error as SFTPStatus where error.code == 2 { return nil }
     }
+    // Run on a dedicated protocol queue. Keep listing metadata and link identity intact.
+    func resolvingLinks(in files: [BrowserFile]) throws -> [BrowserFile] {
+        var result = files
+        let links = files.indices.filter { files[$0].isSymlink }
+        for start in stride(from: 0, to: links.count, by: 16) {
+            try checkCancellation()
+            let batch = links[start..<min(start + 16, links.count)]
+            let requests = batch.map { index -> (UInt8, SFTPPacket) in
+                var packet = SFTPPacket()
+                packet.string(files[index].path)
+                return (17, packet)
+            }
+            try pipeline(requests, tolerateStatFailures: true) { offset, kind, reply in
+                guard kind == 105 else { throw MutyError("Invalid SFTP attributes response.") }
+                let attrs = try reply.attributes()
+                let index = links[start + offset]
+                if attrs.isDirectory { result[index].linkTarget = .directory }
+                else if attrs.isRegular { result[index].linkTarget = .file }
+            }
+        }
+        return result
+    }
+
     func list(_ path: String) throws -> [BrowserFile] {
         let listing = try listForBrowser(path)
         guard listing.skipped == 0 else {
@@ -558,7 +600,7 @@ final class SFTPClient: @unchecked Sendable {
     typealias BrowserListing = (files: [BrowserFile], skipped: Int, available: UInt64?)
 
     func directoryListing(_ path: String) throws -> BrowserListing {
-        let listing = try listForBrowser(path)
+        let listing = try listForBrowser(path, resolveLocalLinks: localFilesystem)
         let available = localFilesystem ? Self.localAvailableBytes(path) : try remoteAvailableBytes(path)
         return (listing.files, listing.skipped, available)
     }
@@ -589,13 +631,14 @@ final class SFTPClient: @unchecked Sendable {
         }
     }
 
-    func listForBrowser(_ path: String, includeDotEntries: Bool = false, waitForClose: Bool = true) throws -> (files: [BrowserFile], skipped: Int) {
+    func listForBrowser(_ path: String, includeDotEntries: Bool = false, waitForClose: Bool = true, resolveLocalLinks: Bool = false) throws -> (files: [BrowserFile], skipped: Int) {
         if localFilesystem {
             let files = try FileManager.default.contentsOfDirectory(atPath: path).map { name in
                 try checkCancellation()
                 let item = try BrowserFile.join(path, name)
                 guard let a = try attributes(item) else { throw POSIXError(.ENOENT) }
-                return BrowserFile(name: name, path: item, isDirectory: a.isDirectory, isSymlink: a.isSymlink, size: a.size, modified: a.modified, localIdentity: a.localIdentity)
+                let entry = BrowserFile(name: name, path: item, isDirectory: a.isDirectory, isSymlink: a.isSymlink, size: a.size, modified: a.modified, localIdentity: a.localIdentity)
+                return resolveLocalLinks ? entry.resolvingLocalLink() : entry
             }
             return (BrowserFile.sorted(files), 0)
         }

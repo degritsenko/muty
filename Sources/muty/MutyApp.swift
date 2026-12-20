@@ -73,11 +73,11 @@ struct MutyApp: App {
     @ViewState private var model = AppModel()
     @ViewState private var updateChecker = UpdateChecker()
     @Bindable private var highlights = OutputHighlightStore.shared
-    @FocusedValue(\.renameBrowserItem) private var renameBrowserItem
     @ViewState private var showingSettings = false
     @AppStorage("showButtonBar") private var showButtonBar = false
     @AppStorage("showStatusBar") private var showStatusBar = true
     @AppStorage("terminalFontSize") private var fontSize = 13.0
+
     var body: some Scene {
         Window("muty", id: "main") {
             ContentView(model: model, showingSettings: showingSettings)
@@ -139,22 +139,24 @@ struct MutyApp: App {
                           field.window === NSApp.keyWindow else { return }
                     field.selectText(nil)
                 }.keyboardShortcut("k", modifiers: [.command, .shift]).disabled(showingSettings)
-                if let connection = model.selectedConnection, connection.showingSFTP,
-                   let browser = connection.fileBrowser {
-                    Button("Rename") { renameBrowserItem?() }
-                        .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
-                        .disabled(showingSettings || renameBrowserItem == nil)
-                    Button("Go to Folder…") {
-                        if mainWindowIsKey { browser.focusPath() }
-                    }
-                    .keyboardShortcut("g", modifiers: [.command, .shift])
-                    .disabled(showingSettings || !browser.canBrowse || (browser.activePaneRemote && browser.disconnected))
+                if model.selectedConnection?.showingSFTP != true {
+                    Button("Find…") {
+                        if mainWindowIsKey { model.requestFind() }
+                    }.keyboardShortcut("f").disabled(showingSettings || model.selectedConnection == nil)
                 }
-                Button(model.selectedConnection?.showingSFTP == true ? "Filter Files…" : "Find in Terminal…") {
-                    if mainWindowIsKey { model.requestFind() }
-                }.keyboardShortcut("f", modifiers: .command).disabled(showingSettings || model.selectedConnection == nil)
             }
             CommandGroup(after: .toolbar) {
+                if let connection = model.selectedConnection, connection.showingSFTP,
+                   let browser = connection.fileBrowser {
+                    @Bindable var browser = browser
+                    Button("Filter Names…") {
+                        if mainWindowIsKey { browser.focusFilter() }
+                    }.keyboardShortcut("f").disabled(showingSettings)
+                    Toggle("Show Hidden Files", isOn: $browser.showHidden)
+                        .keyboardShortcut(".", modifiers: [.command, .shift])
+                        .disabled(showingSettings)
+                    Divider()
+                }
                 Toggle("Highlight Output", isOn: $highlights.enabled)
                     .keyboardShortcut("h", modifiers: [.command, .shift])
                 Divider()

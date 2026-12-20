@@ -371,10 +371,7 @@ final class AppModel {
             }
         }
         switch action {
-        case "localShell":
-            var profile = SessionProfile()
-            profile.connectionType = .localShell; profile.name = "Local Shell"
-            connect(profile, temporary: true)
+        case "localShell": openLocalShell()
         case "quickConnect": quickConnect = true
         default: break
         }
@@ -1184,7 +1181,7 @@ final class AppModel {
             openLocalFiles(copying: connection)
         } else if connection.temporary {
             let previousCount = tabs.count
-            connect(connection.profile, manual: connection.manual, temporary: true)
+            connect(connection.profile, manual: connection.manual, temporary: true, shellDirectory: connection.shellDirectory)
             if tabs.count == previousCount + 1 {
                 tabs.last?.buttonBarSelection = connection.buttonBarSelection
             }
@@ -1384,12 +1381,20 @@ final class AppModel {
         }
     }
 
-    func connect(_ value: SessionProfile, manual: Bool = false, temporary: Bool = false, promptForPassword: Bool = false) {
+    func openLocalShell(in directory: String? = nil) {
+        var profile = SessionProfile()
+        profile.connectionType = .localShell
+        profile.name = "Local Shell"
+        connect(profile, temporary: true, shellDirectory: directory)
+    }
+
+    func connect(_ value: SessionProfile, manual: Bool = false, temporary: Bool = false,
+                 promptForPassword: Bool = false, shellDirectory: String? = nil) {
         let profile: SessionProfile
         do { profile = try effectiveProfile(value) }
         catch { errorMessage = error.localizedDescription; return }
         let connection = SSHConnection(profile: profile, manual: manual, temporary: temporary, credentials: passwordStore,
-                                       ignoreSavedPassword: promptForPassword)
+                                       ignoreSavedPassword: promptForPassword, shellDirectory: shellDirectory)
         if temporary, profile.connectionType == .localShell, profile.buttonBarSet == nil,
            let selection = UserDefaults.standard.string(forKey: Self.localShellButtonBarKey) {
             connection.buttonBarSelection = UUID(uuidString: selection).map(ButtonBarSelection.named) ?? .defaultSet
@@ -1467,7 +1472,8 @@ final class AppModel {
         let tunnelOverrides = destinationChanged ? [:] : connection.tunnelStartOverrides(for: latest.forwards)
         // Retain this tab's authenticated transport before releasing its old owner.
         afterDisconnect(connection) { [self] in
-            let replacement = SSHConnection(profile: latest, manual: manual || connection.manual, temporary: connection.temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword || connection.ignoreSavedPassword, transferQueueID: destinationChanged ? UUID() : connection.transferQueueID)
+            let replacement = SSHConnection(profile: latest, manual: manual || connection.manual, temporary: connection.temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword || connection.ignoreSavedPassword, transferQueueID: destinationChanged ? UUID() : connection.transferQueueID,
+                                            shellDirectory: connection.shellDirectory)
             replacement.initialTunnelStartOverrides = tunnelOverrides
             configurePasswordSaving(replacement)
             replaceTab(connection, with: replacement)
