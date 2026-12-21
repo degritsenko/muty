@@ -30,6 +30,7 @@ struct SFTPTransfer: Codable, Identifiable {
   var size: UInt64? = nil
   var replacementAllowed: Bool? = nil
   var atomicDirectory: Bool? = nil
+  var symbolicLink: Bool? = nil
   var countsProgress: Bool { !isDirectory || atomicDirectory == true }
   var isUpload: Bool { kind == .upload || kind == .uploadDirectory }
   var isDirectory: Bool { kind == .uploadDirectory || kind == .downloadDirectory }

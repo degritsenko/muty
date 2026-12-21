@@ -16,6 +16,13 @@ struct BrowserDirectory: Sendable {
             ? canonicalPath : "/" + parts.joined(separator: "/")
     }
 
+    var hasAlias: Bool { !logicalPath.utf8.elementsEqual(canonicalPath.utf8) }
+    var displayPath: String { hasAlias ? logicalPath + "\nResolved: " + canonicalPath : logicalPath }
+
+    func checkRoute(using client: SFTPClient) throws {
+        try Self.checkRoute(logicalPath, expected: canonicalPath, client: client)
+    }
+
     var parentPath: String { (logicalPath as NSString).deletingLastPathComponent }
 
     func childPath(_ name: String) throws -> String {
@@ -25,7 +32,7 @@ struct BrowserDirectory: Sendable {
     var parentEntry: BrowserFile? {
         guard !logicalPath.isEmpty, logicalPath != "/" else { return nil }
         // A logical parent may have the same path as a real row in the target.
-        let parent = logicalPath != canonicalPath ? logicalPath + "/.." : parentPath
+        let parent = hasAlias ? logicalPath + "/.." : parentPath
         return BrowserFile(name: "..", path: parent, isDirectory: true, isSymlink: false, size: nil, modified: nil)
     }
 

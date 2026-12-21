@@ -9,6 +9,7 @@ final class BrowserClipboard {
     struct Snapshot: Sendable {
         let id = UUID()
         var files: [BrowserFile]
+        let sourceDirectory: BrowserDirectory
         let remote: Bool
         let cut: Bool
     }
@@ -21,7 +22,7 @@ final class BrowserClipboard {
         let files = pane.files.filter { ids.contains($0.id) }
         guard !files.isEmpty else { return false }
         if cut { try validateMove(files.map(\.path), remote) }
-        contents = Snapshot(files: files, remote: remote, cut: cut)
+        contents = Snapshot(files: files, sourceDirectory: pane.directory, remote: remote, cut: cut)
         return true
     }
 

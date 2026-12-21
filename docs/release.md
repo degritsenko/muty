@@ -19,4 +19,4 @@
 
 - Set `MUTY_RELEASE_VERSION=1.0.0-rc.2` for the first build of RC2. Starting from build 560, a successful build records `1.0.0-rc.2 561` in `VERSION`. Use `1.0.0-rc.3` for RC3 and `1.0.0` for the final build. Each new batch advances the build number once.
 - About shows the full release version and build number. The bundle stores the full version in `MutyReleaseVersion`, the numeric base in `CFBundleShortVersionString` and the build number in `CFBundleVersion`. The update checker offers the stable release to candidates of the same version.
-- After verification, run `bash scripts/package-app.sh` to create the ZIP and SHA-256 file in `dist`, for example `muty-1.0.0-rc.2-561.zip` and `muty-1.0.0-rc.2-561.zip.sha256`.
+- After verification, run `bash scripts/package-app.sh` to create the ZIP and SHA-256 file in `dist`, for example `muty-1.0.0-rc.2.zip` and `muty-1.0.0-rc.2.zip.sha256`.

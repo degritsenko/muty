@@ -2,6 +2,7 @@ import SwiftUI
 
 struct FilePropertiesSnapshot: Identifiable {
     var id: String { file.id }
+    let directory: BrowserDirectory
     let file: BrowserFile
     let attributes: SFTPAttributes
     let target: String?
@@ -9,6 +10,8 @@ struct FilePropertiesSnapshot: Identifiable {
 
 struct SFTPFileProperties: View {
     let browser: SFTPBrowserModel
+    let remote: Bool
+    let directory: BrowserDirectory
     let file: BrowserFile
     let attributes: SFTPAttributes
     let target: String?
@@ -34,7 +37,8 @@ struct SFTPFileProperties: View {
                 VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
                     Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 6) {
                         propertyRow("Name", file.name)
-                        propertyRow("Location", (file.path as NSString).deletingLastPathComponent)
+                        propertyRow("Location", directory.logicalPath)
+                        if directory.hasAlias { propertyRow("Resolved", directory.canonicalPath) }
                         propertyRow("Type", file.isSymlink ? "Symbolic Link" : file.isDirectory ? "Folder" : "File")
                         if file.isSymlink { propertyRow("Target", target ?? "Unavailable") }
                         propertyRow("Size", attributes.size.map { SFTPBrowserView.bytes($0) } ?? "Unavailable")
@@ -86,7 +90,7 @@ struct SFTPFileProperties: View {
             .disabled(browser.busy || browser.disconnected)
             .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             .toggleStyle(.checkbox)
-            if !browser.localOnly && !file.isSymlink {
+            if remote && !browser.localOnly && !file.isSymlink {
                 Text("Owner and group are read-only on this SFTP connection.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -97,7 +101,7 @@ struct SFTPFileProperties: View {
                 } else {
                     Button("Cancel") { dismiss() }
                     Button("Apply") {
-                        browser.changePermissions(file, mode: permissions)
+                        browser.changePermissions(file, mode: permissions, remote: remote, directory: directory)
                         dismiss()
                     }.disabled(browser.busy || browser.disconnected || UInt32(permissions, radix: 8).map { $0 <= 0o7777 } != true)
                 }
@@ -107,7 +111,7 @@ struct SFTPFileProperties: View {
             if let mode = attributes.permissions { applyPermissionBits(mode) }
             else { permissions = "" }
         }
-        .padding(SettingsStyle.pageInset).frame(width: 480, height: file.isSymlink ? 354 : (browser.localOnly ? 530 : 556))
+        .padding(SettingsStyle.pageInset).frame(width: 480, height: file.isSymlink ? 354 : (remote && !browser.localOnly ? 556 : 530))
     }
 
     private func propertyLabel(_ title: String) -> some View {

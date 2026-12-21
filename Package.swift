@@ -13,7 +13,7 @@ let package = Package(
     targets: [
         .systemLibrary(name: "CLibSSH"),
         .target(name: "SecureCRTSupport", exclude: ["README.md", "LICENSE"], publicHeadersPath: "include", cSettings: [.headerSearchPath(".")]),
-        .executableTarget(name: "muty", dependencies: ["CLibSSH", "SecureCRTSupport", .product(name: "SwiftTerm", package: "SwiftTerm")], exclude: ["Kubernetes.png"],
+        .executableTarget(name: "muty", dependencies: ["CLibSSH", "SecureCRTSupport", .product(name: "SwiftTerm", package: "SwiftTerm")], exclude: ["Resources/Kubernetes.png"],
             swiftSettings: [.unsafeFlags(["-Xcc", "-I\(sshDependencies)/include"])],
             linkerSettings: [.unsafeFlags(["-L\(sshDependencies)/lib", "-lssh"])])
     ]

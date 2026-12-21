@@ -39,10 +39,11 @@ struct BrowserPasteOperation {
             let count = crossPaneMove ? "\(movedFiles) moved · \(copiedFiles) files copied · " : ""
             sink.update(name: count + "Removing… " + path, bytes: 1, total: nil)
         }
-        try BrowserDirectory.checkRoute(directory.logicalPath, expected: destination, client: client)
         var moveChoices: [MoveConflictKind: MoveConflictChoice] = [:]
         for file in clipboard.files {
             try client.checkCancellation()
+            try directory.checkRoute(using: client)
+            if clipboard.remote { try clipboard.sourceDirectory.checkRoute(using: client) }
             report(file.path, 0, nil)
             var target = try BrowserFile.join(destination, file.name)
             if (localOnly || clipboard.remote == remote), file.isDirectory,
@@ -51,7 +52,7 @@ struct BrowserPasteOperation {
             }
             let exists: (String) throws -> Bool = { path in
                 if remote || self.localOnly { return try client.attributes(path) != nil }
-                return FileManager.default.fileExists(atPath: path)
+                return try SFTPClient.localAttributes(path) != nil
             }
             if clipboard.cut && (localOnly || clipboard.remote == remote) && target == file.path { continue }
             if confirmMoveConflicts {
@@ -78,6 +79,8 @@ struct BrowserPasteOperation {
                 }
                 else { try client.upload(URL(fileURLWithPath: file.path), to: target, replace: false, progress: report) }
             } else if clipboard.remote && remote && clipboard.cut {
+                try clipboard.sourceDirectory.checkRoute(using: client)
+                try directory.checkRoute(using: client)
                 try client.rename(file.path, target)
             } else if !clipboard.remote && !remote {
                 if clipboard.cut { try FileManager.default.moveItem(atPath: file.path, toPath: target) }
@@ -116,7 +119,9 @@ struct BrowserPasteOperation {
     private func cleanUpSource(_ file: BrowserFile, target: String, snapshot: [String: BrowserFile],
                                client: SFTPClient, progress: (String) -> Void) throws {
         var move = PendingMoveCleanup(clipboardID: clipboard.id, source: file.path, target: target,
-                                      sourceRemote: clipboard.remote, sourceSnapshot: snapshot)
+                                      sourceRemote: clipboard.remote,
+                                      remoteDirectory: clipboard.remote ? clipboard.sourceDirectory : directory,
+                                      sourceSnapshot: snapshot)
         var sourceCleanupStarted = false
         do {
             try move.verifyCopy(using: client)

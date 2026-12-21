@@ -31,7 +31,7 @@ struct SFTPBrowserView: View {
                     .persistentScrollIndicators()
                 }
             SFTPTransfersView(queue: browser.transferQueue, browser: browser)
-            if browser.disconnected || (!browser.transferQueue.running && visibleOperationID == browser.operationID && browser.silentOperationID != browser.operationID) {
+            if browser.disconnected || (!browser.transferQueue.running && visibleOperationID == browser.operationID) {
             Divider()
             HStack(spacing: 10) {
                 if browser.disconnected { Text("SSH connection ended").foregroundStyle(.secondary) }
@@ -82,7 +82,6 @@ struct SFTPBrowserView: View {
             if browser.busy || browser.removing {
                 visibleOperationID = nil
                 statusShownAt = nil
-                guard browser.silentOperationID != operationID else { return }
                 do { try await Task.sleep(for: .milliseconds(400)) }
                 catch { return }
                 guard !Task.isCancelled, browser.operationID == operationID, browser.busy || browser.removing else { return }
@@ -316,10 +315,8 @@ private struct SFTPFilePane: View {
                     else { browser.openLocalEditor(file, readOnly: false) }
                 }.disabled(unavailable || unresolved || remoteLink)
             }
-            if remote || browser.localOnly || file.isSymlink {
-                Button("Properties…") { showProperties(file) }
-                    .keyboardShortcut("i").disabled(navigationUnavailable)
-            }
+            Button("Properties…") { showProperties(file) }
+                .keyboardShortcut("i").disabled(navigationUnavailable)
             Divider()
         }
         Button("Copy") { browser.copyFiles(ids, remote: remote, cut: false) }.disabled(navigationUnavailable)
@@ -739,7 +736,7 @@ private struct SFTPFilePane: View {
             }
         }
         .sheetWithoutAnimation(item: $properties) { item in
-            SFTPFileProperties(browser: browser, file: item.file, attributes: item.attributes, target: item.target)
+            SFTPFileProperties(browser: browser, remote: remote, directory: item.directory, file: item.file, attributes: item.attributes, target: item.target)
         }
     }
 
@@ -860,13 +857,13 @@ private struct SFTPFilePane: View {
         }
     }
 
-    // The parent is canonical. Preserve ".." after a target component that may itself be a link.
     private func showProperties(_ file: BrowserFile) {
+        let location = currentDirectory
         Task {
             do {
                 let details = try await browser.properties(file, remote: remote)
                 properties = FilePropertiesSnapshot(
-                    file: details.file, attributes: details.attributes,
+                    directory: location, file: details.file, attributes: details.attributes,
                     target: details.target.map { BrowserFile.absoluteLinkTarget($0, link: file.path) }
                 )
             } catch { browser.error = error.localizedDescription }
@@ -942,8 +939,7 @@ private struct SFTPFilePane: View {
     private func openSelectedProperties() {
         let ids = selectedFiles
         guard !navigationUnavailable, ids.count == 1,
-              let file = files.first(where: { ids.contains($0.id) }),
-              remote || browser.localOnly || file.isSymlink else { return }
+              let file = files.first(where: { ids.contains($0.id) }) else { return }
         browser.activePaneRemote = remote
         showProperties(file)
     }

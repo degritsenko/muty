@@ -54,7 +54,12 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
           let a = try source.resourceValues(forKeys: [
             .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
           ])
-          guard localOnly || a.isSymbolicLink != true else { throw MutyError("Symbolic links are not copied.") }
+          if !localOnly, a.isSymbolicLink == true {
+            let parent = source.deletingLastPathComponent().resolvingSymlinksInPath()
+            let path = try BrowserFile.join(parent.path, source.lastPathComponent)
+            jobs.append(.init(kind: .upload, source: path, destination: destination, symbolicLink: true))
+            return
+          }
           if a.isDirectory == true {
             jobs.append(
               .init(
@@ -89,8 +94,12 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
         let target = localOnly ? try client.canonical(target) : target
         var jobs: [SFTPTransfer] = []
         func visit(_ inputSource: String, _ destination: String, _ depth: Int) throws {
-          guard depth < 64, jobs.count < 100000, let a = try client.attributes(inputSource), localOnly || !a.isSymlink
-          else { throw MutyError("Unsupported file, symbolic link, or excessive nesting.") }
+          guard depth < 64, jobs.count < 100000, let a = try client.attributes(inputSource)
+          else { throw MutyError("Unsupported file or excessive nesting: " + inputSource) }
+          if !localOnly, a.isSymlink {
+            jobs.append(.init(kind: .download, source: inputSource, destination: destination, symbolicLink: true))
+            return
+          }
           let source = localOnly ? try Self.localSourcePath(inputSource, client: client) : inputSource
           if a.isDirectory {
             let canonical = try client.canonical(source)
@@ -125,22 +134,26 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
       if self.localOnly { return try client.attributes(transfer.destination) != nil }
       if upload {
         guard let a = try client.attributes(transfer.destination) else { return false }
+        if a.isSymlink && !directory { return true }
         guard !a.isSymlink, a.isDirectory == directory else {
           throw MutyError("Destination has a different type or is a symbolic link.")
         }
         return true
       }
-      let url = URL(fileURLWithPath: transfer.destination)
-      guard FileManager.default.fileExists(atPath: url.path) else { return false }
-      let a = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-      guard a.isSymbolicLink != true, (a.isDirectory == true) == directory else {
+      guard let a = try SFTPClient.localAttributes(transfer.destination) else { return false }
+      guard a.isDirectory == directory else {
         throw MutyError("Destination has a different type or is a symbolic link.")
       }
       return true
     }
   }
   func canReplace(_ transfer: SFTPTransfer) async throws -> Bool {
-    guard localOnly else { return true }
+    if transfer.symbolicLink == true { return false }
+    if !localOnly {
+      if transfer.isDirectory { return true }
+      if transfer.isUpload { return try await client.perform { try $0.attributes(transfer.destination)?.isRegular == true } }
+      return try SFTPClient.localAttributes(transfer.destination)?.isRegular == true
+    }
     guard !transfer.isDirectory else { return false }
     return try await client.perform { try $0.attributes(transfer.destination)?.isRegular == true }
   }
@@ -157,7 +170,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
         let exists =
           upload || self.localOnly
           ? try client.attributes(candidate) != nil
-          : FileManager.default.fileExists(atPath: candidate)
+          : try SFTPClient.localAttributes(candidate) != nil
         if !exists { return candidate }
         n += 1
       }
@@ -181,14 +194,20 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
       if upload {
         if localOnly { try client.validateDirectoryAncestors(transfer.source) }
         else {
-          guard URL(fileURLWithPath: transfer.source).resolvingSymlinksInPath().path == transfer.source
-          else { throw MutyError("Source path changed to a symbolic link.") }
+          let parent = URL(fileURLWithPath: transfer.source, isDirectory: false).deletingLastPathComponent()
+          guard parent.resolvingSymlinksInPath().path == parent.path,
+                let attrs = try SFTPClient.localAttributes(transfer.source),
+                attrs.isSymlink == (transfer.symbolicLink == true), attrs.isDirectory == transfer.isDirectory
+          else { throw MutyError("Source changed: " + transfer.source) }
         }
         try client.validateDirectoryAncestors(target)
       } else {
         try client.validateDirectoryAncestors(transfer.source)
         if localOnly { try client.validateDirectoryAncestors(target) }
         else {
+          guard let attrs = try client.attributes(transfer.source),
+                attrs.isSymlink == (transfer.symbolicLink == true), attrs.isDirectory == transfer.isDirectory
+          else { throw MutyError("Source changed: " + transfer.source) }
           let parent = URL(fileURLWithPath: (target as NSString).deletingLastPathComponent)
           guard parent.resolvingSymlinksInPath().path == parent.path else {
             throw MutyError("Destination path changed to a symbolic link.")

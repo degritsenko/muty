@@ -6,6 +6,7 @@ struct PendingMoveCleanup {
     let source: String
     let target: String
     let sourceRemote: Bool
+    let remoteDirectory: BrowserDirectory
     let sourceSnapshot: [String: BrowserFile]
     private(set) var targetSnapshot: [String: BrowserFile]?
 
@@ -46,7 +47,10 @@ struct PendingMoveCleanup {
             try client.checkCancellation()
             let suffix = String(decoding: entry.path.utf8.dropFirst(source.utf8.count), as: UTF8.self)
             guard let saved = copy[target + suffix], saved.isDirectory == entry.isDirectory else { throw mismatch }
-            if !entry.isDirectory {
+            guard entry.isSymlink == saved.isSymlink else { throw mismatch }
+            if entry.isSymlink {
+                guard let target = entry.moveLinkTarget, saved.moveLinkTarget == target else { throw mismatch }
+            } else if !entry.isDirectory {
                 guard let size = entry.size, saved.size == size else { throw mismatch }
             }
         }
@@ -59,6 +63,9 @@ struct PendingMoveCleanup {
     }
 
     func removeSource(using client: SFTPClient, retry: Bool, progress: (String) -> Void) throws {
+        // Also revalidate on retry, even if the user has since navigated elsewhere.
+        try remoteDirectory.checkRoute(using: client)
+        try client.checkCancellation()
         if sourceRemote {
             if try client.attributes(source) != nil {
                 try client.removeTree(source, expected: sourceSnapshot, progress: progress)
@@ -75,43 +82,40 @@ private enum SFTPMoveVerification {
                          checkCancellation: () throws -> Void) throws -> [BrowserFile] {
         try checkCancellation()
         guard depth < 128 else { throw MutyError("Folder nesting exceeds 128 levels.") }
-        guard FileManager.default.fileExists(atPath: source.path) else { return [] }
-        guard source.resolvingSymlinksInPath().path == source.standardizedFileURL.path else { throw MutyError("The move source became a symbolic link.") }
-        let attrs = try source.resourceValues(forKeys: [
-            .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey
-        ])
-        guard attrs.isSymbolicLink == false, attrs.isDirectory == true || attrs.isRegularFile == true else {
-            throw MutyError("The move source changed: " + source.path)
-        }
-        let entry = BrowserFile(name: source.lastPathComponent, path: source.path,
-                                isDirectory: attrs.isDirectory == true, isSymlink: false,
-                                size: attrs.fileSize.map { UInt64($0) }, modified: attrs.contentModificationDate)
+        guard let entry = try inspect(source) else { throw POSIXError(.ENOENT) }
         var entries = [entry]
         if entry.isDirectory {
-            for child in try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
+            for name in try FileManager.default.contentsOfDirectory(atPath: source.path) {
+                let child = source.appendingPathComponent(name, isDirectory: false)
                 entries += try snapshot(child, depth: depth + 1, checkCancellation: checkCancellation)
             }
         }
         return entries
     }
+    private static func inspect(_ url: URL) throws -> BrowserFile? {
+        let parent = url.deletingLastPathComponent()
+        guard parent.resolvingSymlinksInPath().path == parent.standardizedFileURL.path else {
+            throw MutyError("The move parent became a symbolic link.")
+        }
+        guard let a = try SFTPClient.localAttributes(url.path) else { return nil }
+        guard a.isRegular || a.isDirectory || a.isSymlink else { throw MutyError("Unsupported move source: " + url.path) }
+        let target = a.isSymlink ? Data(try FileManager.default.destinationOfSymbolicLink(atPath: url.path).utf8) : nil
+        return BrowserFile(name: url.lastPathComponent, path: url.path, isDirectory: a.isDirectory, isSymlink: a.isSymlink,
+                           size: a.size, modified: a.modified, localIdentity: a.localIdentity, moveLinkTarget: target)
+    }
+
     static func remove(_ expected: [BrowserFile], allowMissing: Bool, checkCancellation: () throws -> Void,
                        progress: (String) -> Void) throws {
         for entry in expected.sorted(by: { $0.path.count > $1.path.count }) {
             try checkCancellation()
-            let source = URL(fileURLWithPath: entry.path)
-            guard source.resolvingSymlinksInPath().path == source.standardizedFileURL.path else { throw MutyError("The move source became a symbolic link.") }
-            let attrs: URLResourceValues
-            do {
-                attrs = try source.resourceValues(forKeys: [
-                    .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey
-                ])
-            } catch let error as NSError where allowMissing && error.domain == NSCocoaErrorDomain &&
-                (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError) {
-                continue
+            guard let current = try inspect(URL(fileURLWithPath: entry.path, isDirectory: entry.isDirectory)) else {
+                if allowMissing { continue }
+                throw POSIXError(.ENOENT)
             }
-            guard attrs.isSymbolicLink == false, (attrs.isDirectory == true) == entry.isDirectory,
-                  entry.isDirectory || (attrs.isRegularFile == true && attrs.fileSize.map { UInt64($0) } == entry.size &&
-                                        attrs.contentModificationDate == entry.modified) else {
+            guard current.localIdentity == entry.localIdentity,
+                  current.isDirectory == entry.isDirectory, current.isSymlink == entry.isSymlink,
+                  entry.isDirectory || (current.size == entry.size && current.modified == entry.modified &&
+                                        current.moveLinkTarget == entry.moveLinkTarget) else {
                 throw MutyError("The move source changed: " + entry.path)
             }
             try checkCancellation()

@@ -62,11 +62,20 @@ enum BrowserFileOperations {
         }
     }
 
-    static func changePermissions(_ file: BrowserFile, permissions: UInt32, route: String?, client: SFTPClient) throws {
-        if let route {
-            try BrowserDirectory.checkRoute(route, expected: (file.path as NSString).deletingLastPathComponent, client: client)
+    static func changeLocalPermissions(_ file: BrowserFile, permissions: UInt32) async throws {
+        try Task.checkCancellation()
+        let fd = open(file.path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let identity = LocalFileIdentity(device: info.st_dev, inode: info.st_ino,
+            birthSeconds: info.st_birthtimespec.tv_sec, birthNanoseconds: info.st_birthtimespec.tv_nsec)
+        guard !file.isSymlink, identity == file.localIdentity else {
+            throw MutyError("The item changed. Refresh the directory.")
         }
-        try client.setPermissions(file.path, permissions)
+        try Task.checkCancellation()
+        guard fchmod(fd, mode_t(permissions)) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     static func trash(_ files: [BrowserFile]) throws {
