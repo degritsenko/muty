@@ -127,7 +127,7 @@ final class BrowserConnectionLifecycle {
         linkLookup.cancel()
         listings.disconnect()
         sudoPasswordInMemory = nil
-        if let sudoPrompt { NSApp.stopModal(withCode: .abort); sudoPrompt.window.orderOut(nil) }
+        if let sudoPrompt { ModalPresentation.stop(sudoPrompt.window, with: .abort) }
         switchingClient?.shutdown()
         stopOperations()
         if let removalClient { finishRemoval(removalClient) }

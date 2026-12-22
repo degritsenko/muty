@@ -2435,6 +2435,7 @@ final class RegressionTests {
         view.highlightStore = store
 
         view.dataReceived(slice: Array("\rERROR tail\n".utf8)[...])
+        view.flushPendingOutput()
         let first = view.getTerminal().getLine(row: 0)!
         assert(first[0].attribute.fg == .ansi256(code: 9))
         assert(first[6].attribute.fg == .defaultColor)
@@ -2442,12 +2443,14 @@ final class RegressionTests {
         // Disabling through the store makes the terminal receive raw output again.
         store.enabled = false
         view.dataReceived(slice: Array("\rERROR\n".utf8)[...])
+        view.flushPendingOutput()
         let second = view.getTerminal().getLine(row: 1)!
         assert(second[0].attribute.fg == .defaultColor)
 
         // Re-enabling resumes highlighting.
         store.enabled = true
         view.dataReceived(slice: Array("\rERROR\n".utf8)[...])
+        view.flushPendingOutput()
         let third = view.getTerminal().getLine(row: 2)!
         assert(third[0].attribute.fg == .ansi256(code: 9))
 
@@ -2456,6 +2459,7 @@ final class RegressionTests {
         view.dataReceived(slice: Array("\u{1B}]0;".utf8)[...])
         store.enabled = true
         view.dataReceived(slice: Array("ERROR\u{07}\rERROR\n".utf8)[...])
+        view.flushPendingOutput()
         let fourth = view.getTerminal().getLine(row: 3)!
         assert(fourth[0].attribute.fg == .ansi256(code: 9))
     }

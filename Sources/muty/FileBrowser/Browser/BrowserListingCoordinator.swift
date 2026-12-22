@@ -33,7 +33,7 @@ final class BrowserListingCoordinator {
         loadingLocal = false
     }
 
-    func navigateLocal(_ path: String, recoveringMissingDirectory: Bool,
+    func navigateLocal(_ path: String, preferredPaths: [String], recoveringMissingDirectory: Bool,
                        completion: @escaping (Result<LocalListing, Error>) -> Void) -> Task<Void, Never>? {
         localListingJob?.cancel()
         let request = UUID()
@@ -48,7 +48,12 @@ final class BrowserListingCoordinator {
             }
             do {
                 let worker = Task.detached(priority: .userInitiated) {
-                    try Self.readDirectory(path, recoveringMissingDirectory: recoveringMissingDirectory, using: { try Self.readLocalDirectory($0) })
+                    var attempted = Set<String>()
+                    for candidate in preferredPaths where attempted.insert(candidate).inserted {
+                        try Task.checkCancellation()
+                        if let directory = try? Self.readLocalDirectory(candidate) { return directory }
+                    }
+                    return try Self.readDirectory(path, recoveringMissingDirectory: recoveringMissingDirectory, using: { try Self.readLocalDirectory($0) })
                 }
                 let directory = try await withTaskCancellationHandler {
                     try await worker.value
@@ -115,9 +120,20 @@ final class BrowserListingCoordinator {
         }
     }
 
-    func refreshWatchedDirectory(_ path: String, canApply: () -> Bool, apply: (LocalListing) -> Void) async -> Bool {
+    func refreshWatchedDirectory(_ path: String, rightPane: Bool, canApply: () -> Bool, apply: (LocalListing) -> Void) async -> Bool {
         let request = localListingRequest
-        let worker = Task.detached(priority: .utility) { try Self.readLocalDirectory(path) }
+        let worker = Task.detached(priority: .utility) { () throws -> LocalListing in
+            // Either pane can inherit /tmp or /private/tmp after swapping. Keep row IDs
+            // in the spelling used by the original listing, even when Foundation shortens it.
+            let resolved = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().path
+            if !rightPane, resolved.utf8.elementsEqual(path.utf8) { return try Self.readLocalDirectory(path) }
+            let local = SFTPClient(localFilesystem: true, arguments: [])
+            if !resolved.utf8.elementsEqual(path.utf8) {
+                guard try local.canonical(path).utf8.elementsEqual(path.utf8) else { throw CancellationError() }
+            }
+            let listing = try local.directoryListing(path)
+            return (path, listing.files, listing.available)
+        }
         let result = await withTaskCancellationHandler {
             await worker.result
         } onCancel: {

@@ -665,7 +665,12 @@ struct SendStringButtonBar: View {
         if button == nil { value.setID = set }
         ButtonBarEditor.present(title: button == nil ? "New Button" : "Edit Button",
                                 name: value.title, button: value) { _, edited in
-            if let edited { try store.save(edited.validated()) }
+            guard let edited else { return }
+            try store.save(edited)
+            if managingSets {
+                managedButtonID = edited.id
+                managerFocus = .button(edited.id)
+            }
         }
     }
 }
@@ -696,14 +701,16 @@ private struct ButtonSetsPanel: NSViewRepresentable {
         panel.contentView = host
         coordinator.panel = panel
         coordinator.host = host
-        DispatchQueue.main.async {
-            defer {
-                coordinator.panel = nil
-                coordinator.host = nil
-                isPresented = false
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated {
+                defer {
+                    coordinator.panel = nil
+                    coordinator.host = nil
+                    isPresented = false
+                }
+                guard isPresented, view.window != nil else { return }
+                panel.run()
             }
-            guard isPresented, view.window != nil else { return }
-            panel.run()
         }
     }
 
@@ -756,6 +763,13 @@ private struct ButtonBarEditor: View {
 
     static func present(title: String, name: String, button: SendStringButton? = nil,
                         submit: @escaping (String, SendStringButton?) throws -> Void) {
+        ModalPresentation.schedule {
+            runEditor(title: title, name: name, button: button, submit: submit)
+        }
+    }
+
+    private static func runEditor(title: String, name: String, button: SendStringButton?,
+                                  submit: @escaping (String, SendStringButton?) throws -> Void) {
         let panel = CancellableModalPanel(title: title, width: 480, height: 360)
         let command = button.map { CommandField.makeEditor($0.string) }
         let editor = Self(name: name, color: button?.color ?? "Default", confirm: button?.confirm == true,

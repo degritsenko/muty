@@ -70,8 +70,32 @@ struct TunnelOnlyPane: View {
     let manager: ActiveTunnelManager
     let server: String
     let manage: () -> Void
+    @ViewState private var selectedTunnelID: UUID?
 
     var body: some View {
+        Group {
+            if manager.entries.isEmpty {
+                VStack(spacing: 12) {
+                    WorkspaceHeading(symbol: "network", title: "No Tunnels Configured")
+                    Text("Connected to \(server) via SSH. Add a forwarding rule to start a tunnel.")
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
+                    Button("Manage Tunnels…", action: manage)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .padding(.top, 4)
+                }
+            } else {
+                tunnelList
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var tunnelList: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Tunnels only", systemImage: "network").font(.headline)
@@ -80,34 +104,35 @@ struct TunnelOnlyPane: View {
             }
             Text("SSH connected to \(server). No remote shell. Closing or disconnecting this tab stops all tunnels.")
                 .font(.caption).foregroundStyle(.secondary)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    ForEach(manager.entries) { entry in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text(entry.rule.name?.isEmpty == false ? entry.rule.name! : entry.rule.kind.title).bold()
-                                Spacer()
-                                Button(entry.active ? "Stop" : "Start / Retry") {
-                                    Task { await manager.change(entry.id, start: !entry.active) }
-                                }.disabled(manager.busy || manager.ended)
-                            }
-                            Text(entry.rule.route(server: server)).font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                            Text(entry.state).font(.caption)
-                                .foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary)
-                                .textSelection(.enabled)
+            List(selection: $selectedTunnelID) {
+                ForEach(manager.entries) { entry in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(entry.rule.name?.isEmpty == false ? entry.rule.name! : entry.rule.kind.title).bold()
+                            Spacer()
+                            Button(entry.active ? "Stop" : "Start / Retry") {
+                                Task { await manager.change(entry.id, start: !entry.active) }
+                            }.disabled(manager.busy || manager.ended)
                         }
-                        Divider()
+                        Text(entry.rule.route(server: server)).font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        Text(entry.state).font(.caption)
+                            .foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary)
+                            .textSelection(.enabled)
                     }
-                    if manager.entries.isEmpty { Text("No forwarding rules. Add a rule in Manage Tunnels.").foregroundStyle(.secondary) }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded { selectedTunnelID = entry.id })
+                    .tag(entry.id)
+                }
             }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
             .scrollBounceBehavior(.basedOnSize, axes: .vertical)
             .persistentScrollIndicators()
             Text("Listening confirms the listener, not destination availability. Local destinations are reached from the SSH server; Remote destinations from this Mac. SOCKS5 must be configured in the client application.")
                 .font(.caption).foregroundStyle(.secondary)
-        }.padding(16).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
+        }
     }
 }
 
@@ -117,6 +142,7 @@ struct ActiveTunnelsView: View {
     let model: AppModel
     let connection: SSHConnection
     private var profile: SessionProfile { connection.profile }
+    @ViewState private var selectedTunnelID: UUID?
     @ViewState private var editing: PortForward?
     @ViewState private var error: String?
     var body: some View {
@@ -132,7 +158,7 @@ struct ActiveTunnelsView: View {
                  : "Tunnel edits are saved to the session and applied immediately. Start and Stop affect this connection.")
                 .font(.caption).foregroundStyle(.secondary)
             Text("Listening confirms the forwarding listener, not availability of the destination service.").font(.caption).foregroundStyle(.secondary)
-            List(manager.entries) { entry in
+            List(manager.entries, selection: $selectedTunnelID) { entry in
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text(entry.rule.name ?? entry.rule.kind.title).bold()
@@ -156,6 +182,7 @@ struct ActiveTunnelsView: View {
                                     do {
                                         try persist(entry.rule, removing: true)
                                         await manager.remove(entry.id)
+                                        if selectedTunnelID == entry.id { selectedTunnelID = nil }
                                     } catch { self.error = error.localizedDescription }
                                 }
                             }
@@ -163,7 +190,11 @@ struct ActiveTunnelsView: View {
                     }
                     Text(entry.rule.route(server: profile.host)).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                     Text(entry.state).font(.caption).foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary).textSelection(.enabled)
-                }.padding(.vertical, 4).disabled(manager.busy || manager.ended)
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded { selectedTunnelID = entry.id })
+                .disabled(manager.busy || manager.ended)
             }
             .settingsList()
             if let error { Text(error).font(.caption).foregroundStyle(.red) }

@@ -17,7 +17,8 @@ final class LibSSHDriver: @unchecked Sendable {
 
     enum Event {
         case ready(cipher: String, mac: String?, kex: String, server: String?, authentication: Authentication)
-        case output([UInt8])
+        case x11Unavailable(String)
+        case output([UInt8], LibSSHDriver)
         case traffic(rx: UInt64, tx: UInt64)
         case roundTrip(Int?)
         case jumpAuthenticated(Bool)
@@ -46,6 +47,17 @@ final class LibSSHDriver: @unchecked Sendable {
     private var input = Data()
     private var size: (Int32, Int32)?
     private var outstanding = 0
+    private var outstandingChunks = 0
+
+    // Return read credit only after SwiftTerm has consumed the batch.
+    func consumedOutput(_ count: Int) {
+        lock.lock()
+        outstanding -= count
+        outstandingChunks -= 1
+        lock.unlock()
+        signal()
+    }
+
 
     // Owner-thread state
     private var session: ssh_session!
@@ -454,11 +466,19 @@ final class LibSSHDriver: @unchecked Sendable {
                 ssh_channel_request_pty_size(channel, "xterm-256color", max(1, cols), max(1, rows))
             }
             if profile.x11Forwarding {
-                let config = try NativeX11()
-                _ = try retry("Request X11 forwarding") {
-                    ssh_channel_request_x11(channel, 0, NativeX11.method, config.token, config.screen)
+                // Local display setup is optional. Transport failures still propagate.
+                let config: NativeX11?
+                do { config = try NativeX11() }
+                catch {
+                    config = nil
+                    emit(.x11Unavailable(error.localizedDescription))
                 }
-                forwards.enableX11(config)
+                if let config {
+                    _ = try retry("Request X11 forwarding") {
+                        ssh_channel_request_x11(channel, 0, NativeX11.method, config.token, config.screen)
+                    }
+                    forwards.enableX11(config)
+                }
             }
             _ = try retry("Request shell") { ssh_channel_request_shell(channel) }
         }
@@ -553,7 +573,7 @@ final class LibSSHDriver: @unchecked Sendable {
         pending.removeAll()
         if resizing == nil { resizing = size; size = nil }
         let bytes = input.prefix(32768)
-        let canRead = outstanding < 512 * 1024
+        let canRead = outstanding < 512 * 1024 && outstandingChunks < 128
         lock.unlock()
 
         var progress = false
@@ -574,12 +594,8 @@ final class LibSSHDriver: @unchecked Sendable {
                     let chunk = try read(shell, stream: stream)
                     guard !chunk.isEmpty else { continue }
                     received = true
-                    lock.lock(); outstanding += chunk.count; lock.unlock()
-                    DispatchQueue.main.async { [self] in
-                        notify(.output(chunk))
-                        lock.lock(); outstanding -= chunk.count; lock.unlock()
-                        signal()
-                    }
+                    lock.lock(); outstanding += chunk.count; outstandingChunks += 1; lock.unlock()
+                    emit(.output(chunk, self))
                 }
                 progress = progress || received
                 if !received && (ssh_channel_is_eof(shell) != 0 || ssh_channel_is_closed(shell) != 0) {

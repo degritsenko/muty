@@ -15,7 +15,7 @@ struct TerminalPane: NSViewRepresentable {
 
         override func layout() {
             super.layout()
-            guard !freezeTerminalSize, let terminal else { return }
+            guard !freezeTerminalSize, let terminal, terminal.frame != bounds else { return }
             terminal.frame = bounds
         }
     }
@@ -23,6 +23,7 @@ struct TerminalPane: NSViewRepresentable {
     final class Coordinator {
         var selected = false
         var requestedVisibility: Bool?
+        var fontSize: Double?
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -31,7 +32,6 @@ struct TerminalPane: NSViewRepresentable {
         let terminal = connection.terminal
         container.terminal = terminal
         container.addSubview(terminal)
-        connection.setFontSize(fontSize)
         DispatchQueue.main.async { connection.start() }
         return container
     }
@@ -41,30 +41,40 @@ struct TerminalPane: NSViewRepresentable {
             // Hidden shells must not receive layout-driven PTY resizes: their prompt
             // redraw would otherwise be reported as unread terminal output.
             container.freezeTerminalSize = !visible || connection.showingSFTP
-            container.needsLayout = true
+            if !container.freezeTerminalSize, connection.terminal.frame != container.bounds {
+                container.needsLayout = true
+            }
         }
         let coordinator = context.coordinator
         if coordinator.requestedVisibility != visible {
             coordinator.requestedVisibility = visible
-            let connection = connection
             let terminal = connection.terminal
-            let shouldShow = visible
-            // AppKit can recalculate key views here. Wait until SwiftUI finishes updating.
-            DispatchQueue.main.async { [weak view, weak terminal, weak coordinator] in
-                guard let view, let terminal, terminal.superview === view,
-                      coordinator?.requestedVisibility == shouldShow else { return }
-                if shouldShow && !connection.showingSFTP { connection.hasDisplayedTerminal = true }
-                terminal.isHidden = !shouldShow
-                if shouldShow { terminal.needsDisplay = true }
+            if visible {
+                // Reveal in this layout pass. AppKit invalidates the exposed view.
+                connection.hasDisplayedTerminal = true
+                if terminal.isHidden { terminal.isHidden = false }
+            } else if terminal.window?.firstResponder === terminal {
+                // Hiding the responder can change focus during a SwiftUI update.
+                DispatchQueue.main.async { [weak view, weak terminal, weak coordinator] in
+                    guard let view, let terminal, terminal.superview === view,
+                          coordinator?.requestedVisibility == false else { return }
+                    terminal.isHidden = true
+                }
+            } else {
+                terminal.isHidden = true
             }
         }
-        connection.setFontSize(fontSize)
+        if coordinator.fontSize != fontSize {
+            coordinator.fontSize = fontSize
+            connection.setFontSize(fontSize)
+        }
         connection.terminal.onTerminalClick = onSelect
         let becameSelected = selected && !context.coordinator.selected
         context.coordinator.selected = selected
         if becameSelected {
-            DispatchQueue.main.async {
-                guard isCurrentSelection(), !connection.showingSFTP,
+            DispatchQueue.main.async { [weak view, weak coordinator] in
+                guard let view, coordinator?.selected == true, connection.terminal.superview === view,
+                      isCurrentSelection(), !connection.showingSFTP,
                       let window = view.window, window.isKeyWindow, window.attachedSheet == nil else { return }
                 if window.firstResponder !== connection.terminal {
                     window.makeFirstResponder(connection.terminal)

@@ -4,6 +4,7 @@ struct SFTPTransfersView: View {
     let queue: SFTPTransferQueue
     let browser: SFTPBrowserModel
     @ViewState private var expanded = false
+    @ViewState private var selectedTransferID: UUID?
 
     private var canDismiss: Bool {
         !browser.busy && !queue.running && !queue.paused && queue.items.allSatisfy(\.isFinished)
@@ -131,7 +132,7 @@ struct SFTPTransfersView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if expanded {
-                        List(queue.items) { item in
+                        List(queue.items, selection: $selectedTransferID) { item in
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Image(systemName: browser.localOnly ? (item.isUpload ? "arrow.right" : "arrow.left") : (item.isUpload ? "arrow.up" : "arrow.down"))
@@ -150,6 +151,8 @@ struct SFTPTransfersView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
+                            .contentShape(Rectangle())
+                            .simultaneousGesture(TapGesture().onEnded { selectedTransferID = item.id })
                         }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
                             .persistentScrollIndicators()
                             .frame(height: 100)

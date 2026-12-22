@@ -11,7 +11,6 @@ struct BrowserPasteOperation {
     let directory: BrowserDirectory
     let remote: Bool
     let localOnly: Bool
-    let confirmMoveConflicts: Bool
     let sink: SFTPProgressSink
     let validateEditors: @MainActor ([String], String) throws -> Void
     let recordMove: @MainActor () -> Void
@@ -55,7 +54,7 @@ struct BrowserPasteOperation {
                 return try SFTPClient.localAttributes(path) != nil
             }
             if clipboard.cut && (localOnly || clipboard.remote == remote) && target == file.path { continue }
-            if confirmMoveConflicts {
+            if localOnly && clipboard.cut {
                 if try self.moveLocalItem(file.path, to: target, client: client, report: report, choices: &moveChoices) {
                     DispatchQueue.main.async { completeMove(file) }
                 }
@@ -71,13 +70,7 @@ struct BrowserPasteOperation {
             }
             if localOnly {
                 try SFTPTransferAdapter.validateLocalCopy(file.path, to: target, directory: file.isDirectory)
-                if clipboard.cut {
-                    guard renamex_np(file.path, target, UInt32(RENAME_EXCL)) == 0 else {
-                        if errno == EXDEV { throw MutyError("Move across volumes is not supported. Copy the items first, then move the originals to Trash.") }
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                    }
-                }
-                else { try client.upload(URL(fileURLWithPath: file.path), to: target, replace: false, progress: report) }
+                try client.upload(URL(fileURLWithPath: file.path), to: target, replace: false, progress: report)
             } else if clipboard.remote && remote && clipboard.cut {
                 try clipboard.sourceDirectory.checkRoute(using: client)
                 try directory.checkRoute(using: client)
@@ -180,14 +173,14 @@ struct BrowserPasteOperation {
         guard let sourceID = try MoveIdentity.read(source) else { throw POSIXError(.ENOENT) }
         let directory = sourceID.type == S_IFDIR
         if source == destination { return false }
-        try SFTPTransferAdapter.validateLocalCopy(source, to: destination, directory: directory)
+        if directory { try SFTPTransferAdapter.validateLocalCopy(source, to: destination, directory: true) }
         report(source, 0, nil)
         var target = destination
         var replacementID: MoveIdentity?
         if let targetID = try MoveIdentity.read(destination) {
             let sameVolume = sourceID.device == targetID.device
             let canMerge = sameVolume && directory && targetID.type == S_IFDIR
-            let canReplace = sameVolume && sourceID.type == S_IFREG && targetID.type == S_IFREG
+            let canReplace = sameVolume && sourceID != targetID && sourceID.type == S_IFREG && targetID.type == S_IFREG
             let kind: MoveConflictKind = canMerge ? .folders : canReplace ? .files : .other
             let choice: MoveConflictChoice
             if let remembered = choices[kind] {
@@ -225,6 +218,7 @@ struct BrowserPasteOperation {
                 }
             }
         }
+        if !directory { try SFTPTransferAdapter.validateLocalCopy(source, to: target, directory: false) }
         let finalTarget = target
         let expectedTarget = replacementID
         let replacing = expectedTarget != nil

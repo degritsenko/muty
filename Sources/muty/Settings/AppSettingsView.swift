@@ -597,8 +597,8 @@ private struct KeyLibraryView: View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             HStack {
                 SettingsPageTitle("SSH Keys"); Spacer()
-                Button("Link Key File…") { add(copy: false) }.help("Use the existing file at its current location.")
-                Button("Import Key Copy…") { add(copy: true) }.help("Copy the key into muty’s private storage.")
+                Button("Link Key File…") { ModalPresentation.schedule { add(copy: false) } }.help("Use the existing file at its current location.")
+                Button("Import Key Copy…") { ModalPresentation.schedule { add(copy: true) } }.help("Copy the key into muty’s private storage.")
             }.disabled(library.busy)
             if library.busy {
                 HStack {
@@ -762,11 +762,11 @@ private struct KeyLibraryView: View {
         passphraseAction(key).disabled(library.busy)
         if let info = details[key.id] {
             Button(info.protected ? "Change Passphrase…" : "Set Passphrase…") {
-                editProtection(key, info: info, remove: false)
+                ModalPresentation.schedule { editProtection(key, info: info, remove: false) }
             }.disabled(library.busy)
             if info.protected {
                 Button("Remove Passphrase…", role: .destructive) {
-                    editProtection(key, info: info, remove: true)
+                    ModalPresentation.schedule { editProtection(key, info: info, remove: true) }
                 }.disabled(library.busy)
             }
         }
@@ -836,7 +836,8 @@ private struct KeyLibraryView: View {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
         panel.animationBehavior = .none
-        guard panel.runModal() == .OK, let file = panel.url else { return }
+        let response = ModalPresentation.restoringFocus { panel.runModal() }
+        guard response == .OK, let file = panel.url else { return }
         importJob = Task {
             do {
                 selected = try await library.addAsync(file: file, copy: copy).id

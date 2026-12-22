@@ -9,6 +9,10 @@ final class BrowserPaneState {
     private(set) var files: [BrowserFile] = []
     private(set) var filesRevision: UInt64 = 0
     @ObservationIgnored private(set) var resolvedLinksRevision: UInt64?
+    var sortOrder = [KeyPathComparator(\BrowserFile.name)]
+    var filterVisible = false
+    var nameFilter = ""
+    var blocksPaneCommands = false
     var selection = Set<String>()
     var availableBytes: UInt64?
 

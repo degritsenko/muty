@@ -3,6 +3,16 @@ import Darwin
 
 enum LocalTextDocument {
     static func read(_ path: String) throws -> RemoteTextSnapshot {
+        let (bytes, attributes) = try read(path, preview: false)
+        return try RemoteTextSnapshot(bytes: bytes, attributes: attributes)
+    }
+
+    static func preview(_ path: String) throws -> TextPreviewContent {
+        let (bytes, attributes) = try read(path, preview: true)
+        return try TextPreviewContent(bytes: bytes, attributes: attributes)
+    }
+
+    private static func read(_ path: String, preview: Bool) throws -> (Data, SFTPAttributes) {
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -10,9 +20,11 @@ enum LocalTextDocument {
         var info = stat()
         guard fstat(fd, &info) == 0 else { throw POSIXError(.EIO) }
         guard info.st_mode & S_IFMT == S_IFREG else { throw TextDocumentReadError.nonRegularFile }
-        guard info.st_size <= Int64(RemoteTextSnapshot.maximumBytes) else { throw MutyError("The editor supports files up to 1 MiB.") }
-        let bytes = try handle.read(upToCount: Int(RemoteTextSnapshot.maximumBytes) + 1) ?? Data()
-        return try RemoteTextSnapshot(bytes: bytes, attributes: SFTPAttributes(size: UInt64(bytes.count), permissions: UInt32(info.st_mode), owner: info.st_uid, group: info.st_gid, modified: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)))
+        let limit = preview ? TextPreviewContent.limit : Int(RemoteTextSnapshot.maximumBytes)
+        guard preview || info.st_size <= limit else { throw MutyError("The editor supports files up to 1 MiB.") }
+        let bytes = try handle.read(upToCount: preview ? limit : limit + 1) ?? Data()
+        let attributes = SFTPAttributes(size: preview ? UInt64(info.st_size) : UInt64(bytes.count), permissions: UInt32(info.st_mode), owner: info.st_uid, group: info.st_gid, modified: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9))
+        return (bytes, attributes)
     }
 
     static func save(_ path: String, bytes: Data, expected: RemoteTextSnapshot) throws -> RemoteTextSnapshot {

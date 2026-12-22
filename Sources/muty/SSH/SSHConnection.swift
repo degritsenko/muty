@@ -54,6 +54,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     var transportReady: Bool { connectedAt != nil && nativeDriver != nil }
     private(set) var connectedAt: ContinuousClock.Instant?
     private(set) var status = "Not Started"
+    private(set) var x11Warning: String?
     private(set) var negotiatedCipher: String?
     private(set) var running = false
     private(set) var error: String?
@@ -215,9 +216,13 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
 
     private func startNative(_ node: SessionProfile, jump: SessionProfile?) throws {
         let generation = authenticationGeneration
+        x11Warning = nil
         let driver = try LibSSHDriver(profile: node, hosts: knownHostsFile, ask: nativePrompt(node, jump: false), notify: { [weak self] event in
             guard let self, self.nativeDriver != nil else { return }
             switch event {
+            case .x11Unavailable(let reason):
+                guard !self.stopping, self.authenticationGeneration == generation else { return }
+                self.x11Warning = reason
             case .jumpAuthenticated(let usedPassword):
                 guard !self.stopping, self.authenticationGeneration == generation else { return }
                 if usedPassword, let action = self.pendingJumpPassword {
@@ -240,8 +245,8 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
                 self.status = "Connected"
                 self.commitAuthenticatedPasswords(nativePassword: authentication.usedPassword)
                 self.canOpenSFTP = node.sftpEnabled && !node.tunnelOnly
-            case .output(let bytes):
-                self.terminal.dataReceived(slice: bytes[...])
+            case .output(let bytes, let driver):
+                self.terminal.receiveOutput(bytes[...], driver: driver)
             case .roundTrip(let milliseconds):
                 self.sshRTTMilliseconds = milliseconds
             case .traffic(let rx, let tx):
@@ -271,17 +276,18 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         if profile.connectionType == .files {
             if fileBrowser == nil {
                 let stateID = temporary ? profile.id : transferQueueID
-                let queue = app.transferQueue(for: transferQueueID, profileID: stateID, endpoint: "Local Files", jump: nil)
-                func initialPath(_ path: String?, side: String) -> String? {
-                    guard UserDefaults.standard.string(forKey: "sftp-" + side + "-" + stateID.uuidString) == nil,
-                          let path else { return nil }
+                // Keep pane paths and running transfers tab-local, but recover by saved profile.
+                let queue = app.transferQueue(for: transferQueueID, profileID: temporary ? nil : profile.id,
+                                              endpoint: "Local Files", jump: nil)
+                func initialPath(_ path: String?) -> String? {
+                    guard let path else { return nil }
                     let expanded = (path.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
                     var directory: ObjCBool = false
                     return expanded.hasPrefix("/") && FileManager.default.fileExists(atPath: expanded, isDirectory: &directory)
                         && directory.boolValue ? expanded : nil
                 }
-                queue.localPath = queue.localPath ?? initialPath(profile.filesLeftPath, side: "local")
-                queue.remotePath = queue.remotePath ?? initialPath(profile.filesRightPath, side: "remote")
+                queue.localPath = queue.localPath ?? initialPath(profile.filesLeftPath)
+                queue.remotePath = queue.remotePath ?? initialPath(profile.filesRightPath)
                 if let initialDirectories {
                     queue.localPath = initialDirectories.left
                     if !initialDirectories.right.isEmpty { queue.remotePath = initialDirectories.right }
@@ -317,7 +323,6 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         guard canOpenSFTP, running, transportReady else { return nil }
         let stateID = transferQueueID
         let queue = app.transferQueue(for: stateID, profileID: temporary ? nil : profile.id, endpoint: profile.endpoint, jump: connectedJumpProfile)
-        queue.localPath = FileManager.default.homeDirectoryForCurrentUser.path
         queue.remotePath = "."
         let sudoReadyMarker = "MUTY_SFTP_READY_" + UUID().uuidString
         func sudoScript(pty: Bool) -> String {
@@ -329,7 +334,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
                                       sudoPTYArguments: profile.user == "root" ? nil : [sudoScript(pty: true)],
                                       sudoReadyMarker: sudoReadyMarker, loginIsRoot: profile.user == "root",
                                       client: SFTPClient(arguments: [], driver: nativeDriver), app: app, sessionID: profile.id,
-                                      transferQueue: queue, endpoint: profile.endpoint,
+                                      transferQueue: queue, endpoint: profile.endpoint, sftpLocalPath: profile.sftpLocalPath,
                                       jumpEndpoint: connectedJumpProfile?.endpoint, temporary: temporary)
     }
 
@@ -435,6 +440,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     }
 
     func disconnect(preservingLocalBrowser: Bool = false) {
+        terminal.flushPendingOutput()
         if profile.connectionType != .ssh, !preservingLocalBrowser, let browser = fileBrowser {
             browser.disconnect(preserveCleanupPassword: true)
             fileBrowser = nil
@@ -663,6 +669,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     }
 
     private func didTerminate(exitCode: Int32?) {
+        terminal.flushPendingOutput()
         if disconnectCleanupPending {
             childPID = 0
             return
@@ -859,7 +866,19 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
         updateAlternateScroller()
     }
 
-    private var highlightTransformer = OutputHighlightTransformer()
+    private lazy var outputPipeline: TerminalOutputPipeline = {
+        let pipeline = TerminalOutputPipeline()
+        pipeline.deliver = { [weak self] visible, segments in
+            guard let self else { return }
+            if visible { onVisibleOutput?() }
+            OutputHighlightApplier.feed(segments,
+                currentForeground: { self.getTerminal().currentAttribute.fg },
+                feed: { self.feedOutput($0[...]) })
+        }
+        return pipeline
+    }()
+
+    func flushPendingOutput() { outputPipeline.flush() }
     /// Overridable in tests; the app always uses the shared store.
     var highlightStore: OutputHighlightStore?
     private var normalSelectionColors: (background: NSColor, foreground: NSColor)?
@@ -879,33 +898,90 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
     }
 
     var onTerminalClick: (() -> Void)?
+    private var characterDragPress: NSEvent?
+    private var characterDragColumn: Int?
+
+    private func selectsLocally(_ event: NSEvent) -> Bool {
+        let terminal = getTerminal()
+        return !allowMouseReporting || terminal.mouseMode == .off ||
+            (event.modifierFlags.contains(.shift) && !terminal.mouseShiftCapture)
+    }
+
+    // Keep interior spaces intact, but exclude padding at the edges of a drag.
+    private func textColumns(in row: Int, from first: Int, through last: Int) -> Range<Int>? {
+        let terminal = getTerminal()
+        guard let line = terminal.bufferLine(atRow: row) else { return nil }
+        let limit = min(line.count, terminal.cols)
+        var lower = min(first, limit)
+        var upper = min(last + 1, limit)
+        if lower > 0, line[lower - 1].width == 2 { lower -= 1 }
+        func isBlank(_ col: Int) -> Bool {
+            let character = terminal.getCharacter(for: line[col])
+            return character == "\0" || character.isWhitespace
+        }
+        while upper > lower && isBlank(upper - 1) { upper -= 1 }
+        while lower < upper && isBlank(lower) { lower += 1 }
+        if upper > lower, line[upper - 1].width == 2 { upper = min(upper + 1, limit) }
+        return lower..<upper
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let press = characterDragPress, selectsLocally(event) else {
+            super.mouseDragged(with: event)
+            return
+        }
+        // Use SwiftTerm's own hit testing, including scrollback and display scaling.
+        if characterDragColumn == nil {
+            super.mouseDragged(with: press)
+            characterDragColumn = selection.start.col
+        }
+        super.mouseDragged(with: event)
+        guard let column = characterDragColumn, selection.active, selection.selectionMode == .character else { return }
+        let anchor = Position(col: column, row: selection.start.row)
+        let hit = selection.end
+        // The higher endpoint is exclusive. When dragging backwards that is
+        // the pressed cell, even after crossing the anchor several times.
+        let backwards = Position.compare(hit, anchor) == .before
+        var lower = backwards ? hit : anchor
+        var upper = backwards ? anchor : hit
+        let singleRow = lower.row == upper.row
+        guard let columns = textColumns(in: upper.row, from: singleRow ? lower.col : 0, through: upper.col) else { return }
+        if singleRow { lower.col = columns.lowerBound }
+        upper.col = columns.upperBound
+        // SwiftTerm paints one extra cell for a forward range ending at the last column.
+        let reverse = backwards || (singleRow && upper.col == getTerminal().cols - 1)
+        let start = reverse ? upper : lower
+        if selection.start != start { selection.setSoftStart(bufferPosition: start) }
+        selection.dragExtend(bufferPosition: reverse ? lower : upper)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        characterDragPress = nil
+        characterDragColumn = nil
+        super.mouseUp(with: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
         setSearchSelectionHighlight(false)
         onTerminalClick?()
+        characterDragColumn = nil
+        let extending = event.modifierFlags.contains(.shift) && selection.active
+        characterDragPress = event.clickCount == 1 && !extending && selectsLocally(event) ? event : nil
         super.mouseDown(with: event)
         // SwiftTerm selects runs of unused cells on double-click and whole rows on triple-click.
         guard event.clickCount >= 2 else { return }
         let terminal = getTerminal()
-        let shiftBypassesMouse = event.modifierFlags.contains(.shift) && !terminal.mouseShiftCapture
-        guard !allowMouseReporting || terminal.mouseMode == .off || shiftBypassesMouse,
-              let selection, selection.active else { return }
+        guard selectsLocally(event), let selection, selection.active else { return }
         if selection.selectionMode == .row {
             let start = selection.start
-            guard let line = terminal.bufferLine(atRow: start.row) else { return }
-            for col in (0..<min(line.count, terminal.cols)).reversed() {
-                let cell = line[col]
-                let character = terminal.getCharacter(for: cell)
-                guard cell.width > 0, character != "\0", !character.isWhitespace else { continue }
-                let end = Position(col: col + Int(cell.width), row: start.row)
-                // SwiftTerm includes the last column for forward selections ending there.
-                if end.col == terminal.cols - 1 {
-                    selection.setSelection(start: end, end: start)
-                } else {
-                    selection.setSelection(start: start, end: end)
-                }
-                return
+            guard let columns = textColumns(in: start.row, from: 0, through: terminal.cols - 1),
+                  !columns.isEmpty else { selectNone(); return }
+            let end = Position(col: columns.upperBound, row: start.row)
+            if end.col == terminal.cols - 1 {
+                selection.setSelection(start: end, end: start)
+            } else {
+                selection.setSelection(start: start, end: end)
             }
-            selectNone()
         } else if let text = getSelection(), text.allSatisfy({ $0.isWhitespace || $0 == "\0" }) {
             selectNone()
         }
@@ -950,26 +1026,22 @@ final class ReconnectTerminalView: LocalProcessTerminalView {
     }
     var onOutput: ((Data) -> Void)?
     var onVisibleOutput: (() -> Void)?
+    var tracksUnreadOutput: (() -> Bool)?
+    func markOutputRead() { outputPipeline.readGeneration &+= 1 }
+
     override func dataReceived(slice: ArraySlice<UInt8>) {
+        receiveOutput(slice, driver: nil)
+    }
+
+    func receiveOutput(_ slice: ArraySlice<UInt8>, driver: LibSSHDriver?) {
         guard !slice.isEmpty else { return }
         onOutput?(Data(slice))
         // SwiftTerm delivers process output on LocalProcess's dispatch queue, which defaults to
         // the main queue; the highlight store is main-actor isolated.
         MainActor.assumeIsolated {
             let store = highlightStore ?? OutputHighlightStore.shared
-            guard store.enabled, !store.ruleSet.isEmpty else {
-                // Keep the parser state in sync while disabled, so enabling in the middle of
-                // an escape sequence cannot inject SGR bytes into it.
-                highlightTransformer.consume(slice)
-                if highlightTransformer.containsVisibleText { onVisibleOutput?() }
-                feedOutput(slice)
-                return
-            }
-            let segments = highlightTransformer.process(slice, ruleSet: store.ruleSet)
-            if highlightTransformer.containsVisibleText { onVisibleOutput?() }
-            OutputHighlightApplier.feed(segments,
-                currentForeground: { self.getTerminal().currentAttribute.fg },
-                feed: { self.feedOutput($0[...]) })
+            outputPipeline.submit(slice, rules: store.enabled && !store.ruleSet.isEmpty ? store.ruleSet : nil,
+                                  trackUnread: tracksUnreadOutput?() ?? true, driver: driver)
         }
     }
     var reconnectOnReturn: (() -> Bool)?

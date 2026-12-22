@@ -122,7 +122,11 @@ struct ConnectionStatusBar: View {
                 }
                 if connection.transportReady, connection.profile.sshEnabled,
                    !connection.profile.tunnelOnly, connection.profile.x11Forwarding {
-                    Text("X11").fixedSize()
+                    if let warning = connection.x11Warning {
+                        Text("X11 off").foregroundStyle(.orange).fixedSize().help(warning)
+                    } else {
+                        Text("X11").fixedSize()
+                    }
                 }
             }
             Spacer(minLength: 4)

@@ -528,24 +528,100 @@ enum OutputHighlightColorStyle {
     }
 }
 
+// Parser state belongs to the serial queue. Only the completed batches cross threads.
+final class TerminalOutputPipeline: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "muty.terminal.output", qos: .userInitiated)
+    private var transformer = OutputHighlightTransformer()
+    private let lock = NSLock()
+    private struct Batch {
+        let size: Int
+        let unreadGeneration: UInt64?
+        let segments: [OutputHighlightSegment]
+        let driver: LibSSHDriver?
+    }
+    private var completed: [Batch] = []
+    @MainActor var readGeneration: UInt64 = 0
+    @MainActor private var pendingBytes = 0
+    @MainActor private var pendingChunks = 0
+    @MainActor var deliver: ((Bool, [OutputHighlightSegment]) -> Void)?
+
+    @MainActor func submit(_ bytes: ArraySlice<UInt8>, rules: OutputHighlightRuleSet?,
+                           trackUnread: Bool, driver: LibSSHDriver?) {
+        let generation = trackUnread ? readGeneration : nil
+        // SwiftTerm owns the local PTY read loop. Under load keep parsing escapes
+        // and forwarding every byte, but skip costly matching until it catches up.
+        let overloaded = driver == nil && (pendingBytes >= 512 * 1024 || pendingChunks >= 128)
+        pendingBytes += bytes.count
+        pendingChunks += 1
+        queue.async { [weak self] in
+            guard let self else { return }
+            let segments: [OutputHighlightSegment]
+            if let rules, !overloaded {
+                segments = transformer.process(bytes, ruleSet: rules)
+            } else {
+                // Preserve escape state across highlight toggles.
+                transformer.consume(bytes)
+                segments = [.raw(Array(bytes))]
+            }
+            let schedule = lock.withLock {
+                self.completed.append(Batch(size: bytes.count,
+                                            unreadGeneration: self.transformer.containsVisibleText ? generation : nil,
+                                            segments: segments, driver: driver))
+                return self.completed.count == 1
+            }
+            if schedule { DispatchQueue.main.async { [weak self] in self?.drain() } }
+        }
+    }
+
+    @MainActor func flush() {
+        guard pendingChunks > 0 else { return }
+        queue.sync {}
+        drain()
+    }
+
+    @MainActor private func drain() {
+        let batches = lock.withLock {
+            defer { completed = [] }
+            return completed
+        }
+        for batch in batches {
+            pendingBytes -= batch.size
+            pendingChunks -= 1
+            deliver?(batch.unreadGeneration == readGeneration, batch.segments)
+            batch.driver?.consumedOutput(batch.size)
+        }
+    }
+}
+
 enum OutputHighlightApplier {
-    /// Feeds transformed output through a terminal view so SwiftTerm's own feed pipeline
-    /// (display scheduling, search invalidation, selection handling) runs exactly once per
-    /// emitted segment. Only the foreground colour of highlighted runs changes; the previous
-    /// colour is restored before the next raw bytes.
     static func feed(_ segments: [OutputHighlightSegment],
                      currentForeground: () -> Attribute.Color,
                      feed: ([UInt8]) -> Void) {
+        var buffer: [UInt8] = []
+        var restore: [UInt8]?
         for segment in segments {
             switch segment {
             case .raw(let bytes):
-                feed(bytes)
+                // The first run may complete an escape from the preceding chunk.
+                // Let SwiftTerm apply colour changes before sampling its foreground.
+                if restore == nil || bytes.contains(0x1B) || bytes.contains(0x9B) {
+                    if !buffer.isEmpty {
+                        feed(buffer)
+                        buffer.removeAll(keepingCapacity: true)
+                    }
+                    feed(bytes)
+                    restore = nil
+                } else {
+                    buffer.append(contentsOf: bytes)
+                }
             case .highlighted(let bytes, let color):
-                var wrapped = Array(OutputHighlightColorStyle.sgr(for: color).utf8)
-                wrapped.append(contentsOf: bytes)
-                wrapped.append(contentsOf: OutputHighlightColorStyle.restoring(currentForeground()).utf8)
-                feed(wrapped)
+                let suffix = restore ?? Array(OutputHighlightColorStyle.restoring(currentForeground()).utf8)
+                restore = suffix
+                buffer.append(contentsOf: OutputHighlightColorStyle.sgr(for: color).utf8)
+                buffer.append(contentsOf: bytes)
+                buffer.append(contentsOf: suffix)
             }
         }
+        if !buffer.isEmpty { feed(buffer) }
     }
 }

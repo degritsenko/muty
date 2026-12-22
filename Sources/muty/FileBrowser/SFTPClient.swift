@@ -775,7 +775,8 @@ final class SFTPClient: @unchecked Sendable {
             try validateDirectoryAncestors(batch[0])
             if let expected {
                 for path in batch {
-                    guard let original = expected[path], let current = try attributes(path),
+                    guard let original = expected[path], original.path.utf8.elementsEqual(path.utf8),
+                          let current = try attributes(path),
                           try matchesMoveSource(original, current) else {
                         throw MutyError("The move source changed: " + path)
                     }
@@ -819,14 +820,15 @@ final class SFTPClient: @unchecked Sendable {
                 }
             }
             if let expected {
-                guard let original = expected[path], try matchesMoveSource(original, attrs) else {
+                guard let original = expected[path], original.path.utf8.elementsEqual(path.utf8),
+                      try matchesMoveSource(original, attrs) else {
                     throw MutyError("The move source changed: " + path)
                 }
             }
             if attrs.isDirectory && !attrs.isSymlink {
                 guard try canonical(path) == path else { throw MutyError("Directory changed or became a symbolic link") }
                 let entries = try list(path)
-                if let expected, entries.contains(where: { expected[$0.path] == nil }) {
+                if let expected, entries.contains(where: { expected[$0.path]?.path.utf8.elementsEqual($0.path.utf8) != true }) {
                     throw MutyError("New files appeared in the move source: " + path)
                 }
                 for entry in entries where entry.isDirectory && !entry.isSymlink {
@@ -1333,7 +1335,7 @@ final class SFTPClient: @unchecked Sendable {
             writeClosed = true
         }
     }
-    func download(_ remote: String, to local: URL, replace: Bool, fileCopied: (() -> Void)? = nil, progress: (String, UInt64, UInt64?) -> Void) throws {
+    func download(_ remote: String, to local: URL, replace: Bool, beforeCommit: (() throws -> Void)? = nil, fileCopied: (() -> Void)? = nil, progress: (String, UInt64, UInt64?) -> Void) throws {
         guard let attrs = try attributes(remote) else { throw MutyError("File is missing: " + remote) }
         let existing = try Self.localAttributes(local.path)
         let exists = existing != nil
@@ -1353,6 +1355,7 @@ final class SFTPClient: @unchecked Sendable {
             fileCopied?()
         }
         try checkCancellation()
+        if replace && exists { try beforeCommit?() }
         // renamex_np with RENAME_EXCL prevents a race from overwriting a new file.
         let result = replace && exists ? Darwin.rename(temporary.path, local.path) : renamex_np(temporary.path, local.path, UInt32(RENAME_EXCL))
         guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -1510,7 +1513,20 @@ final class SFTPClient: @unchecked Sendable {
             throw error
         }
     }
-    private func downloadBlocks(_ handle: Data, to file: FileHandle, size: UInt64,
+    func readTextPreview(_ path: String) throws -> TextPreviewContent {
+        let (handle, attributes) = try openReadFile(path)
+        defer { if initiated { try? close(handle) } }
+        guard let size = attributes.size else { throw MutyError("Remote file size unavailable.") }
+        let count = min(size, UInt64(TextPreviewContent.limit))
+        var bytes = Data(count: Int(count))
+        try downloadBlocks(handle, size: count, write: { offset, data in
+            let start = Int(offset)
+            bytes.replaceSubrange(start..<(start + data.count), with: data)
+        }, progress: { _ in })
+        return try TextPreviewContent(bytes: bytes, attributes: attributes)
+    }
+
+    private func downloadBlocks(_ handle: Data, size: UInt64, write: (UInt64, Data) throws -> Void,
                                 progress: (UInt64) -> Void) throws {
         var nextOffset: UInt64 = 0
         var received: UInt64 = 0
@@ -1533,8 +1549,7 @@ final class SFTPClient: @unchecked Sendable {
                 let (offset, length) = ranges[index]
                 let data = try reply.string()
                 guard !data.isEmpty, data.count <= Int(length) else { throw MutyError("Invalid SFTP file data.") }
-                try file.seek(toOffset: offset)
-                try file.write(contentsOf: data)
+                try write(offset, data)
                 received += UInt64(data.count)
                 if data.count < Int(length) {
                     shortReads.append((offset + UInt64(data.count), length - UInt32(data.count)))
@@ -1558,7 +1573,10 @@ final class SFTPClient: @unchecked Sendable {
         var offset: UInt64 = 0
         progress((remote as NSString).lastPathComponent, 0, size)
         if let expectedSize {
-            try downloadBlocks(remoteHandle, to: file, size: expectedSize) { bytes in
+            try downloadBlocks(remoteHandle, size: expectedSize, write: { offset, data in
+                try file.seek(toOffset: offset)
+                try file.write(contentsOf: data)
+            }) { bytes in
                 offset = bytes
                 progress((remote as NSString).lastPathComponent, bytes, expectedSize)
             }

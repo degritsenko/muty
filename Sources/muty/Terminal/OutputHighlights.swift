@@ -240,6 +240,7 @@ final class OutputHighlightStore {
 
 struct OutputHighlightSettings: View {
     @Bindable private var store = OutputHighlightStore.shared
+    @ViewState private var selectedRuleID: UUID?
     @ViewState private var editing: OutputHighlightRule?
     @ViewState private var deleting: OutputHighlightRule?
     @ViewState private var restoringDefaults = false
@@ -251,7 +252,7 @@ struct OutputHighlightSettings: View {
                            hint: "Highlighting applies to new terminal output.")
                 .settingsGroup()
                 .help("Matches are case-insensitive. Only foreground color changes; copied text and logs are unchanged.")
-            List {
+            List(selection: $selectedRuleID) {
                 ForEach($store.rules) { $rule in
                     HStack {
                         Toggle("Enabled", isOn: $rule.enabled).labelsHidden().help("Enable rule")
@@ -268,6 +269,8 @@ struct OutputHighlightSettings: View {
                             Button("Delete…", role: .destructive) { deleting = rule }
                         } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize().help("Rule actions")
                     }
+                    .contentShape(Rectangle())
+                    .tag(rule.id)
                 }
             }
             .settingsList()

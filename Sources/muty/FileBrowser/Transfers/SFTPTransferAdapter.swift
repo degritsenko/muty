@@ -6,8 +6,8 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
   private let client: SFTPClient
   var mergesDirectories: Bool { !localOnly }
   private let localOnly: Bool
-  private let validateDestination: ((String) throws -> Void)?
-  init(client: SFTPClient, localOnly: Bool = false, validateDestination: ((String) throws -> Void)? = nil) {
+  private let validateDestination: ((String, Bool) throws -> Void)?
+  init(client: SFTPClient, localOnly: Bool = false, validateDestination: ((String, Bool) throws -> Void)? = nil) {
     self.client = client; self.localOnly = localOnly; self.validateDestination = validateDestination
   }
   // APFS firmlinks can give one inode several paths without symlinks.
@@ -181,7 +181,12 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
     progress: @escaping @MainActor (SFTPProgress) -> Void
   ) async throws {
     let validateDestination = validateDestination
-    try validateDestination?(target)
+    let remoteTarget = !localOnly && transfer.isUpload
+    let checkReplacement = localOnly || (replace && !transfer.isDirectory)
+    if checkReplacement { try validateDestination?(target, remoteTarget) }
+    let beforeCommit = {
+      if replace { try DispatchQueue.main.sync { try validateDestination?(target, remoteTarget) } }
+    }
     let localOnly = localOnly
     let sink = SFTPProgressSink(publish: progress)
     let report: (String, UInt64, UInt64?) -> Void = { sink.update(name: $0, bytes: $1, total: $2) }
@@ -218,9 +223,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
         let copyingFolder = transfer.atomicDirectory == true
         var filesCopied = 0
         if copyingFolder { sink.update(name: transfer.source, bytes: 0, total: nil, filesCopied: 0) }
-        try client.upload(URL(fileURLWithPath: transfer.source), to: target, replace: replace, beforeCommit: {
-          if replace { try DispatchQueue.main.sync { try validateDestination?(target) } }
-        }, localFileCopied: { path, bytes in
+        try client.upload(URL(fileURLWithPath: transfer.source), to: target, replace: replace, beforeCommit: beforeCommit, localFileCopied: { path, bytes in
           guard copyingFolder else { return }
           filesCopied += 1
           sink.update(name: path, bytes: bytes, total: nil, filesCopied: filesCopied, force: true)
@@ -232,10 +235,10 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
       switch transfer.kind {
       case .upload:
         try client.upload(
-          URL(fileURLWithPath: transfer.source), to: target, replace: replace, progress: report)
+          URL(fileURLWithPath: transfer.source), to: target, replace: replace, beforeCommit: beforeCommit, progress: report)
       case .download:
         try client.download(
-          transfer.source, to: URL(fileURLWithPath: target), replace: replace, progress: report)
+          transfer.source, to: URL(fileURLWithPath: target), replace: replace, beforeCommit: beforeCommit, progress: report)
       case .uploadDirectory:
         if let attributes = try client.attributes(target) {
           guard attributes.isDirectory, !attributes.isSymlink else {

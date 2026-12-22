@@ -472,7 +472,7 @@ struct ContentView: View {
     private var terminalContent: some View {
             VStack(spacing: 0) {
                 if model.tabs.isEmpty {
-                    Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    EmptyWorkspace(model: model)
                 } else {
                     TerminalWorkspace(model: model) { connection in
                         SessionPane(connection: connection, model: model, fontSize: fontSize,
@@ -482,42 +482,23 @@ struct ContentView: View {
                     }
 
                 }
-                if showButtonBar {
-                    if let connection = model.selectedConnection {
-                        SessionButtonBar(connection: connection, model: model)
-                    } else {
-                        Divider()
-                        SendStringButtonBar(model: model)
-                    }
+                if showButtonBar, let connection = model.selectedConnection {
+                    SessionButtonBar(connection: connection, model: model)
                 }
             }
-
     }
 
-    private var connectionToolbar: some View {
-        HStack(spacing: 14) {
-            if let connection = model.selectedConnection {
-                if connection.profile.connectionType != .files {
-                    ConnectionToolbarButtons(connection: connection) { model.reconnect(connection) }
-                }
-            } else {
-                Button {} label: {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .frame(width: 28, height: 28)
-                }.disabled(true).help("Reconnect / Restart Shell")
-                Button {} label: {
-                    Image(systemName: "xmark").frame(width: 28, height: 28)
-                }.disabled(true).help("Disconnect / Stop Shell")
+    @ViewBuilder private var connectionToolbar: some View {
+        if let connection = model.selectedConnection, connection.profile.connectionType != .files {
+            HStack(spacing: 14) {
+                ConnectionToolbarButtons(connection: connection) { model.reconnect(connection) }
             }
+            .buttonStyle(.plain)
+            .font(.system(size: 17, weight: .medium))
+            .padding(.leading, 8)
+            .fixedSize()
         }
-        .buttonStyle(.plain)
-        .font(.system(size: 17, weight: .medium))
-        .padding(.leading, 8)
-        .fixedSize()
     }
-
-
-
 }
 
 private struct TemporaryTabEditorSheet: ViewModifier {
@@ -778,7 +759,7 @@ private struct SessionPane: View {
             }
             if connection.profile.connectionType == .files {
                 if let browser = connection.fileBrowser {
-                    SFTPBrowserView(browser: browser, endpoint: "Files", visible: selected)
+                    SFTPBrowserView(browser: browser, endpoint: "Files", visible: selected, watchDirectories: paneVisible)
                 }
             } else {
             TerminalPane(connection: connection, fontSize: fontSize,
@@ -1080,6 +1061,57 @@ func sessionColor(_ name: String?) -> Color {
     }
 }
 
+struct WorkspaceHeading: View {
+    let symbol: String
+    let title: String
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 36))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: 20, weight: .semibold))
+                .multilineTextAlignment(.center)
+        }
+    }
+}
+
+private struct EmptyWorkspace: View {
+    let model: AppModel
+
+    var body: some View {
+        VStack(spacing: 20) {
+            WorkspaceHeading(symbol: "terminal", title: "Open a Session")
+            VStack(spacing: 8) {
+                Button(action: model.requestQuickConnect) {
+                    label("Quick Connect…", shortcut: "⌘K")
+                }
+                .buttonStyle(.borderedProminent)
+                Button { model.openLocalShell() } label: {
+                    label("Local Shell", shortcut: "⌘L")
+                }
+                Button { model.openLocalFiles() } label: {
+                    label("Files", shortcut: "⇧⌘L")
+                }
+            }
+            .controlSize(.large)
+            .frame(width: 210)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func label(_ title: String, shortcut: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(shortcut).font(.callout).opacity(0.75)
+        }
+    }
+}
+
 private struct SFTPConnectionPlaceholder: View {
     let connection: SSHConnection
     let model: AppModel
@@ -1098,19 +1130,30 @@ private struct SFTPConnectionPlaceholder: View {
                 ProgressView().controlSize(.small)
                 Text("Connecting SFTP…")
             } else {
-                Image(systemName: "network.slash").font(.title2)
-                Text("SFTP connection closed")
-                Button("Reconnect SFTP", action: reconnect)
-                Text("Press Enter to reconnect SFTP").font(.caption).foregroundStyle(.secondary)
+                WorkspaceHeading(symbol: "network.slash", title: "Connection closed")
             }
-            if let error = connection.error {
-                Text(error).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            Text("\(connection.profile.user)@\(PortForward.address(connection.profile.host)):\(String(connection.profile.port))")
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            if !connection.running {
+                if let error = connection.error, !error.isEmpty {
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                        .textSelection(.enabled)
+                }
+                Button(action: reconnect) {
+                    HStack(spacing: 8) {
+                        Text("Reconnect")
+                        Image(systemName: "return").imageScale(.small).accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .padding(.top, 4)
             }
-            Button("Reconnect SSH") {
-                model.selectTab(connection.id)
-                connection.showingSFTP = false
-                model.reconnect(connection)
-            }.disabled(connection.running || !connection.profile.sshEnabled)
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -30,11 +30,19 @@ In **Settings → SSH Keys**, use **Link Key File…** to reference an existing 
 
 ## SFTP browser
 
-Enable SFTP in an SSH session to open the two-pane SFTP browser. It shares the terminal’s SSH session, supports transfers, Finder drop, bookmarks, permissions, and remote file editing. On a new connection, both panes start in their respective home directories.
+Enable SFTP in an SSH session to open the two-pane SFTP browser. It shares the terminal’s SSH session, supports transfers, Finder drop, bookmarks, permissions, and remote file editing. The remote pane starts in the server’s home directory. The local pane can reuse the last folder from a saved session.
 
 ## Files
 
-Two-pane local file manager with copy/move, built-in editing, and access to cloud folders and mounted SMB shares. Open with **⌘⇧L** or **New Files Tab**. Local bookmarks are shared with SFTP's Local pane; saved Files profiles support starting folders and autostart.
+Two-pane local file manager with copy/move, built-in editing, and access to cloud folders and mounted SMB shares. Open with **⌘⇧L** or **New Files Tab**. Local bookmarks are shared with SFTP’s Local pane. Saved Files profiles support starting folders and autostart.
+
+In **View**, choose **Swap Panes** (⇧⌘S) to exchange both panes, including their selection, sorting, filters and history. **Equalize Panes** (⇧⌘E) opens the active folder in the opposite pane. Use Back there to return to the previous folder. Neither command copies files.
+
+If a local save fails because of permissions, Files can offer **Save as Administrator**. Review the destination before approving the macOS prompt.
+
+## Files and SFTP shortcuts
+
+Press **Space** to preview text, **⌘I** for properties or **⌘R** to refresh. Text previews show up to 256 KiB. Use **View → Filter Names** (⌘F) to filter the current folder and **View → Show Hidden Files** (⇧⌘.) to toggle hidden items.
 
 In both Files and SFTP, click a folder in the path bar to navigate, press **⌘⇧G** to type a path or **F2** to rename an item. Each pane shows the size of selected files and free space when available. Remote free space requires the `statvfs@openssh.com` extension.
 

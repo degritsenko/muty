@@ -214,7 +214,29 @@ struct RemoteTextConflict: LocalizedError {
         if !readOnly { conflictPanel.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         conflictActions.widthAnchor.constraint(equalTo: conflictPanel.widthAnchor).isActive = true
         if !readOnly { metadata.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
-        window.initialFirstResponder = editor; window.center(); update()
+        window.initialFirstResponder = editor
+        positionEditor(window)
+        update()
+    }
+
+    private func positionEditor(_ window: NSWindow) {
+        guard let main = NSApp.orderedWindows.first(where: { $0.identifier?.rawValue == "main" || $0.title == "muty" }),
+              let screen = main.screen else {
+            window.center()
+            return
+        }
+        let visible = screen.visibleFrame
+        let content = main.convertToScreen(main.contentLayoutRect).intersection(visible)
+        guard !content.isEmpty else { window.center(); return }
+
+        // Leave the session strip exposed even when AppKit adds an editor tab bar.
+        let top = content.maxY - 44
+        let bottom = visible.minY + 8
+        let height = max(window.minSize.height, min(window.frame.height, top - bottom - 36))
+        let width = min(window.frame.width, visible.width)
+        let x = min(max(content.midX - width / 2, visible.minX), visible.maxX - width)
+        let y = max(bottom, min(content.midY - height / 2, top - height))
+        window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: false)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     static func allowTermination() -> Bool {
@@ -330,7 +352,8 @@ struct RemoteTextConflict: LocalizedError {
         panel.prompt = "Save Local Draft"
         panel.nameFieldStringValue = (path as NSString).lastPathComponent
         panel.animationBehavior = .none
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let response = ModalPresentation.restoringFocus { panel.runModal() }
+        guard response == .OK, let url = panel.url else { return }
         do {
             try BackupArchive.write(snapshot.encode(editor.string), to: url)
             message.stringValue = "Draft copy saved locally."

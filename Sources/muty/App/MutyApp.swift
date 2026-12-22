@@ -155,6 +155,19 @@ struct MutyApp: App {
                     Toggle("Show Hidden Files", isOn: $browser.showHidden)
                         .keyboardShortcut(".", modifiers: [.command, .shift])
                         .disabled(showingSettings)
+                    if browser.localOnly {
+                        Divider()
+                        Button("Swap Panes") {
+                            if canUsePaneCommands { browser.swapPanes() }
+                        }
+                        .keyboardShortcut("s", modifiers: [.command, .shift])
+                        .disabled(showingSettings || !browser.canArrangePanes)
+                        Button("Equalize Panes") {
+                            if canUsePaneCommands { browser.equalizePanes() }
+                        }
+                        .keyboardShortcut("e", modifiers: [.command, .shift])
+                        .disabled(showingSettings || !browser.canEqualizePanes)
+                    }
                     Divider()
                 }
                 Toggle("Highlight Output", isOn: $highlights.enabled)
@@ -236,6 +249,10 @@ struct MutyApp: App {
         window.orderOut(nil)
         showingSettings = false
         main.makeKeyAndOrderFront(nil)
+    }
+
+    private var canUsePaneCommands: Bool {
+        mainWindowIsKey && (NSApp.keyWindow?.firstResponder as? NSTextView)?.isEditable != true
     }
 
     private var mainWindowIsKey: Bool {

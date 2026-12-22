@@ -20,11 +20,54 @@ extension View {
     }
 }
 
+@MainActor enum ModalPresentation {
+    // Let SwiftUI complete the originating action, including inside Settings.
+    static func schedule(_ action: @escaping @MainActor () -> Void) {
+        let parent = NSApp.modalWindow
+        RunLoop.main.perform(inModes: [.default, .modalPanel]) {
+            MainActor.assumeIsolated {
+                guard NSApp.modalWindow === parent else { return }
+                action()
+            }
+        }
+    }
+
+    static func restoringFocus<T>(_ action: () -> T) -> T {
+        let parent = NSApp.modalWindow ?? NSApp.keyWindow
+        defer {
+            if let parent, parent.isVisible, parent.attachedSheet == nil,
+               NSApp.modalWindow == nil || NSApp.modalWindow === parent {
+                parent.makeKeyAndOrderFront(nil)
+            }
+        }
+        return action()
+    }
+
+    static func stop(_ window: NSWindow, with response: NSApplication.ModalResponse) {
+        // A disconnect may cancel a parent while another prompt is in front.
+        guard NSApp.modalWindow === window else {
+            guard window.isVisible, NSApp.modalWindow != nil else { return }
+            let retry = Timer(timeInterval: 0.1, repeats: false) { [weak window] _ in
+                MainActor.assumeIsolated {
+                    if let window { stop(window, with: response) }
+                }
+            }
+            RunLoop.main.add(retry, forMode: .modalPanel)
+            return
+        }
+        NSApp.stopModal(withCode: response)
+        if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: window.windowNumber, context: nil, subtype: 0, data1: 0, data2: 0) {
+            NSApp.postEvent(event, atStart: true)
+        }
+    }
+}
+
 extension NSAlert {
     @MainActor @discardableResult
     func runWithoutAnimation() -> NSApplication.ModalResponse {
         window.animationBehavior = .none
-        return runModal()
+        return ModalPresentation.restoringFocus { runModal() }
     }
 }
 
@@ -36,10 +79,17 @@ extension NSAlert {
         self.title = title; isReleasedWhenClosed = false; delegate = self
     }
     @discardableResult func run() -> NSApplication.ModalResponse {
+        guard !finished else { return .cancel }
+        return ModalPresentation.restoringFocus {
+            positionForPresentation()
+            let result = NSApp.runModal(for: self)
+            orderOut(nil)
+            close()
+            return result
+        }
+    }
+    func positionForPresentation() {
         center()
-        let result = NSApp.runModal(for: self)
-        orderOut(nil)
-        return result
     }
     var passwordFields: [PasswordInput] { [] }
 
@@ -87,13 +137,7 @@ extension NSAlert {
     func finish(_ response: NSApplication.ModalResponse) {
         guard !finished else { return }
         finished = true
-        orderOut(nil)
-        close()
-        NSApp.stopModal(withCode: response)
-        // Accessibility and asynchronous callbacks may run outside the modal event loop.
-        if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: windowNumber, context: nil, subtype: 0, data1: 0, data2: 0) {
-            NSApp.postEvent(event, atStart: true)
-        }
+        ModalPresentation.stop(self, with: response)
     }
     @objc func cancel(_ sender: Any?) { finish(.cancel) }
     override func cancelOperation(_ sender: Any?) { finish(.cancel) }
@@ -116,13 +160,10 @@ extension NSAlert {
 @MainActor final class NativeVaultPanel: CancellableModalPanel, NSTextFieldDelegate {
     weak var positioningOwner: NSWindow?
 
-    override func run() -> NSApplication.ModalResponse {
+    override func positionForPresentation() {
         center()
         orderFront(nil)
         center()
-        let response = NSApp.runModal(for: self)
-        orderOut(nil)
-        return response
     }
 
     override func center() {

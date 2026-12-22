@@ -186,8 +186,16 @@ struct KnownHostsSettingsView: View {
                             Text(entry.keyType).font(.caption).foregroundStyle(.secondary)
                             if let marker = entry.marker { Text(marker).font(.caption).foregroundStyle(.orange) }
                         }
-                        Text(entry.fingerprint).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
-                    }.tag(entry.id)
+                        // Let the list handle the first click, including range selection.
+                        let fingerprint = Text(entry.fingerprint).font(.system(size: 11, design: .monospaced))
+                        if selection.count == 1 && selection.contains(entry.id) {
+                            fingerprint.textSelection(.enabled)
+                        } else {
+                            fingerprint.allowsHitTesting(false)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .tag(entry.id)
                 }
             }
             .settingsList()

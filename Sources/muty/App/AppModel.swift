@@ -1333,16 +1333,23 @@ final class AppModel {
         }
     }
 
-    func noteTerminalOutput(_ connection: SSHConnection) {
+    private func tracksUnreadOutput(_ connection: SSHConnection) -> Bool {
         // A background local shell's initial prompt is part of opening the tab.
-        guard connection.profile.connectionType != .localShell || connection.hasDisplayedTerminal else { return }
+        guard connection.profile.connectionType != .localShell || connection.hasDisplayedTerminal else { return false }
         let visible = splitGroups.isEmpty ? selectedTab == connection.id : splitGroups.contains { $0.selected == connection.id }
-        if !connection.hasUnreadOutput && !visible && tabs.contains(where: { $0.id == connection.id }) { connection.hasUnreadOutput = true }
+        return !visible && !connection.hasUnreadOutput && tabs.contains(where: { $0.id == connection.id })
+    }
+
+    func noteTerminalOutput(_ connection: SSHConnection) {
+        if tracksUnreadOutput(connection) { connection.hasUnreadOutput = true }
     }
 
     private func clearVisibleOutputIndicators() {
         let visible = splitGroups.isEmpty ? Set([selectedTab].compactMap { $0 }) : Set(splitGroups.compactMap(\.selected))
-        for tab in tabs where tab.hasUnreadOutput && visible.contains(tab.id) { tab.hasUnreadOutput = false }
+        for tab in tabs where visible.contains(tab.id) {
+            tab.terminal.markOutputRead()
+            if tab.hasUnreadOutput { tab.hasUnreadOutput = false }
+        }
     }
 
     private func configurePasswordSaving(_ connection: SSHConnection) {
@@ -1356,6 +1363,10 @@ final class AppModel {
             operationNotice = OperationNotice(message: message, kind: .success, logURL: url)
         }
         connection.onLogError = { [weak self] message in self?.reportCleanupError(message) }
+        connection.terminal.tracksUnreadOutput = { [weak self, weak connection] in
+            guard let self, let connection else { return false }
+            return self.tracksUnreadOutput(connection)
+        }
         connection.onTerminalOutput = { [weak self, weak connection] in
             guard let self, let connection else { return }
             self.noteTerminalOutput(connection)

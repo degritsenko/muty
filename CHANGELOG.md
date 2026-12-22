@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.2.0
+
+### Added
+
+- Copy folders containing symbolic links over SFTP while preserving the links on supported servers.
+- In Files, use **View → Swap Panes** (⇧⌘S) to exchange panes or **Equalize Panes** (⇧⌘E) to open the active folder on both sides.
+- Save protected local files from the Files editor with **Save as Administrator**.
+- Press Space in Files or SFTP to preview text, including extensionless files and configuration files. Large text previews show the first 256 KiB.
+- Open file and folder properties in the local pane of an SFTP session with ⌘I.
+
+### Fixed
+
+- Check that a remote symbolic link still points to the same folder before downloading, previewing, inspecting or editing files through it.
+- Keep local panes up to date in split views and after a watched folder is renamed and recreated.
+- Offer **Keep Both** when moving links that point to the same file.
+- Allow SSH connections to start without X11 forwarding when no local display is available.
+- Include the character where a terminal drag starts in either direction and trim blank space at the edges of single-line selections.
+- Prevent delayed terminal output from marking a tab as unread after you have viewed it.
+- Fix selection in Active Tunnels and Host Keys and focus in the button editor.
+
+### Changed
+
+- Process terminal highlighting in the background and limit outstanding SSH output while the terminal catches up.
+- Group links to folders with folders and keep the path used to enter them when navigating back up.
+- Clean up empty transfer queue databases when they close.
+- Return to open editors from the bottom of the left pane without shifting the file list.
+- Keep Files paths with their tab and avoid creating persistent path preferences for temporary connections.
+- Move name filtering and hidden-file controls to the View menu. Hide session controls on the start screen.
+
 ## 1.1.0
 
 ### Added

@@ -56,12 +56,12 @@ struct CredentialsSettingsView: View {
                 SettingsPageTitle("Credentials")
                 Spacer()
                 if vault.needsSetup || vault.isLocked {
-                    Button(vault.needsSetup ? "Set Up…" : "Unlock…") { action { try vault.ensureAvailable() } }
+                    Button(vault.needsSetup ? "Set Up…" : "Unlock…") { ModalPresentation.schedule { action { try vault.ensureAvailable() } } }
                 } else {
                     Label(vault.isProtected ? "Unlocked" : "Automatic unlock", systemImage: "lock.open")
                         .font(.body).foregroundStyle(vault.isProtected ? Color.secondary : Color.orange)
                     Menu {
-                        Button("Change Master Password…") { _ = vault.showAccessDialog(mode: .change) }
+                        Button("Change Master Password…") { ModalPresentation.schedule { _ = vault.showAccessDialog(mode: .change) } }
                         if vault.isProtected {
                             Button("Disable Master Password…") {
                                 guard model.confirm("Disable Master Password?",
@@ -220,10 +220,12 @@ struct ChangeSessionPasswordButton: View {
 
     var body: some View {
         Button("Change Password…") {
-            let panel = SessionPasswordPanel(profile: profile) { password in
-                try model.replaceSavedPassword(for: profile, with: password)
+            ModalPresentation.schedule {
+                let panel = SessionPasswordPanel(profile: profile) { password in
+                    try model.replaceSavedPassword(for: profile, with: password)
+                }
+                panel.run()
             }
-            panel.run()
         }
         .disabled(model.readOnly || !profile.savePassword || profile.credentialID != nil ||
                   !profile.connectionType.usesSSH || !profile.authentication.supportsPassword)
