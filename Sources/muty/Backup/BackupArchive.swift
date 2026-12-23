@@ -23,6 +23,80 @@ struct BackupKey: Codable, Identifiable {
     }
 }
 
+// Only portable preferences, never the entire defaults domain.
+struct BackupSettings: Codable {
+    private static let switches = [
+        "checkUpdatesOnLaunch": true, "autoReconnect": false,
+        "terminalCopyOnSelect": false, "terminalPasteOnRightClick": false,
+        "optionAsMetaKey": true, "confirmMultilinePaste": true, "multilinePasteDelayEnabled": false
+    ]
+    private let flags: [String: Bool]
+    private let font: String
+    private let size: Double
+    private let theme: String
+    private let scrollback: Double
+    private let pasteDelay: Int
+    private let managerFontSize: Int
+    let localButtonSet: UUID?
+    private(set) var startupAction: String
+    private(set) var startupIDs: [UUID]
+
+    @MainActor init(model: AppModel) {
+        let defaults = UserDefaults.standard
+        flags = Dictionary(uniqueKeysWithValues: Self.switches.map { key, fallback in
+            (key, defaults.object(forKey: key) as? Bool ?? fallback)
+        })
+        font = defaults.string(forKey: "terminalFontName") ?? ""
+        size = defaults.object(forKey: "terminalFontSize") as? Double ?? 13
+        theme = TerminalColorScheme.resolve(defaults.string(forKey: "terminalTheme") ?? TerminalColorScheme.mutyDark.rawValue).rawValue
+        scrollback = defaults.object(forKey: "terminalScrollback") as? Double ?? 10000
+        pasteDelay = MultilinePasteOptions.load().delayMilliseconds
+        managerFontSize = defaults.object(forKey: "sessionManagerFontSize") as? Int ?? 12
+        localButtonSet = defaults.string(forKey: AppModel.localShellButtonBarKey).flatMap(UUID.init(uuidString:))
+        startupAction = model.startupAction
+        let available = Set(model.profiles.map(\.id))
+        startupIDs = model.startupSessionIDs.filter { available.contains($0) }
+    }
+
+    func mapped(to sessions: [UUID: UUID]) -> Self {
+        var result = self
+        var seen = Set<UUID>()
+        result.startupIDs = startupIDs.compactMap { sessions[$0] }.filter { seen.insert($0).inserted }
+        if startupAction == "session" && result.startupIDs.isEmpty { result.startupAction = "empty" }
+        return result
+    }
+
+    @MainActor func apply(to model: AppModel) {
+        let defaults = UserDefaults.standard
+        for key in Self.switches.keys {
+            if let value = flags[key] { defaults.set(value, forKey: key) }
+        }
+        defaults.set(font, forKey: "terminalFontName")
+        defaults.set(min(30, max(9, size)), forKey: "terminalFontSize")
+        defaults.set(TerminalColorScheme.resolve(theme).rawValue, forKey: "terminalTheme")
+        defaults.set(min(50000, max(1000, scrollback)), forKey: "terminalScrollback")
+        defaults.set(min(1000, max(0, pasteDelay)), forKey: "multilinePasteDelayMilliseconds")
+        defaults.set(min(15, max(10, managerFontSize)), forKey: "sessionManagerFontSize")
+        model.startupSessionIDs = startupIDs
+        model.startupAction = ["empty", "quickConnect", "localShell", "session"].contains(startupAction) ? startupAction : "empty"
+    }
+}
+
+struct BackupHighlights: Codable {
+    let enabled: Bool
+    let rules: [OutputHighlightRule]
+
+    func validate() throws {
+        guard rules.count <= OutputHighlightStore.maxRules, Set(rules.map(\.id)).count == rules.count else {
+            throw MutyError("Invalid or duplicate highlighting rules in backup.")
+        }
+        for rule in rules where !rule.isIPv6 {
+            guard !rule.pattern.isEmpty else { throw MutyError("Empty highlighting pattern in backup.") }
+            if rule.isRegex == true { _ = try NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]) }
+        }
+    }
+}
+
 struct FullBackup: Codable {
     var format = "muty.backup"
     var version = 3
@@ -31,6 +105,8 @@ struct FullBackup: Codable {
     var credentials: [SavedCredential]? = nil
     var privateKeys: [BackupKey]? = nil
     var bookmarks: [String: [SFTPBookmark]]? = nil
+    var settings: BackupSettings?
+    var highlights: BackupHighlights?
 }
 
 private struct EncryptedBackup: Codable {
@@ -108,6 +184,10 @@ enum BackupArchive {
               backup.passwords.count <= configuration.sessions.count,
               Set(backup.passwords.map(\.sessionID)).count == backup.passwords.count else {
             throw MutyError("Invalid backup password records.")
+        }
+        if encrypted {
+            configuration.restoredSettings = backup.settings
+            configuration.restoredHighlights = backup.highlights
         }
         let credentials = backup.credentials ?? []
         guard credentials.count <= 10000, Set(credentials.map(\.id)).count == credentials.count,

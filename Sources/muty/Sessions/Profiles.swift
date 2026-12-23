@@ -223,6 +223,7 @@ struct ProfileCatalog: Equatable {
     var folders: [String]
     var folderColors: [String: String]
     var folderIcons: [String: String] = [:]
+    var manualOrder: [String: [String]] = [:]
 }
 
 struct ProfileStore {
@@ -232,6 +233,7 @@ struct ProfileStore {
         var folders: [String]?
         var folderColors: [String: String]?
         var folderIcons: [String: String]?
+        var manualOrder: [String: [String]]?
     }
     let directory: URL
     var file: URL { directory.appendingPathComponent("profiles.json") }
@@ -255,7 +257,8 @@ struct ProfileStore {
                 profiles: try doc.profiles.map { try $0.validated() },
                 folders: doc.folders ?? [],
                 folderColors: doc.folderColors ?? [:],
-                folderIcons: doc.folderIcons ?? [:]
+                folderIcons: doc.folderIcons ?? [:],
+                manualOrder: doc.manualOrder ?? [:]
             )
         } catch {
             throw MutyError("Could not read \(file.path). The file was not changed. \(error.localizedDescription)")
@@ -290,7 +293,8 @@ struct ProfileStore {
         let existingCatalog = try? loadCatalog()
         let colors = folderColors ?? existingCatalog?.folderColors ?? [:]
         let icons = existingCatalog?.folderIcons ?? [:]
-        try save(ProfileCatalog(profiles: profiles, folders: folders, folderColors: colors, folderIcons: icons))
+        try save(ProfileCatalog(profiles: profiles, folders: folders, folderColors: colors, folderIcons: icons,
+                                manualOrder: existingCatalog?.manualOrder ?? [:]))
     }
 
     func save(_ catalog: ProfileCatalog) throws {
@@ -298,7 +302,8 @@ struct ProfileStore {
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(Document(version: 1, profiles: catalog.profiles, folders: catalog.folders, folderColors: catalog.folderColors, folderIcons: catalog.folderIcons))
+        let data = try encoder.encode(Document(version: 1, profiles: catalog.profiles, folders: catalog.folders, folderColors: catalog.folderColors, folderIcons: catalog.folderIcons,
+                                               manualOrder: catalog.manualOrder.isEmpty ? nil : catalog.manualOrder))
         var template = Array(directory.appendingPathComponent(".profiles-XXXXXX").path.utf8CString)
         let descriptor = mkstemp(&template)
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }

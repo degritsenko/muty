@@ -43,7 +43,7 @@ struct FullBackupExportView: View {
             SettingsPageTitle("Back Up")
             SettingsSection {
                 SettingsSwitch("Include passwords", isOn: $includePasswords)
-                Text("Sessions, folders, bookmarks and Button Bar are always included. Passwords include shared credentials and saved passphrases for exported keys.")
+                Text("Sessions, folders, bookmarks, Button Bar, global settings and Syntax Highlighting are always included. Passwords include shared credentials and saved passphrases for exported keys.")
                     .font(.caption).foregroundStyle(.secondary)
                 SettingsSwitch("Include SSH private keys", isOn: $includeKeys)
                 Text("Includes all library keys and external session keys. External files are restored as managed copies.")

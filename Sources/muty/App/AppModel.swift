@@ -60,6 +60,8 @@ final class AppModel {
     var selectedFolder: String? = nil
     private var emptyFolders: [String] = []
     private var folderColors: [String: String] = [:]
+    nonisolated static let manualOrderKey = "sessionManagerManualOrder"
+    private var manualOrder: [String: [String]] = [:]
     private var folderIcons: [String: String] = [:]
     var tabs: [SSHConnection] = []
     var selectedTab: UUID? {
@@ -379,6 +381,7 @@ final class AppModel {
             emptyFolders = catalog.folders
             folderColors = catalog.folderColors
             folderIcons = catalog.folderIcons
+            manualOrder = catalog.manualOrder
         }
         catch { readOnly = true; errorMessage = error.localizedDescription }
         if vault.needsSetup && passwordStore is VaultStore {
@@ -387,10 +390,27 @@ final class AppModel {
     }
 
     private func saveCatalog(_ profiles: [SessionProfile], folders: [String], folderColors: [String: String]? = nil,
-                             folderIcons: [String: String]? = nil) throws {
+                             folderIcons: [String: String]? = nil, order: [String: [String]]? = nil) throws {
+        var savedOrder = order ?? manualOrder
+        if !savedOrder.isEmpty {
+            // Remove deleted and relocated rows so a recreated folder starts fresh.
+            var members = [String: Set<String>]()
+            for path in Self.folderPaths(profiles, folders) {
+                let parent = path.split(separator: "/").dropLast().joined(separator: "/")
+                members[parent, default: []].insert(TreeItem.folder(path).id)
+            }
+            for profile in profiles {
+                members[normalizedFolder(profile.folder) ?? "", default: []].insert(TreeItem.session(profile).id)
+            }
+            for (parent, keys) in savedOrder {
+                let valid = keys.filter { members[parent]?.contains($0) == true }
+                savedOrder[parent] = valid.isEmpty ? nil : valid
+            }
+        }
         try store.save(ProfileCatalog(profiles: profiles, folders: folders,
                                       folderColors: folderColors ?? self.folderColors,
-                                      folderIcons: folderIcons ?? self.folderIcons))
+                                      folderIcons: folderIcons ?? self.folderIcons, manualOrder: savedOrder))
+        if manualOrder != savedOrder { manualOrder = savedOrder }
     }
 
     func openStartupSession() {
@@ -588,6 +608,12 @@ final class AppModel {
             return PortableSession(profile, keyName: key?.name, keyFingerprint: key?.fingerprint, includeCredentialLink: includePasswords)
         }, folders: configurationFolders, folderColors: folderColors, folderIcons: folderIcons,
             buttonBar: try SendStringButtonStore.shared.snapshot())
+        configuration.treeLayout = .init(manual: UserDefaults.standard.bool(forKey: Self.manualOrderKey),
+                                         order: manualOrder)
+        let settings = BackupSettings(model: self)
+        let store = OutputHighlightStore.shared
+        let highlights = BackupHighlights(enabled: store.enabled, rules: store.rules)
+        progress?("Exporting global settings and \(highlights.rules.count) highlighting rules.")
         let keys = includeKeys ? try keyLibrary.backupKeys(profiles: snapshot, configuration: &configuration, includePasswords: includePasswords) : nil
         if let keys { progress?("Exporting \(keys.count) SSH private keys.") }
         progress?("Exporting \(bookmarks.byDestination.values.reduce(0) { $0 + $1.count }) bookmarks.")
@@ -605,12 +631,15 @@ final class AppModel {
         progress?("Exporting \(passwords.count) saved passwords.")
         for credential in credentials { progress?("Exporting shared credential: " + credential.title) }
         return FullBackup(configuration: configuration, passwords: passwords, credentials: includePasswords ? credentials : nil,
-                          privateKeys: keys, bookmarks: bookmarks.byDestination)
+                          privateKeys: keys, bookmarks: bookmarks.byDestination, settings: settings, highlights: highlights)
     }
 
     struct ConfigurationRestorePlan {
         let summary: String
         let requiresCredentialApproval: Bool
+        fileprivate let settings: BackupSettings?
+        fileprivate let highlights: BackupHighlights?
+        fileprivate let restoredManualMode: Bool?
         fileprivate let source: ProfileCatalog
         fileprivate let catalog: ProfileCatalog
         fileprivate let keys: [SSHKeyRecord]
@@ -633,32 +662,42 @@ final class AppModel {
         fileprivate struct ButtonBarChange {
             let before: SendStringButtonStore.Checkpoint
             let after: ButtonBarDocument
+            let localSet: UUID?
         }
     }
 
     private var restoreCatalog: ProfileCatalog {
-        ProfileCatalog(profiles: profiles, folders: emptyFolders, folderColors: folderColors, folderIcons: folderIcons)
+        ProfileCatalog(profiles: profiles, folders: emptyFolders, folderColors: folderColors, folderIcons: folderIcons, manualOrder: manualOrder)
     }
 
     private var restoreKeyIDs: Set<UUID> {
         Set(keyLibrary.keys.filter { $0.pendingDeletion != true }.map(\.id))
     }
 
-    func prepareRestore(_ backup: ConfigurationBackup, selected: Set<UUID>, keyBindings: [UUID: UUID],
+    func prepareRestore(_ backup: ConfigurationBackup, selected requested: Set<UUID>, keyBindings: [UUID: UUID],
                         options: RestoreOptions = .init()) throws -> ConfigurationRestorePlan {
         guard !readOnly else { throw MutyError("Profiles are read-only.") }
         _ = try backup.validated()
         var credentialResults: [String] = []
         var prepared = backup
+        // Independent categories may refer to matching local profiles, but must never create sessions.
+        let selected: Set<UUID>
+        if options.restoreSessions {
+            selected = requested
+        } else {
+            selected = ConfigurationImportPlan(backup: backup, existing: profiles, selected: Set(backup.sessions.map(\.id)),
+                                               keyBindings: [:], availableKeys: []).existingIDs
+        }
         let selectedSessions = backup.sessions.filter { selected.contains($0.id) }
         let referenced = Set(selectedSessions.compactMap(\.credentialID))
-        let restoreAll = backup.sessions.allSatisfy { selected.contains($0.id) }
-        let incomingCredentials = backup.restoredCredentials.filter { restoreAll || referenced.contains($0.id) }
+        let restoreAll = options.restoreSessions && backup.sessions.allSatisfy { selected.contains($0.id) }
+        let includeUnlinked = restoreAll || !options.restoreSessions
+        let incomingCredentials = backup.restoredCredentials.filter { includeUnlinked || referenced.contains($0.id) }
         let selectedKeyIDs = Set(selectedSessions.compactMap { entry in
             entry.connectionType.usesSSH && entry.authentication.supportsKey ? keyBindings[entry.id] : nil
         })
         let additions = options.restoreKeys ? backup.newKeys(in: keyLibrary.keys).filter { key in
-            restoreAll || selectedKeyIDs.contains(key.id)
+            includeUnlinked || selectedKeyIDs.contains(key.id)
         } : []
         var records = additions.map(\.record)
         let hasSecrets = options.restorePasswords && (additions.contains { $0.passphrase != nil } || !incomingCredentials.isEmpty ||
@@ -781,31 +820,50 @@ final class AppModel {
             }
         }
         let passwordSummary = "\(addedPasswords) missing passwords will be restored. \(replacedPasswords) existing passwords will be replaced. \(keptPasswords) existing passwords will be kept. Counts include session passwords and shared credentials."
-        let folders = Array(Set(emptyFolders + backup.folders.compactMap(SessionProfile.canonicalFolder))).sorted()
-        var knownFolders = Set(folders)
-        for profile in updated {
-            var path = SessionProfile.canonicalFolder(profile.folder)
-            while let current = path {
-                knownFolders.insert(current)
-                let parent = current.split(separator: "/").dropLast().joined(separator: "/")
-                path = parent.isEmpty ? nil : parent
-            }
-        }
+        let paths = restoreAll ? backup.folders.compactMap(SessionProfile.canonicalFolder) : []
+        let folders = paths.isEmpty ? emptyFolders : Array(Set(emptyFolders + paths)).sorted()
+        let knownFolders = Set(Self.folderPaths(plan.profiles, paths))
+        let existingFolders = Set(self.folders)
+        let newFolders = knownFolders.subtracting(existingFolders)
         let validFolderColors = Set(["Red", "Orange", "Yellow", "Green", "Blue", "Purple"])
         var restoredFolderColors = folderColors
-        for (path, color) in backup.folderColors where knownFolders.contains(path) && validFolderColors.contains(color) {
+        for (path, color) in backup.folderColors where newFolders.contains(path) && validFolderColors.contains(color) {
             restoredFolderColors[path] = color
         }
         var restoredFolderIcons = folderIcons
-        for (path, icon) in backup.folderIcons where knownFolders.contains(path) && FolderIcon(rawValue: icon) != nil {
+        for (path, icon) in backup.folderIcons where newFolders.contains(path) && FolderIcon(rawValue: icon) != nil {
             restoredFolderIcons[path] = icon
         }
-        let addedFolderCount = Set(folders).subtracting(Set(configurationFolders)).count
+        let addedFolderCount = newFolders.count
         let incomingButtonBar = options.restoreButtonBar ? backup.buttonBar : nil
         var summaryLines = [
             "Sessions: \(plan.profiles.count) will be added; \(plan.existingIDs.count) existing sessions will be kept.",
             "Folders: \(addedFolderCount) will be added."
         ]
+        let settings = options.restoreSettings ? backup.restoredSettings?.mapped(to: plan.sessionMapping) : nil
+        let highlights = options.restoreHighlights ? backup.restoredHighlights : nil
+        if let settings {
+            summaryLines.append("Global settings will be replaced, including startup and paste preferences.")
+            if settings.startupAction == "session" {
+                summaryLines.append("Saved sessions will open at next launch: \(settings.startupIDs.count).")
+            }
+        }
+        if let highlights {
+            try highlights.validate()
+            summaryLines.append("Syntax Highlighting will be replaced with \(highlights.rules.count) rules.")
+        }
+        let restoreLayout = restoreAll && profiles.isEmpty && existingFolders.isEmpty
+        let restoredMode = restoreLayout ? backup.treeLayout?.manual : nil
+        var restoredOrder = manualOrder
+        if options.restoreSessions, let layout = backup.treeLayout, !plan.profiles.isEmpty || !newFolders.isEmpty {
+            restoredOrder = mergeTreeOrder(layout.order, source: backup, mapping: plan.sessionMapping, profiles: updated,
+                                           folders: folders, restoreAll: restoreLayout)
+            if let restoredMode {
+                summaryLines.append("Session tree: " + (restoredMode ? "Manual Order" : "Sort by Name") + ". Saved manual order will be restored.")
+            } else if restoredOrder != manualOrder {
+                summaryLines.append("New items will follow existing items in manual order.")
+            }
+        }
         let bookmarks = options.restoreBookmarks ? try SFTPBookmarks.shared.prepareMerge(backup.restoredBookmarks, mapping: plan.sessionMapping) : nil
         if let bookmarks { summaryLines.append("Bookmarks: \(bookmarks.count) will be added. Existing bookmarks will be kept.") }
         if !records.isEmpty {
@@ -855,7 +913,8 @@ final class AppModel {
         messages.append("Restored \(restored) session passwords; existing passwords \(options.replacePasswords ? "may be replaced" : "kept").")
         messages.append("Added \(addedFolderCount) folders.")
         let buttonBarChange = incomingButtonBar.map {
-            ConfigurationRestorePlan.ButtonBarChange(before: SendStringButtonStore.shared.checkpoint(), after: $0)
+            ConfigurationRestorePlan.ButtonBarChange(before: SendStringButtonStore.shared.checkpoint(), after: $0,
+                                                    localSet: backup.restoredSettings?.localButtonSet)
         }
         if buttonBarChange != nil { messages.append("Replaced Button Bar.") }
         let vaultChange: ConfigurationRestorePlan.VaultChange?
@@ -866,9 +925,10 @@ final class AppModel {
         }
         return ConfigurationRestorePlan(
             summary: summaryLines.joined(separator: "\n\n"), requiresCredentialApproval: !credentialLinks.isEmpty,
-            source: restoreCatalog,
+            settings: settings, highlights: highlights,
+            restoredManualMode: restoredMode, source: restoreCatalog,
             catalog: ProfileCatalog(profiles: updated, folders: folders, folderColors: restoredFolderColors,
-                                    folderIcons: restoredFolderIcons),
+                                    folderIcons: restoredFolderIcons, manualOrder: restoredOrder),
             keys: keyLibrary.keys, externalBindings: externalBindings, additions: additions, records: records, bookmarks: bookmarks,
             vaultSource: before, vaultChange: vaultChange, buttonBarChange: buttonBarChange, messages: messages,
             result: "Import complete: \(plan.profiles.count) sessions added, \(restored) session passwords and \(processedShared) shared credentials processed.",
@@ -897,7 +957,9 @@ final class AppModel {
         if let change = plan.vaultChange { try vault.replace(change.after) }
         do {
             if let change = plan.buttonBarChange { try buttons.restore(change.after) }
-            try keyLibrary.install(plan.additions, records: plan.records) { try store.save(plan.catalog) }
+            try keyLibrary.install(plan.additions, records: plan.records) {
+                if plan.catalog != plan.source { try store.save(plan.catalog) }
+            }
             if let bookmarks = plan.bookmarks { SFTPBookmarks.shared.apply(bookmarks) }
         } catch {
             progress?("Save failed. Rolling back changes…")
@@ -913,6 +975,19 @@ final class AppModel {
         emptyFolders = plan.catalog.folders
         folderColors = plan.catalog.folderColors
         folderIcons = plan.catalog.folderIcons
+        manualOrder = plan.catalog.manualOrder
+        if let bars = plan.buttonBarChange {
+            let set = bars.localSet.flatMap { id in bars.after.sets.contains { $0.id == id } ? id : nil }
+            UserDefaults.standard.set(set?.uuidString, forKey: Self.localShellButtonBarKey)
+        }
+        plan.settings?.apply(to: self)
+        if let highlights = plan.highlights {
+            OutputHighlightStore.shared.rules = highlights.rules
+            OutputHighlightStore.shared.enabled = highlights.enabled
+        }
+        if let mode = plan.restoredManualMode {
+            UserDefaults.standard.set(mode, forKey: Self.manualOrderKey)
+        }
         if let progress {
             plan.messages.forEach(progress)
             progress(plan.result)
@@ -1010,8 +1085,10 @@ final class AppModel {
         }
     }
 
-    var folders: [String] {
-        let paths = emptyFolders + profiles.compactMap { normalizedFolder($0.folder) }
+    var folders: [String] { Self.folderPaths(profiles, emptyFolders) }
+
+    private static func folderPaths(_ profiles: [SessionProfile], _ emptyFolders: [String]) -> [String] {
+        let paths = emptyFolders + profiles.compactMap { SessionProfile.canonicalFolder($0.folder) }
         var all = Set<String>()
         for path in paths {
             let components = path.split(separator: "/").map(String.init)
@@ -1024,6 +1101,85 @@ final class AppModel {
 
     func profiles(in folder: String?) -> [SessionProfile] {
         profiles.filter { normalizedFolder($0.folder) == folder }
+    }
+
+    enum TreeItem: Identifiable {
+        case folder(String)
+        case session(SessionProfile)
+
+        var id: String {
+            switch self {
+            case .folder(let path): return "muty-folder:" + path
+            case .session(let profile): return "muty-session:" + profile.id.uuidString
+            }
+        }
+    }
+
+    func treeItems(in parent: String?, manual: Bool) -> [TreeItem] {
+        let children = folders.filter {
+            $0.split(separator: "/").dropLast().joined(separator: "/") == (parent ?? "")
+        }
+        let sessions = profiles(in: parent).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let items = children.map(TreeItem.folder) + sessions.map(TreeItem.session)
+        guard manual, let keys = manualOrder[parent ?? ""] else { return items }
+        // Unranked entries follow the saved siblings in their normal name order.
+        var remaining = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        let ordered = keys.compactMap { remaining.removeValue(forKey: $0) }
+        return ordered + items.filter { remaining[$0.id] != nil }
+    }
+
+    private func mergeTreeOrder(_ incoming: [String: [String]], source: ConfigurationBackup, mapping: [UUID: UUID],
+                                profiles: [SessionProfile], folders: [String], restoreAll: Bool) -> [String: [String]] {
+        // Match the tree's default order, including implicit parent folders.
+        var groups = [String: [String]]()
+        for path in Self.folderPaths(profiles, folders) {
+            let parent = path.split(separator: "/").dropLast().joined(separator: "/")
+            groups[parent, default: []].append(TreeItem.folder(path).id)
+        }
+        for profile in profiles.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+            groups[normalizedFolder(profile.folder) ?? "", default: []].append(TreeItem.session(profile).id)
+        }
+
+        let existing = Set(self.profiles.map { TreeItem.session($0).id } + self.folders.map { TreeItem.folder($0).id })
+        let sessions = Dictionary(uniqueKeysWithValues: mapping.map {
+            ("muty-session:" + $0.key.uuidString, "muty-session:" + $0.value.uuidString)
+        })
+        let paths = source.folders + source.sessions.compactMap { normalizedFolder($0.folder) }
+        let imported = Set(sessions.values).union(Self.folderPaths([], paths).map { TreeItem.folder($0).id })
+        var result = [String: [String]]()
+        for (parent, items) in groups {
+            // Only admit selected sessions and real children of this parent, at most once.
+            var remaining = Set(items)
+            let saved = (incoming[parent] ?? []).compactMap { key in
+                key.hasPrefix("muty-folder:") && imported.contains(key) ? key : sessions[key]
+            }
+            let local = manualOrder[parent] ?? []
+            let candidates: [String]
+            if restoreAll {
+                // Preserve local-only rows when restoring into a populated catalog.
+                candidates = saved + items.filter { imported.contains($0) } + local + items
+            } else {
+                candidates = (local + items).filter { existing.contains($0) } + saved + items
+            }
+            let ordered = candidates.filter { remaining.remove($0) != nil }
+            if ordered != items || !saved.isEmpty || (!restoreAll && manualOrder[parent] != nil) {
+                result[parent] = ordered
+            }
+        }
+        return result
+    }
+
+    func reorderTreeItem(_ source: String, relativeTo target: String, after: Bool, in parent: String?) {
+        guard !readOnly, source != target else { return }
+        var keys = treeItems(in: parent, manual: true).map(\.id)
+        guard let from = keys.firstIndex(of: source) else { return }
+        keys.remove(at: from)
+        guard let index = keys.firstIndex(of: target) else { return }
+        keys.insert(source, at: index + (after ? 1 : 0))
+        var updated = manualOrder
+        updated[parent ?? ""] = keys
+        do { try saveCatalog(profiles, folders: emptyFolders, order: updated) }
+        catch { errorMessage = error.localizedDescription }
     }
 
     func copySessionItems(_ rows: Set<SessionRowID>, cut: Bool) {
@@ -1117,7 +1273,14 @@ final class AppModel {
         let updated = try buttons.movingFolders(mapping)
         let checkpoint = buttons.checkpoint()
         try buttons.replace(updated)
-        do { try saveCatalog(profiles, folders: folders, folderColors: updatedColors, folderIcons: updatedIcons) }
+        let movedOrder = FolderPaths.moveAssignments(manualOrder, using: mapping).mapValues { keys in
+            keys.map { key in
+                guard key.hasPrefix("muty-folder:"),
+                      let path = FolderPaths.moved(String(key.dropFirst("muty-folder:".count)), using: mapping) else { return key }
+                return "muty-folder:" + path
+            }
+        }
+        do { try saveCatalog(profiles, folders: folders, folderColors: updatedColors, folderIcons: updatedIcons, order: movedOrder) }
         catch { buttons.rollback(checkpoint); throw error }
         folderColors = updatedColors
         folderIcons = updatedIcons

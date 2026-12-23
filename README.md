@@ -28,6 +28,8 @@ In **Settings → SSH Keys**, use **Link Key File…** to reference an existing 
 
 **Back Up** requires a password and encrypts every new backup. Keep the password separately. Private keys are optional and excluded by default. External keys are restored as managed copies.
 
+Backups include global settings and Syntax Highlighting rules. Restore global settings, Syntax Highlighting and Button Bars independently. These replacements are off by default. Turning off Sessions also deselects passwords, keys and bookmarks. You can enable them separately. Only available startup sessions open on the next launch.
+
 ## SFTP browser
 
 Enable SFTP in an SSH session to open the two-pane SFTP browser. It shares the terminal’s SSH session, supports transfers, Finder drop, bookmarks, permissions, and remote file editing. The remote pane starts in the server’s home directory. The local pane can reuse the last folder from a saved session.

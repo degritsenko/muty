@@ -89,7 +89,7 @@ struct OutputHighlightRule: Codable, Identifiable {
 @Observable
 final class OutputHighlightStore {
     static let shared = OutputHighlightStore()
-    static let maxRules = 96
+    nonisolated static let maxRules = 96
 
     private enum Keys {
         static let enabled = "outputHighlightsEnabled"
@@ -224,11 +224,17 @@ final class OutputHighlightStore {
         enabled = defaults.object(forKey: Keys.enabled) as? Bool ?? true
         if let data = defaults.data(forKey: Keys.rules),
            let decoded = try? JSONDecoder().decode([OutputHighlightRule].self, from: data) {
-            rules = decoded
+            var ids = Set<UUID>()
+            rules = decoded.map { rule in
+                if ids.insert(rule.id).inserted { return rule }
+                var copy = rule
+                copy.id = UUID()
+                return copy
+            }
             // Rules saved by an earlier implementation used a `patternType` schema. The
             // decoder migrates them; rewrite the stored JSON once so the old shape is gone.
-            if data.range(of: Data("\"patternType\"".utf8)) != nil,
-               let normalized = try? JSONEncoder().encode(decoded) {
+            if ids.count != decoded.count || data.range(of: Data("\"patternType\"".utf8)) != nil,
+               let normalized = try? JSONEncoder().encode(rules) {
                 defaults.set(normalized, forKey: Keys.rules)
             }
         } else {
@@ -262,7 +268,10 @@ final class OutputHighlightStore {
             }
         }
         let additions = missingCommonRules.filter { legacyIndex == nil || $0.pattern != Self.ipv4.pattern }
-        updated.append(contentsOf: additions.prefix(max(0, Self.maxRules - updated.count)))
+        for var rule in additions.prefix(max(0, Self.maxRules - updated.count)) {
+            rule.id = UUID()
+            updated.append(rule)
+        }
         rules = updated
     }
 

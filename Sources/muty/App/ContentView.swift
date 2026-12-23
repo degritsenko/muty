@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import struct SwiftTerm.SearchOptions
 
 struct ContentView: View {
@@ -7,6 +8,7 @@ struct ContentView: View {
     let showingSettings: Bool
     @ViewState private var search = ""
     @ViewState private var sessionManagerVisible = UserDefaults.standard.bool(forKey: "sessionManagerPinned")
+    @AppStorage(AppModel.manualOrderKey) private var manualOrder = false
     @AppStorage("sessionManagerPinned") private var sessionManagerPinned = false
     @ViewState private var outsideDismissEvent: Int?
     @ViewState private var dismissedByOutsideClick = false
@@ -330,7 +332,7 @@ struct ContentView: View {
                             Label("Favorites", systemImage: "star.fill").font(managerTextFont).foregroundStyle(.yellow).padding(.vertical, 2)
                         }.listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
                         DisclosureGroup(isExpanded: $sessionsExpanded) {
-                            FolderBranch(parent: nil, model: model, textFont: managerTextFont, expandedFolders: $expandedFolders)
+                            FolderBranch(parent: nil, model: model, textFont: managerTextFont, manual: manualOrder, expandedFolders: $expandedFolders)
                         } label: {
                             Label { Text("Sessions").font(managerTextFont) } icon: { Image(systemName: "folder.fill").foregroundStyle(.blue) }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -425,6 +427,13 @@ struct ContentView: View {
                     Button("Cut") { model.copySessionItems(ids, cut: true) }.disabled(!canCopy || model.readOnly)
                     Button("Copy") { model.copySessionItems(ids, cut: false) }.disabled(!canCopy || model.readOnly)
                     Button("Paste") { pasteIntoSessionManager(ids) }.disabled(model.sessionClipboard == nil || model.readOnly)
+                    Divider()
+                    Menu("Arrange Tree") {
+                        Picker("Arrange Tree", selection: $manualOrder) {
+                            Text("Sort by Name").tag(false)
+                            Text("Manual Order").tag(true)
+                        }.labelsHidden().pickerStyle(.inline)
+                    }
                     if let profile {
                         Divider()
                         Button("Delete Session", role: .destructive) {
@@ -1054,46 +1063,109 @@ private struct FolderBranch: View {
     let parent: String?
     let model: AppModel
     let textFont: Font
-    @ViewState private var dropTarget: String?
+    let manual: Bool
     @Binding var expandedFolders: Set<String>
 
-    private var children: [String] {
-        model.folders.filter { path in
-            let components = path.split(separator: "/")
-            let parentPath = components.dropLast().joined(separator: "/")
-            return parentPath == (parent ?? "")
+    var body: some View {
+        ForEach(model.treeItems(in: parent, manual: manual)) { item in
+            switch item {
+            case .session(let profile):
+                SessionRow(profile: profile, model: model, textFont: textFont)
+                    .modifier(TreeDropTarget(model: model, parent: parent, key: item.id, manual: manual))
+            case .folder(let path):
+                folder(path, key: item.id)
+            }
         }
     }
 
-    var body: some View {
-        ForEach(children, id: \.self) { path in
-            DisclosureGroup(isExpanded: Binding(get: { expandedFolders.contains(path) }, set: { expanded in
-                if expanded { expandedFolders.insert(path) } else { expandedFolders.remove(path) }
-            })) {
-                AnyView(FolderBranch(parent: path, model: model, textFont: textFont, expandedFolders: $expandedFolders))
-            } label: {
-                Label { Text(String(path.split(separator: "/").last ?? "")).font(textFont).lineLimit(1) } icon: {
-                    FolderIconView(icon: model.folderIcon(path), color: model.folderColor(path).map(sessionColor) ?? .blue)
-                }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                    .background(dropTarget == path ? Color.accentColor.opacity(0.25) : .clear)
-                    .draggable("muty-folder:" + path)
-                    .dropDestination(for: String.self) { items, _ in
-                        model.dropSessions(items, into: path)
-                    } isTargeted: { targeted in
-                        if targeted { dropTarget = path }
-                        else if dropTarget == path { dropTarget = nil }
+    private func folder(_ path: String, key: String) -> some View {
+        DisclosureGroup(isExpanded: Binding(get: { expandedFolders.contains(path) }, set: { expanded in
+            if expanded { expandedFolders.insert(path) } else { expandedFolders.remove(path) }
+        })) {
+            AnyView(FolderBranch(parent: path, model: model, textFont: textFont, manual: manual, expandedFolders: $expandedFolders))
+        } label: {
+            Label { Text(String(path.split(separator: "/").last ?? "")).font(textFont).lineLimit(1) } icon: {
+                FolderIconView(icon: model.folderIcon(path), color: model.folderColor(path).map(sessionColor) ?? .blue)
+            }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+                .draggable(key)
+                .modifier(TreeDropTarget(model: model, parent: parent, key: key, manual: manual, folder: path))
+        }.tag(SessionRowID.folder(path))
+        .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
+    }
+}
+
+private struct TreeDropTarget: ViewModifier {
+    let model: AppModel
+    let parent: String?
+    let key: String
+    let manual: Bool
+    var folder: String?
+    @ViewState private var height: CGFloat = 0
+    @ViewState private var position: TreeDrop.Position?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if manual && !model.readOnly {
+            content
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+                .background(position == .inside ? Color.accentColor.opacity(0.25) : .clear)
+                .overlay(alignment: position == .before ? .top : .bottom) {
+                    if position == .before || position == .after {
+                        Color.accentColor.frame(height: 2).allowsHitTesting(false)
                     }
-
-            }.tag(SessionRowID.folder(path))
-            .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
+                }
+                .onDrop(of: [.plainText], delegate: TreeDrop(height: height, isFolder: folder != nil,
+                    position: $position) { value, placement in
+                    if placement == .inside {
+                        model.dropSessions([value], into: folder)
+                    } else {
+                        model.reorderTreeItem(value, relativeTo: key, after: placement == .after, in: parent)
+                    }
+                })
+        } else if let folder {
+            content
+                .background(position == .inside ? Color.accentColor.opacity(0.25) : .clear)
+                .dropDestination(for: String.self) { items, _ in
+                    model.dropSessions(items, into: folder)
+                } isTargeted: { position = $0 ? .inside : nil }
+        } else {
+            content
         }
-        ForEach(model.profiles(in: parent).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) { profile in
-            SessionRow(profile: profile, model: model, textFont: textFont)
-        }
+    }
+}
 
+private struct TreeDrop: DropDelegate {
+    enum Position { case before, inside, after }
+    let height: CGFloat
+    let isFolder: Bool
+    @Binding var position: Position?
+    let move: @MainActor (String, Position) -> Void
+
+    private func placement(_ info: DropInfo) -> Position {
+        let fraction = info.location.y / max(height, 1)
+        if isFolder && (0.25...0.75).contains(fraction) { return .inside }
+        return fraction < 0.5 ? .before : .after
+    }
+
+    func dropEntered(info: DropInfo) { position = placement(info) }
+    func dropExited(info: DropInfo) { position = nil }
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        position = placement(info)
+        return DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        position = nil
+        let providers = info.itemProviders(for: [.plainText])
+        guard providers.count == 1, let provider = providers.first else { return false }
+        let destination = placement(info)
+        _ = provider.loadTransferable(type: String.self) { result in
+            guard case .success(let value) = result else { return }
+            Task { @MainActor in move(value, destination) }
+        }
+        return true
     }
 }
 

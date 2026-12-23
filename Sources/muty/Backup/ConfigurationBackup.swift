@@ -8,14 +8,21 @@ struct ConfigurationBackup: Codable, Identifiable {
     var folders: [String]
     var folderColors: [String: String] = [:]
     var folderIcons: [String: String] = [:]
+    struct TreeLayout: Codable {
+        let manual: Bool
+        let order: [String: [String]]
+    }
+    var treeLayout: TreeLayout?
     var buttonBar: ButtonBarDocument? = nil
+    var restoredSettings: BackupSettings?
+    var restoredHighlights: BackupHighlights?
     // Transient credentials: never encoded by configuration-only export.
     var restoredKeys: [BackupKey] = []
     var restoredBookmarks: [String: [SFTPBookmark]] = [:]
     var sourcePath: String? = nil
     var restoredPasswords: [UUID: String] = [:]
     var restoredCredentials: [SavedCredential] = []
-    private enum CodingKeys: String, CodingKey { case format, version, sessions, folders, folderColors, folderIcons, buttonBar }
+    private enum CodingKeys: String, CodingKey { case format, version, sessions, folders, folderColors, folderIcons, treeLayout, buttonBar }
     init(sessions: [PortableSession], folders: [String], folderColors: [String: String] = [:],
          folderIcons: [String: String] = [:], buttonBar: ButtonBarDocument? = nil) {
         self.sessions = sessions
@@ -32,6 +39,7 @@ struct ConfigurationBackup: Codable, Identifiable {
         folders = try values.decode([String].self, forKey: .folders)
         folderColors = try values.decodeIfPresent([String: String].self, forKey: .folderColors) ?? [:]
         folderIcons = try values.decodeIfPresent([String: String].self, forKey: .folderIcons) ?? [:]
+        treeLayout = try values.decodeIfPresent(TreeLayout.self, forKey: .treeLayout)
         buttonBar = try values.decodeIfPresent(ButtonBarDocument.self, forKey: .buttonBar)
     }
     func validated() throws -> Self {
@@ -119,12 +127,15 @@ struct PortableSession: Codable, Identifiable {
 }
 
 struct RestoreOptions {
+    var restoreSessions = true
     var restorePasswords = false
     var replacePasswords = false
     var linkExistingCredentials = false
     var restoreButtonBar = false
     var restoreKeys = false
     var restoreBookmarks = false
+    var restoreSettings = false
+    var restoreHighlights = false
 }
 
 struct ConfigurationImportPlan {

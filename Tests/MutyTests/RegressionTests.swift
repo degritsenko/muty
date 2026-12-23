@@ -2426,6 +2426,37 @@ final class RegressionTests {
         assert(highlighted[5].1 == "Magenta")
         assert(OutputHighlightColorStyle.sgr(for: "Orange") == "\u{1B}[38;2;255;165;0m")
     }
+    @MainActor func testIndependentBackupCategories() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(store: ProfileStore(directory: directory))
+        let highlights = OutputHighlightStore.shared
+        highlights.rules = OutputHighlightStore.defaultRules
+        highlights.rules[highlights.rules.firstIndex { $0.pattern == "ERROR" }!].pattern = "MYERROR"
+        highlights.addExpandedRules()
+        let rules = highlights.rules
+        assert(Set(rules.map(\.id)).count == rules.count)
+        try runSFTPTest {
+            let full = try await model.makeFullBackup(includePasswords: false)
+            let data = try BackupArchive.encode(full, masterPassword: "fixture")
+            var backup = try BackupArchive.decode(data, masterPassword: "fixture")
+            backup.folders = ["Other"]
+            highlights.rules = []
+            let restore = RestoreOptions(restoreSessions: false, restoreHighlights: true)
+            try model.applyRestore(model.prepareRestore(backup, selected: [], keyBindings: [:], options: restore))
+            assert(model.folders.isEmpty && highlights.rules.map(\.id) == rules.map(\.id))
+
+            var profile = SessionProfile()
+            profile.name = "One"; profile.host = "one.invalid"; profile.user = "demo"; profile.folder = "A/B"
+            let id = profile.id
+            let first = PortableSession(profile, keyName: nil, keyFingerprint: nil)
+            profile.id = UUID(); profile.name = "Two"; profile.folder = "Other"
+            backup.sessions = [first, PortableSession(profile, keyName: nil, keyFingerprint: nil)]
+            try model.applyRestore(model.prepareRestore(backup, selected: [id], keyBindings: [:]))
+            assert(model.folders == ["A", "A/B"])
+        }
+    }
+
     @MainActor func testOutputHighlightTerminalWiring() {
         let suiteName = "muty-output-highlight-wiring-" + UUID().uuidString
         let suite = UserDefaults(suiteName: suiteName)!
@@ -2505,6 +2536,7 @@ final class RegressionTests {
             ("profiles.legacy", tests.testLegacyProfilePreservesPasswordMode),
             ("ui.quickAddressPasteAndColor", tests.testQuickAddressAndPasteSafety),
             ("profiles.folderCanonicalization", tests.testFolderCanonicalization),
+            ("backups.independentCategories", tests.testIndependentBackupCategories),
             ("backups.legacyFolderColors", tests.testLegacyConfigurationBackupWithoutFolderColors),
             ("backups.credentialIdentityConflicts", BackupRestoreTests.credentialIdentityConflicts),
             ("backups.oversizedVaultPreservesOriginal", BackupRestoreTests.oversizedVaultPreservesOriginal),
