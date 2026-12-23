@@ -97,6 +97,47 @@ final class SFTPBrowserModel {
     }
     private(set) var filterFocusRequest = UUID()
     private(set) var pathFocusRequest = UUID()
+    func directoryCompletions(parent: String, prefix: String, remote: Bool) async throws -> [String] {
+        let source = pane(remote: remote)
+        let local = !remote || localOnly
+        let folder = parent == "/" ? parent : String(parent.dropLast())
+        let current = folder.utf8.elementsEqual(source.directory.logicalPath.utf8)
+        let cached = current ? source.files : nil
+        let matches: @Sendable (String) -> Bool = { name in
+            BrowserFile.validName(name) && name.utf8.starts(with: prefix.utf8)
+                && (!name.hasPrefix(".") || prefix.hasPrefix("."))
+        }
+        if local {
+            let lookup = Task.detached(priority: .userInitiated) {
+                if let cached { return cached.filter { $0.displaysAsFolder && matches($0.name) }.map(\.name) }
+                let base = (folder as NSString).expandingTildeInPath
+                let manager = FileManager.default
+                return try manager.contentsOfDirectory(atPath: base).filter { name in
+                    try Task.checkCancellation()
+                    guard matches(name) else { return false }
+                    var directory: ObjCBool = false
+                    return manager.fileExists(atPath: (base as NSString).appendingPathComponent(name),
+                                              isDirectory: &directory) && directory.boolValue
+                }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            }
+            return try await withTaskCancellationHandler { try await lookup.value } onCancel: { lookup.cancel() }
+        }
+        guard !disconnected, canBrowse else { return [] }
+        let candidates = cached?.filter { matches($0.name) }
+        if let candidates, !candidates.contains(where: { $0.isSymlink && $0.linkTarget == nil }) {
+            return candidates.filter(\.displaysAsFolder).map(\.name)
+        }
+        // Never interrupt the browser's main channel or prompt for sudo just to complete a path.
+        let channel = client.linkLookupChannel(cachedPassword: connection.sudoPasswordInMemory)
+        defer { channel.shutdown() }
+        return try await withTaskCancellationHandler {
+            try await channel.perform { client in
+                let files = try candidates ?? client.listForBrowser(folder).files.filter { matches($0.name) }
+                return try client.resolvingLinks(in: files).filter(\.displaysAsFolder).map(\.name)
+            }
+        } onCancel: { channel.shutdown() }
+    }
+
     func focusPath() { pathFocusRequest = UUID() }
     func focusFilter() { filterFocusRequest = UUID() }
     private(set) var status = ""
@@ -1232,7 +1273,7 @@ final class SFTPBrowserModel {
             removalError = nil
             operationID = UUID()
             removing = true
-            removal = Task { [weak self] in
+            removal = Task { [weak self, channel] in
                 guard let self else { return }
                 let progress = SFTPProgressSink { [weak self, weak channel] value in
                     guard let self, let channel, self.connection.removalClient === channel else { return }

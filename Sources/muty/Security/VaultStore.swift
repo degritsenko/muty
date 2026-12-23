@@ -7,6 +7,11 @@ struct SavedCredential: Codable, Identifiable, Equatable {
     var title: String
     var username: String
     var password: String
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.title == rhs.title && lhs.username == rhs.username &&
+            lhs.password.utf8.elementsEqual(rhs.password.utf8)
+    }
+
     func validated() throws -> Self {
         var result = self
         result.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -26,6 +31,16 @@ struct CredentialSummary: Identifiable {
 struct VaultDocument: Codable, Equatable {
     var sessionPasswords: [String: String] = [:]
     var credentials: [SavedCredential] = []
+
+    // Swift String equality folds canonical Unicode equivalents. Secrets are byte-exact.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.credentials == rhs.credentials, lhs.sessionPasswords.count == rhs.sessionPasswords.count else { return false }
+        return lhs.sessionPasswords.allSatisfy { id, secret in
+            guard let other = rhs.sessionPasswords[id] else { return false }
+            return secret.utf8.elementsEqual(other.utf8)
+        }
+    }
+
     func validated() throws -> Self {
         guard sessionPasswords.count <= 10000, credentials.count <= 10000,
               Set(credentials.map(\.id)).count == credentials.count,
@@ -75,7 +90,7 @@ final class VaultStore: CredentialStore {
         file = (directory ?? ProfileStore().directory).appendingPathComponent("password-vault.json")
         guard FileManager.default.fileExists(atPath: file.path) else { return }
         do {
-            let value = try JSONDecoder().decode(VaultEnvelope.self, from: BackupArchive.load(file))
+            let value = try JSONDecoder().decode(VaultEnvelope.self, from: ProtectedStorage.load(file))
             guard value.format == "muty.credentials", value.version == 1,
                   value.protected ? (value.localKey == nil && value.salt?.count == 16) : (value.localKey?.count == 32 && value.salt == nil) else {
                 throw MutyError("Invalid password vault.")
@@ -110,7 +125,7 @@ final class VaultStore: CredentialStore {
         let candidate: SymmetricKey
         if envelope.protected {
             guard let salt = envelope.salt else { throw MutyError("Invalid vault salt.") }
-            candidate = try BackupArchive.deriveKey(password: masterPassword, salt: salt)
+            candidate = try ProtectedStorage.deriveKey(password: masterPassword, salt: salt)
         } else {
             guard let data = envelope.localKey else { throw MutyError("Invalid local vault key.") }
             candidate = SymmetricKey(data: data)
@@ -134,7 +149,7 @@ final class VaultStore: CredentialStore {
         let localKey: Data?
         if let masterPassword {
             salt = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) })
-            candidate = try BackupArchive.deriveKey(password: masterPassword, salt: salt!)
+            candidate = try ProtectedStorage.deriveKey(password: masterPassword, salt: salt!)
             localKey = nil
         } else {
             candidate = SymmetricKey(size: .bits256); salt = nil
@@ -150,12 +165,12 @@ final class VaultStore: CredentialStore {
     }
     private func writeEnvelope(_ value: VaultEnvelope) throws {
         let data = try JSONEncoder().encode(value)
-        guard data.count <= BackupArchive.limit else {
+        guard data.count <= ProtectedStorage.limit else {
             throw MutyError("Password vault exceeds 64 MB. No changes were saved.")
         }
         let directory = file.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try BackupArchive.write(data, to: file)
+        try ProtectedStorage.write(data, to: file)
     }
     func snapshot() throws -> VaultDocument { try ready() }
     func replace(_ value: VaultDocument) throws {

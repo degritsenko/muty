@@ -9,7 +9,7 @@ struct MobaXtermImport: Identifiable, Sendable {
     private(set) var skipped = 0
 
     static func read(_ file: URL) throws -> Self {
-        let data = try BackupArchive.load(file)
+        let data = try ProtectedStorage.load(file)
         guard let text = String(data: data, encoding: .utf8)
                 ?? String(data: data, encoding: .windowsCP1252) else {
             throw MutyError("Unsupported MobaXterm file encoding.")

@@ -1,20 +1,36 @@
 import Foundation
 import CryptoKit
-import CommonCrypto
 import Security
-import Darwin
 
 struct BackupPassword: Codable {
     let sessionID: UUID
     let password: String
 }
 
+struct BackupKey: Codable, Identifiable {
+    // Always allocate a local ID. An archive cannot choose a file name or vault slot.
+    let id = UUID()
+    let name: String
+    let bytes: Data
+    let fingerprint: String?
+    var passphrase: String?
+    var sessions: [UUID] = []
+    enum CodingKeys: String, CodingKey { case name, bytes, fingerprint, passphrase, sessions }
+
+    var record: SSHKeyRecord {
+        SSHKeyRecord(id: id, name: name, path: "", imported: true,
+                     fingerprint: fingerprint ?? "Fingerprint unavailable for encrypted PEM")
+    }
+}
+
 struct FullBackup: Codable {
     var format = "muty.backup"
-    var version = 2
+    var version = 3
     let configuration: ConfigurationBackup
     let passwords: [BackupPassword]
     var credentials: [SavedCredential]? = nil
+    var privateKeys: [BackupKey]? = nil
+    var bookmarks: [String: [SFTPBookmark]]? = nil
 }
 
 private struct EncryptedBackup: Codable {
@@ -33,60 +49,30 @@ struct LockedBackup: Identifiable {
 }
 
 enum BackupArchive {
-    static let limit = 64_000_000
     private static let aad = Data("muty.backup.encrypted:1:PBKDF2-HMAC-SHA256:600000".utf8)
-
-    static func load(_ url: URL) throws -> Data {
-        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size <= limit else { throw MutyError("Backup exceeds 64 MB.") }
-        let data = try Data(contentsOf: url)
-        guard data.count <= limit else { throw MutyError("Backup exceeds 64 MB.") }
-        return data
-    }
 
     static func encrypted(_ data: Data) throws -> Bool {
         struct Header: Decodable { let format: String }
         return try JSONDecoder().decode(Header.self, from: data).format == "muty.backup.encrypted"
     }
 
-    static func deriveKey(password: String, salt: Data) throws -> SymmetricKey {
-        guard !password.isEmpty, password.utf8.count <= 1024, salt.count == 16 else {
-            throw MutyError("Invalid master password or backup salt.")
-        }
-        var output = Data(count: 32)
-        let input = Data(password.utf8)
-        let status = output.withUnsafeMutableBytes { out in
-            input.withUnsafeBytes { pass in
-                salt.withUnsafeBytes { saltBytes in
-                    CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), pass.bindMemory(to: Int8.self).baseAddress,
-                        input.count, saltBytes.bindMemory(to: UInt8.self).baseAddress, salt.count,
-                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), 600_000,
-                        out.bindMemory(to: UInt8.self).baseAddress, 32)
-                }
-            }
-        }
-        guard status == kCCSuccess else { throw MutyError("Could not derive backup encryption key.") }
-        return SymmetricKey(data: output)
-    }
-
-    static func encode(_ backup: FullBackup, masterPassword: String?) throws -> Data {
-        _ = try validatedConfiguration(from: backup)
+    static func encode(_ backup: FullBackup, masterPassword: String) throws -> Data {
+        _ = try validatedConfiguration(from: backup, encrypted: true)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let plain = try encoder.encode(backup)
-        guard plain.count <= limit else { throw MutyError("Backup exceeds 64 MB.") }
-        guard let masterPassword else { return plain }
+        guard plain.count <= ProtectedStorage.limit else { throw MutyError("Backup exceeds 64 MB.") }
         var salt = Data(count: 16)
         let status = salt.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
         guard status == errSecSuccess else { throw MutyError("Could not generate backup salt.") }
-        let sealed = try AES.GCM.seal(plain, using: deriveKey(password: masterPassword, salt: salt), authenticating: aad)
+        let sealed = try AES.GCM.seal(plain, using: ProtectedStorage.deriveKey(password: masterPassword, salt: salt), authenticating: aad)
         guard let combined = sealed.combined else { throw MutyError("Could not encrypt backup.") }
         let data = try encoder.encode(EncryptedBackup(salt: salt, ciphertext: combined))
-        guard data.count <= limit else { throw MutyError("Encrypted backup exceeds 64 MB.") }
+        guard data.count <= ProtectedStorage.limit else { throw MutyError("Encrypted backup exceeds 64 MB.") }
         return data
     }
 
     static func decode(_ data: Data, masterPassword: String? = nil) throws -> ConfigurationBackup {
-        guard data.count <= limit else { throw MutyError("Backup exceeds 64 MB.") }
+        guard data.count <= ProtectedStorage.limit else { throw MutyError("Backup exceeds 64 MB.") }
         let decoder = JSONDecoder()
         struct Header: Decodable { let format: String }
         switch try decoder.decode(Header.self, from: data).format {
@@ -103,21 +89,22 @@ enum BackupArchive {
             let plain: Data
             do {
                 plain = try AES.GCM.open(AES.GCM.SealedBox(combined: envelope.ciphertext),
-                    using: deriveKey(password: masterPassword, salt: envelope.salt), authenticating: aad)
+                    using: ProtectedStorage.deriveKey(password: masterPassword, salt: envelope.salt), authenticating: aad)
             } catch { throw MutyError("Wrong master password or damaged backup.") }
             // Encrypted payload must be a full backup, never another envelope.
             guard try decoder.decode(Header.self, from: plain).format == "muty.backup" else {
                 throw MutyError("Invalid encrypted backup payload.")
             }
-            return try validatedConfiguration(from: decoder.decode(FullBackup.self, from: plain))
-        case "muty.backup": return try validatedConfiguration(from: decoder.decode(FullBackup.self, from: data))
+            return try validatedConfiguration(from: decoder.decode(FullBackup.self, from: plain), encrypted: true)
+        case "muty.backup": return try validatedConfiguration(from: decoder.decode(FullBackup.self, from: data), encrypted: false)
         default: throw MutyError("Invalid or unsupported muty backup.")
         }
     }
 
-    private static func validatedConfiguration(from backup: FullBackup) throws -> ConfigurationBackup {
+    private static func validatedConfiguration(from backup: FullBackup, encrypted: Bool) throws -> ConfigurationBackup {
         var configuration = try backup.configuration.validated()
-        guard backup.format == "muty.backup", (backup.version == 1 || backup.version == 2),
+        guard backup.format == "muty.backup", (1...3).contains(backup.version),
+              backup.version == 3 || (backup.privateKeys == nil && backup.bookmarks == nil),
               backup.passwords.count <= configuration.sessions.count,
               Set(backup.passwords.map(\.sessionID)).count == backup.passwords.count else {
             throw MutyError("Invalid backup password records.")
@@ -136,6 +123,30 @@ enum BackupArchive {
         }
         configuration.restoredCredentials = credentials
         let sessionsByID = Dictionary(uniqueKeysWithValues: configuration.sessions.map { ($0.id, $0) })
+        let keys = backup.privateKeys ?? []
+        guard keys.count <= 10000, encrypted || keys.isEmpty else {
+            throw MutyError("Private keys require an encrypted backup.")
+        }
+        var bound = Set<UUID>()
+        var fingerprints = Set<String>()
+        for key in keys {
+            guard !key.name.isEmpty, !key.name.contains("/"), !key.name.contains("\0"),
+                  key.bytes.count <= 1_048_576, !key.bytes.contains(0),
+                  let text = String(data: key.bytes, encoding: .utf8), text.hasPrefix("-----BEGIN "),
+                  text.contains("PRIVATE KEY-----") else { throw MutyError("Invalid SSH key in backup.") }
+            let details = try SSHKeyLibrary.details(text, secret: key.passphrase)
+            guard details.fingerprint == key.fingerprint,
+                  key.fingerprint.map({ fingerprints.insert($0).inserted }) ?? true,
+                  key.passphrase == nil || details.protected else { throw MutyError("SSH key fingerprint or protection mismatch.") }
+            if let secret = key.passphrase { try VaultStore.validatePassword(secret) }
+            for id in key.sessions {
+                guard let session = sessionsByID[id], session.connectionType.usesSSH,
+                      session.authentication.supportsKey, session.keyFingerprint == key.fingerprint,
+                      bound.insert(id).inserted else { throw MutyError("Invalid SSH key binding in backup.") }
+            }
+        }
+        configuration.restoredKeys = keys
+        configuration.restoredBookmarks = backup.bookmarks ?? [:]
         for entry in backup.passwords {
             guard let session = sessionsByID[entry.sessionID],
                   session.connectionType.usesSSH, session.authentication.supportsPassword, session.credentialID == nil,
@@ -146,20 +157,5 @@ enum BackupArchive {
             configuration.restoredPasswords[entry.sessionID] = entry.password
         }
         return configuration
-    }
-
-    static func write(_ data: Data, to url: URL) throws {
-        // Create a private temporary file before writing any secret bytes.
-        let temporary = url.deletingLastPathComponent().appendingPathComponent(".muty-backup-" + UUID().uuidString)
-        guard FileManager.default.createFile(atPath: temporary.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-            throw MutyError("Could not create backup file.")
-        }
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let handle = try FileHandle(forWritingTo: temporary)
-        do { try handle.write(contentsOf: data); try handle.synchronize(); try handle.close() }
-        catch { try? handle.close(); throw error }
-        guard Darwin.rename(temporary.path, url.path) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
     }
 }

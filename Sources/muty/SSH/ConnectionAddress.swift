@@ -44,7 +44,21 @@ enum PasteSafety {
         if !line.isEmpty { chunks.append(line) }
         return chunks
     }
+    static func firstControl(_ text: String) -> String? {
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 9, 10, 13: continue // Tabs are literal. Line breaks follow the multiline preference.
+            case 27: return "Esc"
+            case 0...31: return "Ctrl+" + String(UnicodeScalar(UInt8(scalar.value + 64)))
+            case 127: return "DEL"
+            case 128...159: return String(format: "U+%04X", scalar.value)
+            default: continue
+            }
+        }
+        return nil
+    }
+
     static func needsConfirmation(_ text: String) -> Bool {
-        text.unicodeScalars.contains { CharacterSet.newlines.contains($0) }
+        text.unicodeScalars.contains { CharacterSet.newlines.contains($0) } || firstControl(text) != nil
     }
 }

@@ -497,7 +497,7 @@ final class RegressionTests {
             let snapshot = try await source.makeFullBackup()
             let archive = try BackupArchive.encode(snapshot, masterPassword: "disposable-archive-password")
             let backup = try BackupArchive.decode(archive, masterPassword: "disposable-archive-password")
-            let plan = try destination.prepareRestore(backup, selected: [profile.id], keyBindings: [:], restorePasswords: true)
+            let plan = try destination.prepareRestore(backup, selected: [profile.id], keyBindings: [:], options: .init(restorePasswords: true))
             try destination.applyRestore(plan)
             let restored = try destinationStore.load()
             guard let session = restored.first, restored.count == 1, session.savePassword,
@@ -604,11 +604,11 @@ final class RegressionTests {
         connection.terminal.send(txt: command + "\n")
         let deadline = Date().addingTimeInterval(12)
         while connection.running && Date() < deadline {
-            let output = String(decoding: connection.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+            let output = String(decoding: connection.terminal.getBufferAsData(), as: UTF8.self)
             if output.contains("MUTY_PTY_OK Привет") { break }
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
-        let output = String(decoding: connection.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+        let output = String(decoding: connection.terminal.getBufferAsData(), as: UTF8.self)
         guard output.contains("MUTY_PTY_OK Привет") else { throw MutyError("libssh PTY command failed.") }
 
         connection.terminal.send(txt: "exit\n")
@@ -674,7 +674,7 @@ final class RegressionTests {
                 }
             } else {
                 guard connection.transportReady else {
-                    let output = String(decoding: connection.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+                    let output = String(decoding: connection.terminal.getBufferAsData(), as: UTF8.self)
                     throw MutyError("Isolated host-key SSH failed: \(scenario); \(connection.error ?? connection.status); \(output.suffix(3000))")
                 }
                 let app = AppModel(store: ProfileStore(directory: directory.appendingPathComponent(scenario + "/profile")), keychain: LockedCredentials())
@@ -773,7 +773,7 @@ final class RegressionTests {
         var succeeded = false
         while connection.running && Date() < deadline {
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
-            let text = String(decoding: connection.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+            let text = String(decoding: connection.terminal.getBufferAsData(), as: UTF8.self)
             // Marker alone is echoed before auth. Require a separate output line.
             if text.components(separatedBy: "\n").contains(where: {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines) == "MUTY_FULL_CHAIN_OK"
@@ -851,7 +851,8 @@ final class RegressionTests {
         try waitForInteractiveShell(second)
         let shells = all.map { $0.terminal.inputTarget }
         func output(_ c: SSHConnection) -> String {
-            String(decoding: c.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+            // Poll only the active screen, even after the 5,000-line flood.
+            c.terminal.visibleRowsText(0..<c.terminal.terminalDimensions.rows).joined(separator: "\n")
         }
         func wait(_ predicate: () -> Bool) -> Bool {
             let deadline = Date().addingTimeInterval(10)
@@ -880,7 +881,7 @@ final class RegressionTests {
         second.terminal.send(txt: "printf 'STILL_ALIVE\\n'\n")
         guard wait({ marker(second, "STILL_ALIVE") }) else { throw MutyError("Neighbor session was disrupted") }
         second.terminal.frame = NSRect(x: 0, y: 0, width: 1100, height: 700)
-        let terminal = second.terminal.getTerminal()
+        let terminal = second.terminal.terminalDimensions
         second.terminal.send(txt: "stty size; printf 'RESIZE_DONE\\n'\n")
         guard wait({ marker(second, "RESIZE_DONE") }) else { throw MutyError("Resize command stalled") }
         let expectedSize = "\(terminal.rows) \(terminal.cols)"
@@ -893,20 +894,19 @@ final class RegressionTests {
         guard wait({ marker(second, "CTRL_C_OK") }) else { throw MutyError("Ctrl-C did not restore shell input") }
         second.terminal.send(txt: "seq 1 5000; printf 'FLOOD_DONE\\n'\n")
         guard wait({ marker(second, "FLOOD_DONE") }) else { throw MutyError("Output flood stalled") }
-        second.terminal.send(txt: "vim -Nu NONE -n /tmp/muty-vim-check\n")
-        guard wait({ second.terminal.getTerminal().isCurrentBufferAlternate }) else { throw MutyError("vim did not open alternate screen") }
+        second.terminal.send(txt: "vim -Nu NONE -n /tmp/muty-vim-check && grep -qx PTY_VIM_TEXT /tmp/muty-vim-check && printf 'VIM_OK\\n'\n")
+        guard wait({ second.terminal.terminalInputStateSnapshot()?.isAlternateBuffer == true }) else { throw MutyError("vim did not open alternate screen") }
         second.terminal.send(txt: "iPTY_VIM_TEXT")
         guard wait({ output(second).contains("PTY_VIM_TEXT") }) else { throw MutyError("vim did not accept text") }
         second.terminal.send(txt: "\u{1b}")
         second.terminal.send(txt: ":wq\n")
-        guard wait({ !second.terminal.getTerminal().isCurrentBufferAlternate }) else { throw MutyError("vim did not return to shell") }
-        second.terminal.send(txt: "grep -qx PTY_VIM_TEXT /tmp/muty-vim-check && printf 'VIM_OK\\n'\n")
+        guard wait({ second.terminal.terminalInputStateSnapshot()?.isAlternateBuffer == false }) else { throw MutyError("vim did not return to shell") }
         guard wait({ marker(second, "VIM_OK") }) else { throw MutyError("vim saved text verification failed") }
-        second.terminal.send(txt: "top -d 1\n")
-        let topPause = Date().addingTimeInterval(0.5)
-        while Date() < topPause { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        second.terminal.send(txt: "top -d 1 && printf 'TOP_EXIT_OK\\n'\n")
+        guard wait({ output(second).contains("PID") && output(second).contains("CPU") }) else {
+            throw MutyError("top did not render its process table")
+        }
         second.terminal.send(txt: "q")
-        second.terminal.send(txt: "printf 'TOP_EXIT_OK\\n'\n")
         guard wait({ marker(second, "TOP_EXIT_OK") }) else { throw MutyError("top exit failed") }
         second.terminal.send(txt: "printf 'PASTE_ONE\\n'\nprintf 'PASTE_TWO\\n'\n")
         guard wait({ marker(second, "PASTE_ONE") && marker(second, "PASTE_TWO") }) else { throw MutyError("multiline terminal input failed") }
@@ -934,7 +934,7 @@ final class RegressionTests {
         var ready = false
         while c.running && Date() < deadline {
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
-            let text = String(decoding: c.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+            let text = String(decoding: c.terminal.getBufferAsData(), as: UTF8.self)
             if text.components(separatedBy: "\n").contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "NETWORK_READY" }) { ready = true; break }
         }
         guard ready else { throw MutyError("Network test did not authenticate") }
@@ -1066,7 +1066,7 @@ final class RegressionTests {
         assert(store.document.buttons.first?.id == copy.id)
         let document = try store.snapshot()
         let backup = FullBackup(configuration: ConfigurationBackup(sessions: [], folders: [], buttonBar: document), passwords: [])
-        let decoded = try BackupArchive.decode(BackupArchive.encode(backup, masterPassword: nil))
+        let decoded = try BackupArchive.decode(BackupArchive.encode(backup, masterPassword: "fixture"), masterPassword: "fixture")
         assert(decoded.buttonBar?.buttons.count == 2 && decoded.buttonBar?.folderSets["Prod"] == set)
         let movedFolders = try store.movingFolders(["Prod": "Archive/Prod"])
         try store.replace(movedFolders)
@@ -2150,7 +2150,7 @@ final class RegressionTests {
                 switch segment {
                 case .raw(let bytes):
                     data.append(contentsOf: bytes)
-                case .highlighted(let bytes, let color):
+                case .highlighted(let bytes, let color, _):
                     data.append(contentsOf: bytes)
                     highlighted.append((String(decoding: bytes, as: UTF8.self), color))
                 }
@@ -2215,7 +2215,7 @@ final class RegressionTests {
                 switch segment {
                 case .raw(let bytes):
                     data.append(contentsOf: bytes)
-                case .highlighted(let bytes, let color):
+                case .highlighted(let bytes, let color, _):
                     data.append(contentsOf: bytes)
                     highlighted.append((String(decoding: bytes, as: UTF8.self), color))
                 }
@@ -2355,7 +2355,7 @@ final class RegressionTests {
         let red = OutputHighlightRuleSet(rules: [OutputHighlightRule(pattern: "ERROR", color: "Red", wholeWord: true)])
         var transformer = OutputHighlightTransformer()
         let headless = HeadlessTerminal { _ in }
-        OutputHighlightApplier.feed(transformer.process(Array("ERROR tail\n".utf8)[...], ruleSet: red), currentForeground: { headless.terminal.currentAttribute.fg }, feed: { headless.terminal.feed(byteArray: $0) })
+        headless.terminal.feed(byteArray: OutputHighlightApplier.render(transformer.process(Array("ERROR tail\n".utf8)[...], ruleSet: red)))
         let line = headless.terminal.getLine(row: 0)!
         assert(line[0].attribute.fg == .ansi256(code: 9))
         assert(line[0].attribute.bg == .defaultColor)
@@ -2365,7 +2365,7 @@ final class RegressionTests {
         // A coloured background is preserved: only the foreground is rewritten.
         var colouredBackground = OutputHighlightTransformer()
         let third = HeadlessTerminal { _ in }
-        OutputHighlightApplier.feed(colouredBackground.process(Array("\u{1B}[44mERROR\u{1B}[0m\n".utf8)[...], ruleSet: red), currentForeground: { third.terminal.currentAttribute.fg }, feed: { third.terminal.feed(byteArray: $0) })
+        third.terminal.feed(byteArray: OutputHighlightApplier.render(colouredBackground.process(Array("\u{1B}[44mERROR\u{1B}[0m\n".utf8)[...], ruleSet: red)))
         let thirdLine = third.terminal.getLine(row: 0)!
         assert(thirdLine[0].attribute.fg == .ansi256(code: 9))
         assert(thirdLine[0].attribute.bg == .ansi256(code: 4))
@@ -2374,7 +2374,7 @@ final class RegressionTests {
         let green = OutputHighlightRuleSet(rules: [OutputHighlightRule(pattern: "OK", color: "Green", wholeWord: true)])
         var coloured = OutputHighlightTransformer()
         let second = HeadlessTerminal { _ in }
-        OutputHighlightApplier.feed(coloured.process(Array("\u{1B}[32mOK then\n".utf8)[...], ruleSet: green), currentForeground: { second.terminal.currentAttribute.fg }, feed: { second.terminal.feed(byteArray: $0) })
+        second.terminal.feed(byteArray: OutputHighlightApplier.render(coloured.process(Array("\u{1B}[32mOK then\n".utf8)[...], ruleSet: green)))
         let secondLine = second.terminal.getLine(row: 0)!
         assert(secondLine[0].attribute.fg == .ansi256(code: 10))
         assert(secondLine[1].attribute.fg == .ansi256(code: 10))
@@ -2414,7 +2414,7 @@ final class RegressionTests {
         let segments = transformer.process(Array(line.utf8)[...], ruleSet: store.ruleSet)
         var highlighted: [(String, String)] = []
         for segment in segments {
-            if case .highlighted(let bytes, let color) = segment {
+            if case .highlighted(let bytes, let color, _) = segment {
                 highlighted.append((String(decoding: bytes, as: UTF8.self), color))
             }
         }
@@ -2428,40 +2428,23 @@ final class RegressionTests {
     }
     @MainActor func testOutputHighlightTerminalWiring() {
         let suiteName = "muty-output-highlight-wiring-" + UUID().uuidString
-        guard let suite = UserDefaults(suiteName: suiteName) else { fatalError("Cannot create defaults suite") }
+        let suite = UserDefaults(suiteName: suiteName)!
         defer { suite.removePersistentDomain(forName: suiteName) }
         let store = OutputHighlightStore(defaults: suite)
         let view = ReconnectTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 400))
         view.highlightStore = store
-
-        view.dataReceived(slice: Array("\rERROR tail\n".utf8)[...])
-        view.flushPendingOutput()
-        let first = view.getTerminal().getLine(row: 0)!
-        assert(first[0].attribute.fg == .ansi256(code: 9))
-        assert(first[6].attribute.fg == .defaultColor)
-
-        // Disabling through the store makes the terminal receive raw output again.
+        view.receiveOutput(Array("\rERROR tail\n".utf8)[...], driver: nil)
         store.enabled = false
-        view.dataReceived(slice: Array("\rERROR\n".utf8)[...])
-        view.flushPendingOutput()
-        let second = view.getTerminal().getLine(row: 1)!
-        assert(second[0].attribute.fg == .defaultColor)
-
-        // Re-enabling resumes highlighting.
+        view.receiveOutput(Array("\r\u{1B}[32mERROR\n\u{1B}]0;".utf8)[...], driver: nil)
         store.enabled = true
-        view.dataReceived(slice: Array("\rERROR\n".utf8)[...])
+        view.receiveOutput(Array("ERROR\u{07}\rERROR tail\n".utf8)[...], driver: nil)
         view.flushPendingOutput()
-        let third = view.getTerminal().getLine(row: 2)!
-        assert(third[0].attribute.fg == .ansi256(code: 9))
-
-        // Enabling in the middle of an OSC must not inject SGR bytes into the OSC payload.
-        store.enabled = false
-        view.dataReceived(slice: Array("\u{1B}]0;".utf8)[...])
-        store.enabled = true
-        view.dataReceived(slice: Array("ERROR\u{07}\rERROR\n".utf8)[...])
-        view.flushPendingOutput()
-        let fourth = view.getTerminal().getLine(row: 3)!
-        assert(fourth[0].attribute.fg == .ansi256(code: 9))
+        let rows = view.terminalContentSnapshot(region: .viewport)!.rows
+        assert(rows[0].cells[0].attribute.fg == .ansi256(code: 9))
+        assert(rows[0].cells[6].attribute.fg == .defaultColor)
+        assert(rows[1].cells[0].attribute.fg == .ansi256(code: 2))
+        assert(rows[2].cells[0].attribute.fg == .ansi256(code: 9))
+        assert(rows[2].cells[6].attribute.fg == .ansi256(code: 2))
     }
 }
 

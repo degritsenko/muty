@@ -320,6 +320,7 @@ struct AppSettingsView: View {
 private struct GeneralSettingsView: View {
     let model: AppModel
     @AppStorage("checkUpdatesOnLaunch") private var checkUpdatesOnLaunch = true
+    @AppStorage("autoReconnect") private var autoReconnect = false
     @AppStorage("sessionManagerFontSize") private var managerFontSize = 12
     @ViewState private var choosingStartup = false
     @ViewState private var startupQuery = ""
@@ -403,9 +404,13 @@ private struct GeneralSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
                 SettingsPageTitle("General")
-                SettingsSwitch("Check for updates at startup", isOn: $checkUpdatesOnLaunch,
-                               hint: "Checks GitHub Releases. Updates are installed manually.")
-                    .settingsGroup()
+                SettingsSection {
+                    SettingsSwitch("Check for updates at startup", isOn: $checkUpdatesOnLaunch,
+                                   hint: "Checks GitHub Releases. Updates are installed manually.")
+                    Divider()
+                    SettingsSwitch("Auto reconnect", isOn: $autoReconnect,
+                                   hint: "Retry interrupted SSH connections once when the network is available.")
+                }
                 Text("On launch").font(.headline)
                 Grid(alignment: .leading, horizontalSpacing: SettingsStyle.columnSpacing, verticalSpacing: SettingsStyle.rowSpacing) {
                     GridRow {
@@ -473,6 +478,8 @@ private struct TerminalSettingsView: View {
     @AppStorage("terminalScrollback") private var scrollback = 10000.0
     @AppStorage("optionAsMetaKey") private var meta = true
     @AppStorage("confirmMultilinePaste") private var confirmPaste = true
+    @AppStorage("terminalCopyOnSelect") private var copyOnSelect = false
+    @AppStorage("terminalPasteOnRightClick") private var pasteOnRightClick = false
 
     private var monospacedFonts: [(family: String, name: String)] {
         let manager = NSFontManager.shared
@@ -548,8 +555,15 @@ private struct TerminalSettingsView: View {
                     terminalPreview
                 }
                 .settingsGroup()
-                VStack(spacing: 8) {
+                VStack(spacing: 4) {
+                    SettingsSwitch("Copy on select", isOn: $copyOnSelect)
+                        .help("Copy selected terminal text to the clipboard when you release the mouse.")
+                    Divider()
+                    SettingsSwitch("Paste on right-click", isOn: $pasteOnRightClick)
+                        .help("Right-click to paste unless the terminal app handles the mouse.")
+                    Divider()
                     SettingsSwitch("Confirm multi-line paste", isOn: $confirmPaste)
+                        .help("Pasting control characters such as Esc or Ctrl+C always requires confirmation.")
                     Divider()
                     SettingsSwitch("Use Option as Alt", isOn: $meta,
                                    hint: "Sends Alt/Meta shortcuts to the shell. Turn off to type macOS Option characters.")
@@ -719,7 +733,9 @@ private struct KeyLibraryView: View {
             HStack(spacing: 6) {
                 if key.pendingDeletion != true {
                     Button("Copy Public Key") { copyValue(key, publicKey: true) }.disabled(info == nil)
-                    if info != nil || key.passphraseID != nil {
+                    if let info, !info.protected, key.passphraseID == nil {
+                        Button("Set Passphrase…") { editProtection(key, info: info, remove: false) }
+                    } else if info != nil || key.passphraseID != nil {
                         Menu("Passphrase") { protectionActions(key) }.fixedSize()
                     }
                     Spacer()
@@ -762,11 +778,11 @@ private struct KeyLibraryView: View {
         passphraseAction(key).disabled(library.busy)
         if let info = details[key.id] {
             Button(info.protected ? "Change Passphrase…" : "Set Passphrase…") {
-                ModalPresentation.schedule { editProtection(key, info: info, remove: false) }
+                scheduleProtectionEdit(key, info: info, remove: false)
             }.disabled(library.busy)
             if info.protected {
                 Button("Remove Passphrase…", role: .destructive) {
-                    ModalPresentation.schedule { editProtection(key, info: info, remove: true) }
+                    scheduleProtectionEdit(key, info: info, remove: true)
                 }.disabled(library.busy)
             }
         }
@@ -785,6 +801,17 @@ private struct KeyLibraryView: View {
             Button("Rename…") { beginRename(key) }.disabled(library.busy)
         }
         Button("Remove…", role: .destructive) { remove(key) }.disabled(library.busy)
+    }
+
+    private func scheduleProtectionEdit(_ key: SSHKeyRecord, info: SSHKeyLibrary.Details, remove: Bool) {
+        // Resolve the modal parent after AppKit has finished tracking the menu.
+        RunLoop.main.perform(inModes: [.default, .modalPanel]) {
+            MainActor.assumeIsolated {
+                guard NSApp.modalWindow is ModalSettingsWindow, !library.busy,
+                      library.keys.contains(key), key.pendingDeletion != true else { return }
+                editProtection(key, info: info, remove: remove)
+            }
+        }
     }
 
     private func editProtection(_ key: SSHKeyRecord, info: SSHKeyLibrary.Details, remove: Bool) {

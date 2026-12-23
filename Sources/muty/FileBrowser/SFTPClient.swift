@@ -1,6 +1,13 @@
 import Foundation
 import Darwin
 
+private extension FileHandle {
+    // One queue task can span an entire transfer. Drain temporary NSData objects per read.
+    func readTransferChunk(upToCount count: Int) throws -> Data? {
+        try autoreleasepool { try read(upToCount: count) }
+    }
+}
+
 struct LocalCopyCleanupError: LocalizedError {
     let path: String
     let cause: Error
@@ -385,7 +392,7 @@ final class SFTPClient: @unchecked Sendable {
             }
             if descriptors[0].revents != 0 {
                 // Read through exactly the marker so no protocol bytes can be consumed.
-                guard let byte = try output.read(upToCount: 1), !byte.isEmpty else {
+                guard let byte = try output.readTransferChunk(upToCount: 1), !byte.isEmpty else {
                     let message = String(decoding: terminalText + diagnosticText, as: UTF8.self)
                     throw MutyError("Could not start SFTP as root. Check sudo permissions and the external sftp-server. " + String(message.suffix(1000)))
                 }
@@ -426,7 +433,7 @@ final class SFTPClient: @unchecked Sendable {
                 }
                 continue
             }
-            guard let next = try output.read(upToCount: count - value.count), !next.isEmpty else {
+            guard let next = try output.readTransferChunk(upToCount: count - value.count), !next.isEmpty else {
                 throw MutyError("SFTP channel ended. The server may not provide SFTP, or the SSH connection ended.")
             }
             value.append(next)
@@ -1124,7 +1131,7 @@ final class SFTPClient: @unchecked Sendable {
                 var bytes: UInt64 = 0
                 while true {
                     try checkCancellation()
-                    let chunk = try localCopyStep("Read file", path: source) { try input.read(upToCount: 262144) }
+                    let chunk = try localCopyStep("Read file", path: source) { try input.readTransferChunk(upToCount: 262144) }
                     guard let data = chunk, !data.isEmpty else { break }
                     try localCopyStep("Write destination", path: target) { try output.write(contentsOf: data) }
                     bytes += UInt64(data.count)
@@ -1229,7 +1236,7 @@ final class SFTPClient: @unchecked Sendable {
             var lengths: [UInt64] = []
             for _ in 0..<32 {
                 try checkCancellation()
-                guard let data = try file.read(upToCount: 32768), !data.isEmpty else { break }
+                guard let data = try file.readTransferChunk(upToCount: 32768), !data.isEmpty else { break }
                 var packet = SFTPPacket()
                 packet.string(handle); packet.u64(offset); packet.string(data)
                 requests.append((6, packet)); lengths.append(UInt64(data.count))
@@ -1242,7 +1249,15 @@ final class SFTPClient: @unchecked Sendable {
                 progress(local.lastPathComponent, acknowledged, UInt64(info.st_size))
             }
         }
-        guard offset == UInt64(info.st_size) else { throw MutyError("Source file changed while uploading. Try again.") }
+        var final = stat(), pathInfo = stat()
+        guard offset == UInt64(info.st_size), fstat(fd, &final) == 0,
+              final.st_size == info.st_size,
+              final.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec,
+              final.st_mtimespec.tv_nsec == info.st_mtimespec.tv_nsec,
+              final.st_ctimespec.tv_sec == info.st_ctimespec.tv_sec,
+              final.st_ctimespec.tv_nsec == info.st_ctimespec.tv_nsec,
+              lstat(local.path, &pathInfo) == 0, pathInfo.st_dev == info.st_dev, pathInfo.st_ino == info.st_ino
+        else { throw MutyError("Source file changed while uploading. Try again.") }
         if let ownership {
             guard let owner = ownership.owner, let group = ownership.group, let mode = ownership.permissions else {
                 throw MutyError("The server did not provide ownership information. The original file was not replaced.")
@@ -1355,7 +1370,7 @@ final class SFTPClient: @unchecked Sendable {
             fileCopied?()
         }
         try checkCancellation()
-        if replace && exists { try beforeCommit?() }
+        if replace { try beforeCommit?() }
         // renamex_np with RENAME_EXCL prevents a race from overwriting a new file.
         let result = replace && exists ? Darwin.rename(temporary.path, local.path) : renamex_np(temporary.path, local.path, UInt32(RENAME_EXCL))
         guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }

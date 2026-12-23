@@ -20,13 +20,13 @@ Native SSH and SFTP client for macOS. Built with SwiftUI and SwiftTerm, powered 
 
 Use **⌘⇧K** to find a saved session and **⌘⌥←** or **⌘⌥→** to switch between split panes. The terminal, SFTP and tunnels share one connection to the destination. The SSH and SFTP status bar shows total traffic and lets you manage tunnels. RTT measures the round trip to the destination over SSH and disappears if no reply is available. With a jump host, RTT covers both hops while traffic counters cover the TCP connection between your Mac and the jump host.
 
-muty supports passwords, private keys, key plus password and a single keyboard-interactive password prompt. SSH agent authentication and multi-prompt challenges are unsupported.
+muty supports passwords, private keys, key plus password and multi-round keyboard-interactive authentication, including PAM password changes and one-time codes. SSH agent authentication is unsupported.
 
 ## SSH keys and backups
 
 In **Settings → SSH Keys**, use **Link Key File…** to reference an existing file or **Import Key Copy…** to keep an independent copy. Setting, changing or removing a passphrase rewrites the linked original or the imported copy. Back up the key separately before editing it. **Save Passphrase…** and **Forget Passphrase…** only affect the local vault.
 
-**Back Up** enables encryption by default. Keep the backup password separately. Backups exclude private key files.
+**Back Up** requires a password and encrypts every new backup. Keep the password separately. Private keys are optional and excluded by default. External keys are restored as managed copies.
 
 ## SFTP browser
 

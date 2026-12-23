@@ -5,7 +5,7 @@ import SwiftUI
 final class PasswordInput: NSView {
     private let secure = NSSecureTextField()
     private let visible = NSTextField()
-    private let reveal = NSButton()
+    private let reveal = ModalButton()
     private var showing = false
 
     var stringValue: String {
@@ -45,6 +45,7 @@ final class PasswordInput: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    var revealButton: NSButton { reveal }
     var isEditing: Bool { (showing ? visible : secure).currentEditor() != nil }
 
     override var acceptsFirstResponder: Bool { true }
@@ -74,7 +75,8 @@ final class PasswordInput: NSView {
         reveal.setAccessibilityLabel(title)
         let field = showing ? visible : secure
         field.nextKeyView = reveal
-        reveal.nextKeyView = nextKeyView
+        // Preserve the host panel’s next control when toggling visibility.
+        if let nextKeyView, nextKeyView !== field, nextKeyView !== reveal { reveal.nextKeyView = nextKeyView }
     }
 }
 

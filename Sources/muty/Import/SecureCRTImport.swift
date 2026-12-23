@@ -186,8 +186,8 @@ extension AppModel {
             if preview.profiles.isEmpty { backup.restoredCredentials = preview.credentials }
         }
         try importConfiguration(backup, selected: Set(backup.sessions.map(\.id)), keyBindings: [:],
-                                restorePasswords: importPasswords, replacePasswords: importPasswords && replacePasswords,
-                                linkExistingCredentials: true)
+                                options: .init(restorePasswords: importPasswords, replacePasswords: importPasswords && replacePasswords,
+                                linkExistingCredentials: true))
         if skipped > 0 || omittedPasswords > 0 {
             showOperationStatus((operationStatus ?? "Import complete.") + " \(skipped) sessions and \(omittedPasswords) unavailable/incompatible password records skipped.", kind: .warning)
         }

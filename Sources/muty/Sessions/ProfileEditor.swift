@@ -355,6 +355,7 @@ struct ProfileEditor: View {
                         .padding(4)
                     }
                     .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                    .persistentScrollIndicators(controlSize: .small)
                     .id(page)
                 }
             }

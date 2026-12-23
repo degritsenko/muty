@@ -12,15 +12,14 @@ struct FullBackupExportView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
     @ViewState private var includePasswords = true
-    @ViewState private var encrypted = true
+    @ViewState private var includeKeys = false
     @ViewState private var password = ""
     @ViewState private var confirmation = ""
-    @ViewState private var acknowledged = false
     @ViewState private var busy = false
     @ViewState private var error: String?
     @ViewState private var log = BackupOperationLog()
     private var ready: Bool {
-        encrypted ? !password.isEmpty && password.utf8.count <= 1024 && password == confirmation : (!includePasswords || acknowledged)
+        !password.isEmpty && password.utf8.count <= 1024 && password.utf8.elementsEqual(confirmation.utf8)
     }
     var body: some View {
         Group {
@@ -44,9 +43,12 @@ struct FullBackupExportView: View {
             SettingsPageTitle("Back Up")
             SettingsSection {
                 SettingsSwitch("Include passwords", isOn: $includePasswords)
-                Text(includePasswords ? "Includes configuration, Button Bar, session passwords and shared credentials. Private keys are excluded." : "Includes sessions, folders and Button Bar. Passwords, shared credentials and private keys are excluded.")
-                    .font(.callout).foregroundStyle(.secondary)
-                if !externalKeySessions.isEmpty {
+                Text("Sessions, folders, bookmarks and Button Bar are always included. Passwords include shared credentials and saved passphrases for exported keys.")
+                    .font(.caption).foregroundStyle(.secondary)
+                SettingsSwitch("Include SSH private keys", isOn: $includeKeys)
+                Text("Includes all library keys and external session keys. External files are restored as managed copies.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !includeKeys && !externalKeySessions.isEmpty {
                     Text("Select a key from the SSH key library for these sessions when restoring.")
                         .font(.callout)
                     ScrollView {
@@ -61,30 +63,25 @@ struct FullBackupExportView: View {
                     .frame(height: min(CGFloat(externalKeySessions.count) * 22, 100))
                     .font(.caption)
                 }
-                Text("Button commands are included. Use encryption if commands contain sensitive values.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             SettingsSection {
-                SettingsSwitch("Encrypt backup", isOn: $encrypted)
-                if encrypted {
-                    Text("Choose a password for this backup. It can differ from your app master password.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Backup password").font(.callout)
-                        RevealablePasswordField("Backup password", text: $password).labelsHidden()
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Confirm backup password").font(.callout)
-                        RevealablePasswordField("Confirm backup password", text: $confirmation).labelsHidden()
-                    }
-                    Text("Keep this password separately. Without it, the backup cannot be restored.")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if includePasswords {
-                    Text("This file will contain readable SSH passwords. Anyone with access to it can read them.")
-                        .foregroundStyle(.orange)
-                    Toggle("I understand: passwords will be saved without encryption", isOn: $acknowledged)
-                        .font(.callout)
+                Text("All backups are encrypted. Choose a backup password. It can differ from your app master password.")
+                    .font(.callout).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Backup password").font(.callout)
+                    RevealablePasswordField("Backup password", text: $password).labelsHidden()
                 }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Confirm backup password").font(.callout)
+                    RevealablePasswordField("Confirm backup password", text: $confirmation).labelsHidden()
+                }
+                if password.utf8.count > 1024 {
+                    Text("Backup password exceeds 1024 UTF-8 bytes.").font(.caption).foregroundStyle(.red)
+                } else if !confirmation.isEmpty && !password.utf8.elementsEqual(confirmation.utf8) {
+                    Text("Passwords do not match.").font(.caption).foregroundStyle(.red)
+                }
+                Text("Keep this password separately. Without it, the backup cannot be restored.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             if busy { ProgressView(model.backupProgress ?? "Writing backup…") }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
@@ -95,7 +92,6 @@ struct FullBackupExportView: View {
             }
         }.padding(SettingsStyle.pageInset).frame(width: 470)
         .disabled(busy).interactiveDismissDisabled(busy)
-        .onChange(of: includePasswords) { _, _ in acknowledged = false }
         .onDisappear { password = ""; confirmation = "" }
     }
     private func export() {
@@ -110,17 +106,17 @@ struct FullBackupExportView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         busy = true; error = nil
         log.start("Back Up", path: url.path)
-        let master = encrypted ? password : nil
+        let master = password
         Task { @MainActor in
             do {
-                let backup = try await model.makeFullBackup(includePasswords: includePasswords, progress: { log.append($0) })
+                let backup = try await model.makeFullBackup(includePasswords: includePasswords, includeKeys: includeKeys, progress: { log.append($0) })
                 let count = backup.passwords.count + (backup.credentials?.count ?? 0)
-                log.append(master == nil ? "Encoding backup…" : "Encrypting backup…")
+                log.append("Encrypting backup…")
                 let data = try await Task.detached {
                     try BackupArchive.encode(backup, masterPassword: master)
                 }.value
                 log.append("Writing backup file…")
-                try await Task.detached { try BackupArchive.write(data, to: url) }.value
+                try await Task.detached { try ProtectedStorage.write(data, to: url) }.value
                 log.finish("Backup complete: \(backup.configuration.sessions.count) sessions and \(count) passwords saved.")
                 password = ""; confirmation = ""; busy = false
             } catch {

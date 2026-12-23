@@ -4,10 +4,11 @@ import Combine
 import Observation
 import SwiftTerm
 import Darwin
+import os
 
 @MainActor
 @Observable
-final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDelegate {
+final class SSHConnection: NSObject, Identifiable {
     nonisolated static let cleanup = DispatchGroup()
     let id = UUID()
     let transferQueueID: UUID
@@ -51,6 +52,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     private(set) var sshRTTMilliseconds: Int?
     private(set) var tcpTraffic: (rx: UInt64, tx: UInt64)?
     @ObservationIgnored private var wakeObserver: AnyCancellable?
+    @ObservationIgnored var onTransportFailure: (() -> Void)?
     var transportReady: Bool { connectedAt != nil && nativeDriver != nil }
     private(set) var connectedAt: ContinuousClock.Instant?
     private(set) var status = "Not Started"
@@ -98,13 +100,18 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         self.ignoreSavedPassword = ignoreSavedPassword
         super.init()
         if deferredStart { status = "Restored" }
-        terminal.processDelegate = self
+        terminal.terminalDelegate = terminal
+        terminal.onTitle = { [weak self] in self?.remoteTitle = $0 }
+        terminal.onExit = { [weak self] in self?.didTerminate(exitCode: $0) }
         terminal.configureScrollBar()
+        terminal.highlightsAllSearchMatches = true
+        terminal.searchMatchBackgroundColor = NSColor(srgbRed: 0.53, green: 0.81, blue: 1, alpha: 1)
+        terminal.searchMatchForegroundColor = .black
         terminal.onOutput = { [weak self] data in
             guard let self, !data.isEmpty else { return }
             guard let log = self.outputLog else { return }
             self.lastLogOutput = .now
-            let terminal = self.terminal.getTerminal()
+            let terminal = self.terminal.terminalDimensions
             do { try log.write(data, columns: terminal.cols, rows: terminal.rows) }
             catch { self.stopLogging(reason: error.localizedDescription) }
         }
@@ -166,6 +173,8 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         }
     }
 
+    @ObservationIgnored private weak var interactivePanel: NativeSSHInteractivePanel?
+
     private func nativePrompt(_ node: SessionProfile, jump: Bool) -> LibSSHDriver.Ask {
         let generation = authenticationGeneration
         return { [weak self] challenge in
@@ -179,24 +188,24 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
                 alert.addButton(withTitle: "Cancel")
                 guard alert.runWithoutAnimation() == .alertFirstButtonReturn, !self.stopping,
                       self.authenticationGeneration == generation else { return nil }
-                return "yes"
+                return ["yes"]
             case .passphrase(let rejected):
                 if let id = node.keyID { self.pendingKeyPassphrases[id] = nil }
                 if !rejected, let keyID = node.keyID,
                    let id = self.keyLibrary?.keys.first(where: { $0.id == keyID })?.passphraseID,
-                   let stored = try self.credentials.read(id: id) { return stored }
+                   let stored = try self.credentials.read(id: id) { return [stored] }
                 let panel = NativeSSHPasswordPanel(endpoint: node.endpoint, prompt: "Passphrase:",
                     canSave: node.keyID != nil && self.onSaveKeyPassphrase != nil, replaceSaved: false, passphrase: true)
                 defer { panel.clearSecrets() }
                 guard panel.run() == .OK, !self.stopping, generation == self.authenticationGeneration,
                       let (secret, remember) = panel.result else { return nil }
                 if remember, let id = node.keyID { self.pendingKeyPassphrases[id] = secret }
-                return secret
+                return [secret]
             case .password(let rejected):
                 if jump { self.pendingJumpPassword = nil } else { self.pendingTargetPassword = nil }
                 let saved = node.savePassword || node.credentialID != nil
                 if !rejected, !self.ignoreSavedPassword, saved,
-                   let value = try self.credentials.read(id: node.credentialID ?? node.id) { return value }
+                   let value = try self.credentials.read(id: node.credentialID ?? node.id) { return [value] }
                 let save: ((String) -> Void)?
                 if jump {
                     save = self.onSaveJumpPassword.map { action in
@@ -209,7 +218,14 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
                 }
                 return self.promptForSecret("Password:", allowSave: true, endpoint: node.endpoint,
                     save: save, canSave: jump || !self.temporary, replaceSaved: node.savePassword && (rejected || self.ignoreSavedPassword),
-                    passwordRejected: rejected)
+                    passwordRejected: rejected).map { [$0] }
+            case .interactive(let instructions, let prompts):
+                if jump { self.pendingJumpPassword = nil } else { self.pendingTargetPassword = nil }
+                let panel = NativeSSHInteractivePanel(endpoint: node.endpoint, instructions: instructions, prompts: prompts)
+                self.interactivePanel = panel
+                defer { panel.clearSecrets(); self.interactivePanel = nil }
+                guard panel.run() == .OK, !self.stopping, generation == self.authenticationGeneration else { return nil }
+                return panel.answers
             }
         }
     }
@@ -217,7 +233,8 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     private func startNative(_ node: SessionProfile, jump: SessionProfile?) throws {
         let generation = authenticationGeneration
         x11Warning = nil
-        let driver = try LibSSHDriver(profile: node, hosts: knownHostsFile, ask: nativePrompt(node, jump: false), notify: { [weak self] event in
+        let driver = try LibSSHDriver(profile: node, hosts: knownHostsFile,
+            expectedFingerprint: keyLibrary?.expectedFingerprint(for: node.keyID), ask: nativePrompt(node, jump: false), notify: { [weak self] event in
             guard let self, self.nativeDriver != nil else { return }
             switch event {
             case .x11Unavailable(let reason):
@@ -253,21 +270,23 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
                 self.tcpTraffic = (rx, tx)
             case .ended(let reason):
                 guard !self.stopping else { return }
+                let wasConnected = self.transportReady
                 self.drainLogAfterExit()
                 self.disconnect()
                 if let reason {
                     self.error = reason
+                    if wasConnected { self.onTransportFailure?() }
                     self.terminal.feedOutput(Array(("\r\n" + reason + "\r\n").utf8)[...])
                 }
             }
         })
-        if let jump { try driver.via(jump, ask: nativePrompt(jump, jump: true)) }
+        if let jump { try driver.via(jump, expectedFingerprint: keyLibrary?.expectedFingerprint(for: jump.keyID), ask: nativePrompt(jump, jump: true)) }
         wakeObserver = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .sink { [weak driver] _ in driver?.didWake() }
         nativeDriver = driver
         status = "Connecting"
         running = true
-        let screen = terminal.getTerminal()
+        let screen = terminal.terminalDimensions
         driver.start(cols: screen.cols, rows: screen.rows)
     }
 
@@ -389,6 +408,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         }
     }
     private func discardPendingPasswords() {
+        interactivePanel?.finish(.cancel)
         pendingKeyPassphrases.removeAll()
         pendingTargetPassword = nil; pendingJumpPassword = nil
     }
@@ -413,12 +433,9 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         env["USER"] = NSUserName(); env["LOGNAME"] = NSUserName(); env["SHELL"] = shell
         env["PATH"] = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         env["PWD"] = workingDirectory
+        childPID = try terminal.startShell(shell, environment: env.map { "\($0.key)=\($0.value)" },
+                                           directory: workingDirectory)
         running = true; status = "Shell Running"
-        terminal.startProcess(executable: shell, args: ["-l"],
-                              environment: env.map { "\($0.key)=\($0.value)" },
-                              currentDirectory: workingDirectory)
-        childPID = terminal.process.shellPid
-        guard childPID > 0 else { throw MutyError("Could not start the local shell.") }
     }
 
     func revokeAuthentication() {
@@ -454,7 +471,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         terminal.cancelPendingPaste()
         canOpenSFTP = false
         let foreground = profile.connectionType == .localShell && running
-            ? tcgetpgrp(terminal.process.childfd) : -1
+            ? terminal.foregroundGroup : -1
         // Interactive ssh forwards Ctrl+C to the remote PTY and keeps the local session open.
         if foreground > 0, foreground != childPID, !isForegroundSSH(foreground) {
             // Let the terminal deliver Ctrl+C to the foreground job, including
@@ -465,8 +482,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
             Self.cleanup.enter()
             disconnectTask = Task { [self] in
                 let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-                while terminal.process.running, terminal.process.childfd >= 0,
-                      tcgetpgrp(terminal.process.childfd) != childPID, ContinuousClock.now < deadline {
+                while case let group = terminal.foregroundGroup, group > 0, group != childPID, ContinuousClock.now < deadline {
                     try? await Task.sleep(for: .milliseconds(50))
                 }
                 disconnectCleanupPending = false
@@ -519,22 +535,18 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     private func stopChildProcess() {
         let pid = childPID
         guard pid > 0 else { return }
-        let ownsGroup = pid > 0 && getpgid(pid) == pid
+        let ownsGroup = terminal.inputTarget == .process(pid) && getpgid(pid) == pid
         if ownsGroup { _ = kill(-pid, SIGHUP) }
-        terminal.terminate()
+        terminal.stopShell()
         childPID = 0
-        // Do not reap the leader before killing remaining group members: its PID
-        // reserves the group ID while cleanup runs. terminate cancels SwiftTerm's monitor.
+        // SwiftTerm owns waitpid and escalates on release. Never signal a reaped PID.
         Self.cleanup.enter()
         let completion = disconnectCompletion
         completion.enter()
         DispatchQueue.global(qos: .utility).async {
             defer { Self.cleanup.leave(); completion.leave() }
-            usleep(250_000)
-            if ownsGroup { _ = kill(-pid, SIGKILL) }
-            else { _ = kill(pid, SIGKILL) }
-            var status: Int32 = 0
-            while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while kill(pid, 0) == 0, ContinuousClock.now < deadline { usleep(20_000) }
         }
     }
 
@@ -557,7 +569,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
     func beginLogging(to url: URL) throws {
         guard running, !isLogging else { throw MutyError("Start a session before enabling logging.") }
         guard !finishingLog else { throw MutyError("The previous session log is still being saved.") }
-        let alternate = terminal.getTerminal().isCurrentBufferAlternate
+        let alternate = terminal.terminalInputStateSnapshot()?.isAlternateBuffer == true
         outputLog = try SessionOutputLog(url: url, alternate: alternate) { [weak self] _ in
             DispatchQueue.main.async { self?.stopLogging() }
         }
@@ -640,9 +652,7 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
 
     func setScrollback(_ lines: Int) {
         let bounded = max(1000, min(50000, lines))
-        if terminal.getTerminal().options.scrollback != bounded {
-            terminal.getTerminal().changeHistorySize(bounded)
-        }
+        terminal.setHistoryLimit(bounded)
     }
 
     func setTheme(_ theme: String) {
@@ -657,15 +667,6 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
 
     func setOptionAsMeta(_ enabled: Bool) {
         terminal.optionAsMetaKey = enabled
-    }
-
-    nonisolated func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
-    nonisolated func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
-        DispatchQueue.main.async { [weak self] in self?.remoteTitle = title }
-    }
-    nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
-    nonisolated func processTerminated(source: TerminalView, exitCode: Int32?) {
-        DispatchQueue.main.async { [weak self] in self?.didTerminate(exitCode: exitCode) }
     }
 
     private func didTerminate(exitCode: Int32?) {
@@ -689,568 +690,4 @@ final class SSHConnection: NSObject, Identifiable, LocalProcessTerminalViewDeleg
         guard !stopping else { status = profile.connectionType == .localShell ? "Shell Stopped" : "Disconnected"; return }
         status = profile.connectionType == .localShell ? "Shell Stopped" : "Disconnected"
     }
-}
-
-final class ReconnectTerminalView: LocalProcessTerminalView {
-    private var nativeDelegate: NativeTerminalDelegate?
-    enum InputTarget: Equatable { case process(pid_t), native(ObjectIdentifier) }
-    var inputTarget: InputTarget? {
-        if let nativeDelegate { return .native(ObjectIdentifier(nativeDelegate)) }
-        return process.running ? .process(process.shellPid) : nil
-    }
-    func attachNative(_ driver: LibSSHDriver) {
-        cancelPendingPaste()
-        nativeDelegate = NativeTerminalDelegate(driver)
-        terminalDelegate = nativeDelegate
-        driver.resize(cols: getTerminal().cols, rows: getTerminal().rows)
-    }
-    func detachNative() {
-        cancelPendingPaste()
-        terminalDelegate = self
-        nativeDelegate = nil
-    }
-    var onTransportInput: ((ArraySlice<UInt8>) -> Void)? { didSet { cancelPendingPaste() } }
-    var onConsoleInput: ((String) -> Void)?
-    var onConsolePaste: ((String, MultilinePasteOptions) -> Void)?
-
-    func feedOutput(_ bytes: ArraySlice<UInt8>) {
-        let reportsMouse = allowMouseReporting
-        if getTerminal().mouseMode == .off { allowMouseReporting = false }
-        defer { allowMouseReporting = reportsMouse }
-        feed(byteArray: bytes)
-    }
-
-    override func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        if let nativeDelegate {
-            nativeDelegate.send(source: self, data: data)
-        } else if let onTransportInput {
-            onTransportInput(data)
-        } else if let onConsoleInput {
-            onConsoleInput(String(decoding: data, as: UTF8.self))
-        } else {
-            super.send(source: source, data: data)
-        }
-    }
-
-    private var alternateScrollRemainder: CGFloat = 0
-
-    override func bufferActivated(source: Terminal) {
-        alternateScrollRemainder = 0
-        if source.isCurrentBufferAlternate {
-            source.buffer.changeHistorySize(source.options.scrollback)
-        }
-        // Recompute the follow-output state for the newly active viewport.
-        scrollTo(row: source.buffer.yDisp)
-        super.bufferActivated(source: source)
-        updateAlternateScroller()
-    }
-
-    // Return true when the wheel was handled locally rather than sent as input.
-    func scrollAlternateBuffer(with event: NSEvent) -> Bool {
-        let terminal = getTerminal()
-        let shiftBypassesMouse = event.modifierFlags.contains(.shift) && !terminal.mouseShiftCapture
-        let reportsMouse = allowMouseReporting && !shiftBypassesMouse && terminal.mouseMode != .off
-        guard terminal.isCurrentBufferAlternate, !reportsMouse else {
-            alternateScrollRemainder = 0
-            return false
-        }
-        let delta = event.scrollingDeltaY * scrollSensitivity
-        guard delta != 0 else { return true }
-        let lines: Int
-        if event.hasPreciseScrollingDeltas {
-            let cellHeight = getOptimalFrameSize().height / CGFloat(max(1, terminal.rows))
-            guard cellHeight > 0 else { return true }
-            alternateScrollRemainder += delta / cellHeight
-            lines = Int(alternateScrollRemainder)
-            alternateScrollRemainder -= CGFloat(lines)
-        } else {
-            lines = delta > 0 ? max(1, Int(delta)) : min(-1, Int(delta))
-        }
-        if lines > 0 { scrollUp(lines: lines) }
-        if lines < 0 { scrollDown(lines: -lines) }
-        updateAlternateScroller()
-        return true
-    }
-
-    private var alternateScroller: NSScroller?
-
-    // Locate the end of the populated buffer without copying its text.
-    private func alternateHistoryLength(_ terminal: Terminal) -> Int {
-        let buffer = terminal.buffer
-        let first = buffer.totalLinesTrimmed
-        var low = 0
-        var high = buffer.getCorrectBufferLength(terminal.rows)
-        while low < high {
-            let middle = low + (high - low) / 2
-            if terminal.getScrollInvariantLine(row: first + middle) != nil {
-                low = middle + 1
-            } else {
-                high = middle
-            }
-        }
-        return max(0, low - terminal.rows)
-    }
-
-    private func updateAlternateScroller() {
-        guard let scroller = alternateScroller else { return }
-        let terminal = getTerminal()
-        let history = terminal.isCurrentBufferAlternate ? alternateHistoryLength(terminal) : 0
-        scroller.isHidden = history == 0
-        guard history > 0 else { return }
-        let position = Double(min(history, terminal.buffer.yDisp)) / Double(history)
-        let proportion = CGFloat(terminal.rows) / CGFloat(terminal.rows + history)
-        if scroller.doubleValue != position { scroller.doubleValue = position }
-        if scroller.knobProportion != proportion { scroller.knobProportion = proportion }
-    }
-
-    override func viewWillDraw() {
-        updateAlternateScroller()
-        super.viewWillDraw()
-    }
-
-    override func scrolled(source terminal: Terminal, yDisp: Int) {
-        super.scrolled(source: terminal, yDisp: yDisp)
-        updateAlternateScroller()
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        updateAlternateScroller()
-    }
-
-    @objc private func alternateScrollerActivated(_ scroller: NSScroller) {
-        let terminal = getTerminal()
-        guard terminal.isCurrentBufferAlternate else { return }
-        switch scroller.hitPart {
-        case .knob, .knobSlot:
-            scroll(toPosition: scroller.doubleValue)
-        case .decrementPage:
-            scrollUp(lines: terminal.rows)
-        case .incrementPage:
-            scrollDown(lines: terminal.rows)
-        default:
-            return
-        }
-        updateAlternateScroller()
-    }
-
-    func configureScrollBar() {
-        scrollerStyle = .legacy
-        guard let scroller = subviews.compactMap({ $0 as? NSScroller }).first else { return }
-        scroller.appearance = NSAppearance(named: .darkAqua)
-        scroller.knobStyle = .light
-        scroller.controlSize = .small
-        if let width = scroller.constraints.first(where: { $0.firstAttribute == .width && $0.secondItem == nil }) {
-            width.constant = NSScroller.scrollerWidth(for: .small, scrollerStyle: .legacy)
-        }
-        guard alternateScroller == nil else { return }
-        // SwiftTerm disables its own scroller in the alternate buffer.
-        let alternate = NSScroller()
-        alternate.scrollerStyle = .legacy
-        alternate.controlSize = .small
-        alternate.appearance = scroller.appearance
-        alternate.knobStyle = scroller.knobStyle
-        alternate.isEnabled = true
-        alternate.isHidden = true
-        alternate.target = self
-        alternate.action = #selector(alternateScrollerActivated(_:))
-        alternate.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(alternate, positioned: .above, relativeTo: scroller)
-        NSLayoutConstraint.activate([
-            alternate.leadingAnchor.constraint(equalTo: scroller.leadingAnchor),
-            alternate.trailingAnchor.constraint(equalTo: scroller.trailingAnchor),
-            alternate.topAnchor.constraint(equalTo: scroller.topAnchor),
-            alternate.bottomAnchor.constraint(equalTo: scroller.bottomAnchor)
-        ])
-        alternateScroller = alternate
-        updateAlternateScroller()
-    }
-
-    private lazy var outputPipeline: TerminalOutputPipeline = {
-        let pipeline = TerminalOutputPipeline()
-        pipeline.deliver = { [weak self] visible, segments in
-            guard let self else { return }
-            if visible { onVisibleOutput?() }
-            OutputHighlightApplier.feed(segments,
-                currentForeground: { self.getTerminal().currentAttribute.fg },
-                feed: { self.feedOutput($0[...]) })
-        }
-        return pipeline
-    }()
-
-    func flushPendingOutput() { outputPipeline.flush() }
-    /// Overridable in tests; the app always uses the shared store.
-    var highlightStore: OutputHighlightStore?
-    private var normalSelectionColors: (background: NSColor, foreground: NSColor)?
-
-    func setSearchSelectionHighlight(_ enabled: Bool) {
-        if enabled {
-            if normalSelectionColors == nil {
-                normalSelectionColors = (selectedTextBackgroundColor, selectedTextForegroundColor)
-            }
-            selectedTextBackgroundColor = NSColor(srgbRed: 1, green: 0.82, blue: 0.12, alpha: 1)
-            selectedTextForegroundColor = .black
-        } else if let colors = normalSelectionColors {
-            selectedTextBackgroundColor = colors.background
-            selectedTextForegroundColor = colors.foreground
-            normalSelectionColors = nil
-        }
-    }
-
-    var onTerminalClick: (() -> Void)?
-    private var characterDragPress: NSEvent?
-    private var characterDragColumn: Int?
-
-    private func selectsLocally(_ event: NSEvent) -> Bool {
-        let terminal = getTerminal()
-        return !allowMouseReporting || terminal.mouseMode == .off ||
-            (event.modifierFlags.contains(.shift) && !terminal.mouseShiftCapture)
-    }
-
-    // Keep interior spaces intact, but exclude padding at the edges of a drag.
-    private func textColumns(in row: Int, from first: Int, through last: Int) -> Range<Int>? {
-        let terminal = getTerminal()
-        guard let line = terminal.bufferLine(atRow: row) else { return nil }
-        let limit = min(line.count, terminal.cols)
-        var lower = min(first, limit)
-        var upper = min(last + 1, limit)
-        if lower > 0, line[lower - 1].width == 2 { lower -= 1 }
-        func isBlank(_ col: Int) -> Bool {
-            let character = terminal.getCharacter(for: line[col])
-            return character == "\0" || character.isWhitespace
-        }
-        while upper > lower && isBlank(upper - 1) { upper -= 1 }
-        while lower < upper && isBlank(lower) { lower += 1 }
-        if upper > lower, line[upper - 1].width == 2 { upper = min(upper + 1, limit) }
-        return lower..<upper
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard let press = characterDragPress, selectsLocally(event) else {
-            super.mouseDragged(with: event)
-            return
-        }
-        // Use SwiftTerm's own hit testing, including scrollback and display scaling.
-        if characterDragColumn == nil {
-            super.mouseDragged(with: press)
-            characterDragColumn = selection.start.col
-        }
-        super.mouseDragged(with: event)
-        guard let column = characterDragColumn, selection.active, selection.selectionMode == .character else { return }
-        let anchor = Position(col: column, row: selection.start.row)
-        let hit = selection.end
-        // The higher endpoint is exclusive. When dragging backwards that is
-        // the pressed cell, even after crossing the anchor several times.
-        let backwards = Position.compare(hit, anchor) == .before
-        var lower = backwards ? hit : anchor
-        var upper = backwards ? anchor : hit
-        let singleRow = lower.row == upper.row
-        guard let columns = textColumns(in: upper.row, from: singleRow ? lower.col : 0, through: upper.col) else { return }
-        if singleRow { lower.col = columns.lowerBound }
-        upper.col = columns.upperBound
-        // SwiftTerm paints one extra cell for a forward range ending at the last column.
-        let reverse = backwards || (singleRow && upper.col == getTerminal().cols - 1)
-        let start = reverse ? upper : lower
-        if selection.start != start { selection.setSoftStart(bufferPosition: start) }
-        selection.dragExtend(bufferPosition: reverse ? lower : upper)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        characterDragPress = nil
-        characterDragColumn = nil
-        super.mouseUp(with: event)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        setSearchSelectionHighlight(false)
-        onTerminalClick?()
-        characterDragColumn = nil
-        let extending = event.modifierFlags.contains(.shift) && selection.active
-        characterDragPress = event.clickCount == 1 && !extending && selectsLocally(event) ? event : nil
-        super.mouseDown(with: event)
-        // SwiftTerm selects runs of unused cells on double-click and whole rows on triple-click.
-        guard event.clickCount >= 2 else { return }
-        let terminal = getTerminal()
-        guard selectsLocally(event), let selection, selection.active else { return }
-        if selection.selectionMode == .row {
-            let start = selection.start
-            guard let columns = textColumns(in: start.row, from: 0, through: terminal.cols - 1),
-                  !columns.isEmpty else { selectNone(); return }
-            let end = Position(col: columns.upperBound, row: start.row)
-            if end.col == terminal.cols - 1 {
-                selection.setSelection(start: end, end: start)
-            } else {
-                selection.setSelection(start: start, end: end)
-            }
-        } else if let text = getSelection(), text.allSatisfy({ $0.isWhitespace || $0 == "\0" }) {
-            selectNone()
-        }
-    }
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let existingMenu = super.menu(for: event)
-        guard let url = selectedWebURL() else { return existingMenu }
-        let menu = existingMenu?.copy() as? NSMenu ?? NSMenu()
-        if menu.items.isEmpty {
-            let copy = NSMenuItem(title: "Copy", action: #selector(copy(_:)), keyEquivalent: "")
-            copy.target = self
-            menu.addItem(copy)
-        }
-        let item = NSMenuItem(title: "Open Link in Browser", action: #selector(openSelectedWebURL(_:)), keyEquivalent: "")
-        item.target = self
-        item.representedObject = url
-        menu.insertItem(item, at: 0)
-        return menu
-    }
-
-    private func selectedWebURL() -> URL? {
-        guard let selection = getSelection(), selection.utf8.prefix(4097).count <= 4096 else { return nil }
-        let text = selection.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
-              let url = URL(string: text),
-              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-              let host = url.host, !host.isEmpty else { return nil }
-        return url
-    }
-
-    @objc private func openSelectedWebURL(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        NSWorkspace.shared.open(url)
-    }
-
-    var onFindRequested: (() -> Void)?
-    override func performFindPanelAction(_ sender: Any?) {
-        if let item = sender as? NSMenuItem, item.tag == Int(NSFindPanelAction.showFindPanel.rawValue), let onFindRequested {
-            onFindRequested(); return
-        }
-        super.performFindPanelAction(sender)
-    }
-    var onOutput: ((Data) -> Void)?
-    var onVisibleOutput: (() -> Void)?
-    var tracksUnreadOutput: (() -> Bool)?
-    func markOutputRead() { outputPipeline.readGeneration &+= 1 }
-
-    override func dataReceived(slice: ArraySlice<UInt8>) {
-        receiveOutput(slice, driver: nil)
-    }
-
-    func receiveOutput(_ slice: ArraySlice<UInt8>, driver: LibSSHDriver?) {
-        guard !slice.isEmpty else { return }
-        onOutput?(Data(slice))
-        // SwiftTerm delivers process output on LocalProcess's dispatch queue, which defaults to
-        // the main queue; the highlight store is main-actor isolated.
-        MainActor.assumeIsolated {
-            let store = highlightStore ?? OutputHighlightStore.shared
-            outputPipeline.submit(slice, rules: store.enabled && !store.ruleSet.isEmpty ? store.ruleSet : nil,
-                                  trackUnread: tracksUnreadOutput?() ?? true, driver: driver)
-        }
-    }
-    var reconnectOnReturn: (() -> Bool)?
-    private var keyMonitor: Any?
-    private var scrollMonitor: Any?
-    private var pasteTask: Task<Void, Never>?
-    private var pasteGeneration = UUID()
-    private var bracketTarget: InputTarget?
-
-    func cancelPendingPaste() {
-        pasteTask?.cancel(); pasteTask = nil; pasteGeneration = UUID()
-        if let target = bracketTarget, inputTarget != nil, inputTarget == target {
-            send(txt: "\u{1b}[201~")
-        }
-        bracketTarget = nil
-    }
-    override func paste(_ sender: Any) {
-        guard inputTarget != nil || onConsolePaste != nil || onTransportInput != nil,
-              let text = NSPasteboard.general.string(forType: .string) else { return }
-        cancelPendingPaste()
-        guard PasteSafety.needsConfirmation(text) else {
-            if let onTransportInput { onTransportInput(Array(text.utf8)[...]) }
-            else if let onConsolePaste { onConsolePaste(text, MultilinePasteOptions.load()) }
-            else if nativeDelegate != nil { sendConfirmedPaste(text, options: MultilinePasteOptions()) }
-            else { super.paste(sender) }
-            return
-        }
-        let target = inputTarget
-        let generation = pasteGeneration
-        var pastedText = text
-        var options = MultilinePasteOptions.load()
-        if options.confirm {
-            let panel = MultilinePastePanel(text: text, options: options)
-            defer { panel.clearContents() }
-            guard panel.run() == .OK, let result = panel.result, let edited = panel.pastedText else { return }
-            pastedText = edited
-            options = result
-            options.save()
-        }
-        guard pasteGeneration == generation else { return }
-        if let onTransportInput {
-            sendTransportPaste(pastedText, options: options, send: onTransportInput)
-            return
-        }
-        if let onConsolePaste {
-            onConsolePaste(pastedText, options)
-            return
-        }
-        // Send the confirmed editor contents, never a newer clipboard value or a new process.
-        guard inputTarget != nil, inputTarget == target else { return }
-        sendConfirmedPaste(pastedText, options: options)
-    }
-    private func sendTransportPaste(_ text: String, options: MultilinePasteOptions,
-                                    send: @escaping (ArraySlice<UInt8>) -> Void) {
-        guard options.delayEnabled && options.delayMilliseconds > 0 else {
-            send(Array(text.utf8)[...])
-            return
-        }
-        let chunks = PasteSafety.lineChunks(text)
-        let generation = pasteGeneration
-        pasteTask = Task { [weak self] in
-            defer { if self?.pasteGeneration == generation { self?.cancelPendingPaste() } }
-            for (index, chunk) in chunks.enumerated() {
-                guard !Task.isCancelled, self?.pasteGeneration == generation else { return }
-                send(Array(chunk.utf8)[...])
-                if index + 1 < chunks.count {
-                    do { try await Task.sleep(nanoseconds: UInt64(options.delayMilliseconds) * 1_000_000) }
-                    catch { return }
-                }
-            }
-        }
-    }
-
-    func sendConfirmedPaste(_ text: String, options: MultilinePasteOptions) {
-        cancelPendingPaste()
-        guard inputTarget != nil, !text.isEmpty else { return }
-        let target = inputTarget
-        let bracketed = getTerminal().bracketedPasteMode
-        if bracketed { send(txt: "\u{1b}[200~") }
-        let delayed = options.delayEnabled && options.delayMilliseconds > 0
-        guard nativeDelegate != nil || delayed else {
-            send(txt: text)
-            if bracketed { send(txt: "\u{1b}[201~") }
-            return
-        }
-        if bracketed { bracketTarget = target }
-        let generation = pasteGeneration
-        let milliseconds = options.delayMilliseconds
-        let chunks = delayed ? PasteSafety.lineChunks(text) : [text]
-        pasteTask = Task { [weak self] in
-            guard let self else { return }
-            defer { if self.pasteGeneration == generation { self.cancelPendingPaste() } }
-            for (index, chunk) in chunks.enumerated() {
-                guard !Task.isCancelled, self.pasteGeneration == generation,
-                      self.inputTarget != nil, self.inputTarget == target else { return }
-                if let driver = self.nativeDelegate?.driver {
-                    var bytes = chunk.utf8[...]
-                    while !bytes.isEmpty {
-                        let part = Array(bytes.prefix(32768))
-                        while true {
-                            guard !Task.isCancelled, self.pasteGeneration == generation, self.inputTarget == target else { return }
-                            switch driver.enqueuePaste(part[...]) {
-                            case .closed: return
-                            case .sent: break
-                            case .wait:
-                                do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
-                                continue
-                            }
-                            break
-                        }
-                        bytes = bytes.dropFirst(part.count)
-                    }
-                } else {
-                    self.send(txt: chunk)
-                }
-                if index < chunks.count - 1 {
-                    do { try await Task.sleep(nanoseconds: UInt64(milliseconds) * 1_000_000) }
-                    catch { return }
-                }
-            }
-        }
-    }
-    func sendButtonActions(_ actions: [SendStringAction], canContinue: @escaping @MainActor () -> Bool) {
-        cancelPendingPaste()
-        guard inputTarget != nil else { return }
-        let target = inputTarget
-        let generation = pasteGeneration
-        pasteTask = Task { [weak self] in
-            guard let self else { return }
-            defer { if self.pasteGeneration == generation { self.cancelPendingPaste() } }
-            for action in actions {
-                guard !Task.isCancelled, self.pasteGeneration == generation, canContinue(),
-                      self.inputTarget != nil, self.inputTarget == target else { return }
-                switch action {
-                case .text(let text): self.send(txt: text)
-                case .pause:
-                    do { try await Task.sleep(nanoseconds: 1_000_000_000) }
-                    catch { return }
-                }
-            }
-        }
-    }
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { cancelPendingPaste() }
-        if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
-        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor); self.scrollMonitor = nil }
-        guard window != nil else { return }
-        // SwiftTerm does not expose an overridable scrollWheel method.
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard let self, event.window === self.window,
-                  let content = self.window?.contentView,
-                  let hit = content.hitTest(content.superview?.convert(event.locationInWindow, from: nil)
-                                            ?? event.locationInWindow),
-                  hit === self || hit.isDescendant(of: self),
-                  self.scrollAlternateBuffer(with: event) else { return event }
-            return nil
-        }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window === self.window,
-                  self.window?.firstResponder === self else { return event }
-            if event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
-               event.charactersIgnoringModifiers?.lowercased() == "f", let onFindRequested = self.onFindRequested {
-                onFindRequested(); return nil
-            }
-            if self.pasteTask != nil { self.cancelPendingPaste() }
-            guard self.onConsoleInput == nil, (event.keyCode == 36 || event.keyCode == 76),
-                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-                  self.reconnectOnReturn?() == true else { return event }
-            return nil
-        }
-    }
-    deinit {
-        pasteTask?.cancel()
-        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
-        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
-    }
-}
-
-// LocalProcessTerminalView ignores resize without a live local PTY.
-// Forward the other delegate events to the existing view unchanged.
-private final class NativeTerminalDelegate: TerminalViewDelegate {
-    let driver: LibSSHDriver
-    init(_ driver: LibSSHDriver) { self.driver = driver }
-    func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        if !driver.send(data) { NSSound.beep() }
-    }
-    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        driver.resize(cols: newCols, rows: newRows)
-    }
-    func setTerminalTitle(source: TerminalView, title: String) {
-        (source as? ReconnectTerminalView)?.setTerminalTitle(source: source, title: title)
-    }
-    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
-        (source as? ReconnectTerminalView)?.hostCurrentDirectoryUpdate(source: source, directory: directory)
-    }
-    func scrolled(source: TerminalView, position: Double) {
-        (source as? ReconnectTerminalView)?.scrolled(source: source, position: position)
-    }
-    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
-    func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
-    func clipboardCopy(source: TerminalView, content: Data) {
-        (source as? ReconnectTerminalView)?.clipboardCopy(source: source, content: content)
-    }
-    func clipboardRead(source: TerminalView) -> Data? {
-        (source as? ReconnectTerminalView)?.clipboardRead(source: source)
-    }
-    func requestOpenLink(source: TerminalView, link: String, params: [String:String]) {
-        (source as? ReconnectTerminalView)?.requestOpenLink(source: source, link: link, params: params)
-    }
-    func bell(source: TerminalView) { NSSound.beep() }
 }

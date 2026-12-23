@@ -165,7 +165,7 @@ struct SavedSessionSearchField: NSViewRepresentable {
         private func render() {
             guard !results.isEmpty else { dismiss(); return }
             let height = CGFloat(min(results.count, 6) * 48)
-            panel.contentView = NSHostingView(rootView: ScrollViewReader { [self] proxy in
+            panel.contentView = NSHostingView(rootView: ScrollViewReader { [weak self, results, selected] proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(results.enumerated()), id: \.element.id) { index, profile in

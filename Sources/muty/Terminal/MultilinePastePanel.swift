@@ -18,14 +18,11 @@ struct MultilinePasteOptions {
     }
 }
 
-@MainActor final class MultilinePastePanel: CancellableModalPanel, NSTextFieldDelegate {
-    private final class PasteButton: NSButton {
-        override var acceptsFirstResponder: Bool { true }
-    }
-
+@MainActor final class MultilinePastePanel: CancellableModalPanel, NSTextFieldDelegate, NSTextViewDelegate {
+    private var heading: NSTextField?
     private let preview = NSTextView()
-    private let dontShow = NSButton(checkboxWithTitle: "Do not show this dialog again", target: nil, action: nil)
-    private let delayEnabled = NSButton(checkboxWithTitle: "Override line send delay:", target: nil, action: nil)
+    private let dontShow = ModalButton(checkboxWithTitle: "Do not show this dialog again", target: nil, action: nil)
+    private let delayEnabled = ModalButton(checkboxWithTitle: "Override line send delay:", target: nil, action: nil)
     private let delay = NSTextField()
     private let stepper = NSStepper()
     private(set) var result: MultilinePasteOptions?
@@ -33,7 +30,7 @@ struct MultilinePasteOptions {
 
     init(text: String, options: MultilinePasteOptions) {
         super.init(title: "Confirm Multi-line Paste", width: 840, height: 420)
-        _ = label("Clipboard contents:", y: 382, width: 680)
+        heading = label("Clipboard contents:", y: 382, width: 680)
         let scroll = NSScrollView(frame: NSRect(x: 20, y: 65, width: 680, height: 300))
         scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true
         scroll.verticalScrollElasticity = .none
@@ -57,6 +54,9 @@ struct MultilinePasteOptions {
         preview.isAutomaticSpellingCorrectionEnabled = false
         preview.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         preview.string = text
+        preview.delegate = self
+        dontShow.state = options.confirm ? .off : .on
+        updateWarning()
         preview.textContainerInset = NSSize(width: 6, height: 6)
         preview.isHorizontallyResizable = true; preview.isVerticallyResizable = true
         preview.autoresizingMask = []
@@ -65,11 +65,11 @@ struct MultilinePasteOptions {
         preview.textContainer?.containerSize = preview.maxSize
         preview.textContainer?.widthTracksTextView = false
         scroll.documentView = preview; contentView?.addSubview(scroll)
-        let paste = PasteButton(title: "Paste", target: self, action: #selector(submit(_:)))
+        let paste = ModalButton(title: "Paste", target: self, action: #selector(submit(_:)))
         paste.bezelStyle = .rounded; paste.keyEquivalent = "\r"
         paste.frame = NSRect(x: 715, y: 336, width: 105, height: 30)
         contentView?.addSubview(paste)
-        cancelButton(x: 723, y: 296)
+        let cancel = cancelButton(x: 723, y: 296)
         dontShow.frame = NSRect(x: 20, y: 23, width: 300, height: 22)
         contentView?.addSubview(dontShow)
         delayEnabled.frame = NSRect(x: 340, y: 23, width: 210, height: 22)
@@ -89,10 +89,23 @@ struct MultilinePasteOptions {
         stepper.frame = NSRect(x: 615, y: 21, width: 19, height: 26)
         contentView?.addSubview(stepper)
         _ = label("milliseconds", x: 644, y: 23, width: 160)
+        setTabOrder([paste, cancel, dontShow, delayEnabled, delay, stepper, preview])
         initialFirstResponder = paste
         refresh(nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func textDidChange(_ notification: Notification) { updateWarning() }
+
+    private func updateWarning() {
+        let control = PasteSafety.firstControl(preview.string)
+        dontShow.isHidden = control != nil
+        title = control == nil ? "Confirm Multi-line Paste" : "Confirm Paste"
+        heading?.textColor = control == nil ? .labelColor : .systemOrange
+        heading?.stringValue = control.map {
+            "Control character detected (\($0)). Pasting may trigger terminal actions."
+        } ?? "Clipboard contents:"
+    }
 
     @objc private func refresh(_ sender: Any?) {
         delay.isEnabled = delayEnabled.state == .on; stepper.isEnabled = delay.isEnabled

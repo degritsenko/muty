@@ -543,6 +543,10 @@ private struct SFTPFilePane: View {
                 .disabled(!browser.canNavigateHistory(remote: remote, forward: true))
                 navigationButton("house", "Home directory") { home() }
                 DirectoryPathField(
+                    local: !remote || browser.localOnly,
+                    completions: { parent, prefix in
+                        try await browser.directoryCompletions(parent: parent, prefix: prefix, remote: remote)
+                    },
                     directory: directory,
                     label: browser.localOnly ? (remote ? "Right directory" : "Left directory") : (remote ? "Remote directory" : "Local directory"),
                     active: visible && browser.activePaneRemote == remote && creationID == nil,
@@ -593,7 +597,7 @@ private struct SFTPFilePane: View {
                 .frame(height: 24)
             }
             fileTable
-            .scrollIndicators(.visible, axes: .vertical)
+            .persistentScrollIndicators(stableOutlineLayout: true)
             .overlay {
                 if files.isEmpty, creationID == nil, renaming == nil, !directory.isEmpty,
                    !browser.busy, (!remote || !browser.disconnected), browser.error == nil,

@@ -12,7 +12,24 @@ struct OutputHighlightRule: Codable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, pattern, color, enabled, wholeWord, isRegex, patternType
+        case id, pattern, color, enabled, wholeWord, isRegex, isIPv6, patternType
+    }
+
+    static let ipv4Pattern = #"(?<![\w.])(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}(?!\w|\.[0-9])"#
+    static var ipv6: Self {
+        var rule = Self(pattern: "IPv6", color: "Magenta")
+        rule.isIPv6 = true
+        return rule
+    }
+
+    enum MatchMode { case text, regex, ipv6 }
+    var matchMode: MatchMode {
+        get { isIPv6 ? .ipv6 : isRegex == true ? .regex : .text }
+        set {
+            isIPv6 = newValue == .ipv6
+            isRegex = newValue == .regex
+            if newValue != .text { wholeWord = false }
+        }
     }
 
     var id = UUID()
@@ -21,6 +38,7 @@ struct OutputHighlightRule: Codable, Identifiable {
     var enabled = true
     var wholeWord: Bool?
     var isRegex: Bool?
+    var isIPv6 = false
 
     init(pattern: String, color: String = "Red", enabled: Bool = true,
          wholeWord: Bool? = nil, isRegex: Bool? = nil) {
@@ -39,6 +57,7 @@ struct OutputHighlightRule: Codable, Identifiable {
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         wholeWord = try container.decodeIfPresent(Bool.self, forKey: .wholeWord)
         isRegex = try container.decodeIfPresent(Bool.self, forKey: .isRegex)
+        isIPv6 = try container.decodeIfPresent(Bool.self, forKey: .isIPv6) ?? false
         if let legacy = try container.decodeIfPresent(LegacyPatternType.self, forKey: .patternType) {
             switch legacy {
             case .wholeWord:
@@ -56,6 +75,7 @@ struct OutputHighlightRule: Codable, Identifiable {
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        if isIPv6 { try container.encode(true, forKey: .isIPv6) }
         try container.encode(id, forKey: .id)
         try container.encode(pattern, forKey: .pattern)
         try container.encode(color, forKey: .color)
@@ -77,16 +97,18 @@ final class OutputHighlightStore {
     }
 
     private static let ipv4 = OutputHighlightRule(
-        pattern: #"(?<![\w.])(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}(?!\w|\.[0-9])"#,
+        pattern: OutputHighlightRule.ipv4Pattern,
         color: "Magenta", isRegex: true
     )
     static let defaultRules: [OutputHighlightRule] = {
         let keywords: Set<String> = [
             "ERROR", "FATAL", "CRITICAL", "PANIC", "WARNING", "WARN", "OK", "SUCCESS",
             "INFO", "DEBUG", "TRACE", "PERMISSION DENIED", "CONNECTION REFUSED", "TIMED OUT",
-            "OUT OF MEMORY", "NO SUCH FILE"
+            "OUT OF MEMORY", "NO SUCH FILE", "ERR", "FAIL", "FAILED", "FAILURE", "EXCEPTION",
+            "TIMEOUT", "UNREACHABLE", "DENIED", "NO SPACE LEFT ON DEVICE", "NOT FOUND", "NOTICE",
+            "SUCCESS=FALSE"
         ]
-        return commonRules.filter { keywords.contains($0.pattern) } + [ipv4]
+        return commonRules.filter { keywords.contains($0.pattern) } + [ipv4, .ipv6]
     }()
 
     // Expanded preset for users who want more keywords.
@@ -115,6 +137,26 @@ final class OutputHighlightStore {
         .init(pattern: "ABORTED", wholeWord: true),
         .init(pattern: "NOT PERMITTED", wholeWord: true),
         .init(pattern: "NO SUCH FILE", wholeWord: true),
+        .init(pattern: "OUT OF SPACE", wholeWord: true),
+        .init(pattern: "NO SPACE LEFT ON DEVICE", wholeWord: true),
+        .init(pattern: "CONNECTION RESET", wholeWord: true),
+        .init(pattern: "BROKEN PIPE", wholeWord: true),
+        .init(pattern: "NO ROUTE TO HOST", wholeWord: true),
+        .init(pattern: "READ-ONLY FILE SYSTEM", wholeWord: true),
+        .init(pattern: "DISK QUOTA EXCEEDED", wholeWord: true),
+        .init(pattern: "KILLED", wholeWord: true),
+        .init(pattern: "OOM", wholeWord: true),
+        .init(pattern: "CRASHLOOPBACKOFF", wholeWord: true),
+        .init(pattern: "IMAGEPULLBACKOFF", wholeWord: true),
+        .init(pattern: "ERRIMAGEPULL", wholeWord: true),
+        .init(pattern: "OOMKILLED", wholeWord: true),
+        .init(pattern: "EVICTED", wholeWord: true),
+        .init(pattern: "FORBIDDEN", wholeWord: true),
+        .init(pattern: "UNAUTHORIZED", wholeWord: true),
+        .init(pattern: "MISSING", wholeWord: true),
+        .init(pattern: "MISMATCH", wholeWord: true),
+        .init(pattern: "NOT ALLOWED", wholeWord: true),
+        .init(pattern: "SUCCESS=FALSE", wholeWord: true),
         .init(pattern: "WARNING", color: "Yellow", wholeWord: true),
         .init(pattern: "WARN", color: "Yellow", wholeWord: true),
         .init(pattern: "CANNOT", color: "Yellow", wholeWord: true),
@@ -131,7 +173,15 @@ final class OutputHighlightStore {
         .init(pattern: "PENDING", color: "Yellow", wholeWord: true),
         .init(pattern: "TERMINATED", color: "Yellow", wholeWord: true),
         .init(pattern: "STOPPED", color: "Yellow", wholeWord: true),
-        .init(pattern: "OUT OF SPACE", color: "Yellow", wholeWord: true),
+        .init(pattern: "CONNECTION CLOSED", color: "Yellow", wholeWord: true),
+        .init(pattern: "EXPIRED", color: "Yellow", wholeWord: true),
+        .init(pattern: "UNHEALTHY", color: "Yellow", wholeWord: true),
+        .init(pattern: "DEGRADED", color: "Yellow", wholeWord: true),
+        .init(pattern: "NOT READY", color: "Yellow", wholeWord: true),
+        .init(pattern: "NOT CONNECTED", color: "Yellow", wholeWord: true),
+        .init(pattern: "NOT HEALTHY", color: "Yellow", wholeWord: true),
+        .init(pattern: "NOT RUNNING", color: "Yellow", wholeWord: true),
+        .init(pattern: "NOT ENABLED", color: "Yellow", wholeWord: true),
         .init(pattern: "SUCCESS", color: "Green", wholeWord: true),
         .init(pattern: "SUCCESSFUL", color: "Green", wholeWord: true),
         .init(pattern: "SUCCEEDED", color: "Green", wholeWord: true),
@@ -143,20 +193,16 @@ final class OutputHighlightStore {
         .init(pattern: "READY", color: "Green", wholeWord: true),
         .init(pattern: "DONE", color: "Green", wholeWord: true),
         .init(pattern: "PASSED", color: "Green", wholeWord: true),
+        .init(pattern: "HEALTHY", color: "Green", wholeWord: true),
+        .init(pattern: "RUNNING", color: "Green", wholeWord: true),
+        .init(pattern: "COMPLETED", color: "Green", wholeWord: true),
+        .init(pattern: "RESOLVED", color: "Green", wholeWord: true),
         .init(pattern: "INFO", color: "Cyan", wholeWord: true),
         .init(pattern: "NOTICE", color: "Cyan", wholeWord: true),
-        .init(pattern: "LOADING", color: "Cyan", wholeWord: true),
-        .init(pattern: "STARTING", color: "Cyan", wholeWord: true),
-        .init(pattern: "CHECKING", color: "Cyan", wholeWord: true),
-        .init(pattern: "CREATED", color: "Cyan", wholeWord: true),
-        .init(pattern: "BUILDING", color: "Cyan", wholeWord: true),
-        .init(pattern: "LAUNCHING", color: "Cyan", wholeWord: true),
         .init(pattern: "DEBUG", color: "Blue", wholeWord: true),
         .init(pattern: "TRACE", color: "Purple", wholeWord: true),
         .init(pattern: "LOCALHOST", color: "Magenta", wholeWord: true),
-        .init(pattern: "NULL", color: "Magenta", wholeWord: true),
-        .init(pattern: "NONE", color: "Magenta", wholeWord: true),
-        ipv4
+        ipv4, .ipv6
     ]
 
     private let defaults: UserDefaults
@@ -197,7 +243,7 @@ final class OutputHighlightStore {
 
     private var missingCommonRules: [OutputHighlightRule] {
         Self.commonRules.filter { preset in
-            !rules.contains { $0.pattern.caseInsensitiveCompare(preset.pattern) == .orderedSame }
+            !rules.contains { $0.isIPv6 == preset.isIPv6 && $0.pattern.caseInsensitiveCompare(preset.pattern) == .orderedSame }
         }
     }
 
@@ -259,7 +305,7 @@ struct OutputHighlightSettings: View {
                         Text(rule.pattern.isEmpty ? "Empty pattern" : rule.pattern).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                         Circle().fill(Color(nsColor: OutputHighlightStore.color(rule.color))).frame(width: 9, height: 9)
                         Text(rule.color).frame(width: 65, alignment: .leading)
-                        Text(rule.isRegex == true ? "Regex" : (rule.wholeWord == true ? "Whole word" : "Text"))
+                        Text(rule.isIPv6 ? "Address" : rule.isRegex == true ? "Regex" : (rule.wholeWord == true ? "Whole word" : "Text"))
                             .font(.caption).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
                         Button("Edit") { editing = rule }
                         Menu {
@@ -309,7 +355,7 @@ struct OutputHighlightSettings: View {
 private struct HighlightRuleEditor: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var rule: OutputHighlightRule
-    @ViewState private var previewText = "ERROR: connection failed"
+    @ViewState private var previewText = "ERROR: connection failed [2001:db8::1]:443"
     let save: (OutputHighlightRule) -> Void
 
     init(rule: OutputHighlightRule, save: @escaping (OutputHighlightRule) -> Void) {
@@ -338,12 +384,16 @@ private struct HighlightRuleEditor: View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             SettingsPageTitle("Highlight Rule")
             SettingsSection {
-                TextField("Pattern", text: $rule.pattern)
-                if let regexError { Text(regexError).font(.caption).foregroundStyle(.red) }
-                Picker("Match", selection: Binding(get: { rule.isRegex == true }, set: { rule.isRegex = $0; if $0 { rule.wholeWord = false } })) {
-                    Text("Text").tag(false); Text("Regular expression").tag(true)
+                Picker("Match", selection: $rule.matchMode) {
+                    Text("Text").tag(OutputHighlightRule.MatchMode.text)
+                    Text("Regular expression").tag(OutputHighlightRule.MatchMode.regex)
+                    Text("IPv6 address").tag(OutputHighlightRule.MatchMode.ipv6)
                 }
-                SettingsSwitch("Whole word", isOn: Binding(get: { rule.wholeWord == true }, set: { rule.wholeWord = $0 })).disabled(rule.isRegex == true)
+                if !rule.isIPv6 {
+                    TextField("Pattern", text: $rule.pattern)
+                    if let regexError { Text(regexError).font(.caption).foregroundStyle(.red) }
+                    SettingsSwitch("Whole word", isOn: Binding(get: { rule.wholeWord == true }, set: { rule.wholeWord = $0 })).disabled(rule.isRegex == true)
+                }
                 Picker("Color", selection: $rule.color) {
                     ForEach(["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Purple", "Orange"], id: \.self) { Text($0).tag($0) }
                 }
@@ -354,7 +404,10 @@ private struct HighlightRuleEditor: View {
                 Text(preview).font(.system(.body, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: SettingsStyle.cornerRadius))
             }
             HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") { save(rule); dismiss() }.keyboardShortcut(.defaultAction).disabled(rule.pattern.isEmpty || regexError != nil)
+                Button("Save") {
+                    if rule.isIPv6 { rule.pattern = "IPv6" }
+                    save(rule); dismiss()
+                }.keyboardShortcut(.defaultAction).disabled(!rule.isIPv6 && (rule.pattern.isEmpty || regexError != nil))
             }
         }.padding(SettingsStyle.pageInset).frame(width: 460)
     }

@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Carbon.HIToolbox
+import struct SwiftTerm.SearchOptions
 
 struct SessionManagerCommands: NSViewRepresentable {
     enum FileAction {
@@ -111,11 +112,39 @@ struct SessionManagerCommands: NSViewRepresentable {
 struct TerminalSearchField: NSViewRepresentable {
     static let toolbarFont = SavedSessionSearchField.toolbarFont
     @Binding var text: String
+    @Binding var options: SearchOptions
     let request: UUID
     var cancel: (() -> Void)? = nil
     var focusOnAppear = false
-    var submit: () -> Void
-    final class Coordinator: NSObject, NSSearchFieldDelegate {
+    var submit: (Bool) -> Void
+    final class Coordinator: NSObject, NSSearchFieldDelegate, NSMenuItemValidation {
+        private let modes: [(String, WritableKeyPath<SearchOptions, Bool>)] = [
+            ("Match Case", \.caseSensitive),
+            ("Whole Words", \.wholeWord),
+            ("Regular Expression", \.regex)
+        ]
+
+        func makeSearchMenu() -> NSMenu {
+            let menu = NSMenu()
+            for (index, mode) in modes.enumerated() {
+                let item = menu.addItem(withTitle: mode.0, action: #selector(toggleMode(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = index
+            }
+            return menu
+        }
+
+        func validateMenuItem(_ item: NSMenuItem) -> Bool {
+            guard modes.indices.contains(item.tag) else { return false }
+            item.state = parent.options[keyPath: modes[item.tag].1] ? .on : .off
+            return true
+        }
+
+        @objc private func toggleMode(_ item: NSMenuItem) {
+            guard modes.indices.contains(item.tag) else { return }
+            parent.options[keyPath: modes[item.tag].1].toggle()
+        }
+
         var parent: TerminalSearchField
         var lastRequest: UUID
         init(_ parent: TerminalSearchField) { self.parent = parent; self.lastRequest = parent.request }
@@ -123,18 +152,24 @@ struct TerminalSearchField: NSViewRepresentable {
             if let field = notification.object as? NSSearchField { parent.text = field.stringValue }
         }
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) ||
+                commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
+                parent.submit(NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
+                return true
+            }
             if commandSelector == #selector(NSResponder.cancelOperation(_:)), let cancel = parent.cancel {
                 cancel()
                 return true
             }
             return false
         }
-        @objc func search(_ sender: NSSearchField) { parent.text = sender.stringValue; parent.submit() }
+        @objc func search(_ sender: NSSearchField) { parent.text = sender.stringValue; parent.submit(false) }
     }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField(); field.placeholderString = "Find in terminal"; field.controlSize = .small
         field.font = Self.toolbarFont
+        field.searchMenuTemplate = context.coordinator.makeSearchMenu()
         field.delegate = context.coordinator; field.target = context.coordinator; field.action = #selector(Coordinator.search(_:))
         field.sendsSearchStringImmediately = false; field.sendsWholeSearchString = true
         field.setAccessibilityLabel("Find in terminal")

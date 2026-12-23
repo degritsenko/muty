@@ -1,6 +1,7 @@
 import SwiftUI
 import Observation
 import AppKit
+import Network
 
 struct ProfileDraft: Identifiable {
     let id = UUID()
@@ -333,6 +334,40 @@ final class AppModel {
     }
 
 
+    @ObservationIgnored private var interruptedTabs = Set<UUID>()
+    @ObservationIgnored private var reconnectMonitor: NWPathMonitor?
+
+    private func cancelPendingReconnect(_ id: UUID) {
+        interruptedTabs.remove(id)
+        if interruptedTabs.isEmpty {
+            reconnectMonitor?.cancel()
+            reconnectMonitor = nil
+        }
+    }
+
+    private func transportFailed(_ id: UUID) {
+        guard shutdownErrors == nil, UserDefaults.standard.bool(forKey: "autoReconnect") else { return }
+        interruptedTabs.insert(id)
+        guard reconnectMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        reconnectMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            guard path.status == .satisfied else { return }
+            MainActor.assumeIsolated {
+                guard let self, let monitor, self.reconnectMonitor === monitor else { return }
+                monitor.cancel()
+                self.reconnectMonitor = nil
+                let pending = self.interruptedTabs
+                self.interruptedTabs.removeAll()
+                guard self.shutdownErrors == nil, UserDefaults.standard.bool(forKey: "autoReconnect") else { return }
+                for tab in self.tabs where pending.contains(tab.id) && !tab.running {
+                    self.reconnect(tab, automatic: true)
+                }
+            }
+        }
+        monitor.start(queue: .main)
+    }
+
     init(store: ProfileStore = ProfileStore(), keychain: (any CredentialStore)? = nil) {
         self.store = store
         let vault = VaultStore(directory: store.directory)
@@ -539,42 +574,38 @@ final class AppModel {
         tab.tabName = name
     }
 
-    func makeFullBackup(includePasswords: Bool = true, progress: ((String) -> Void)? = nil) async throws -> FullBackup {
+    func makeFullBackup(includePasswords: Bool = true, includeKeys: Bool = false, progress: ((String) -> Void)? = nil) async throws -> FullBackup {
         progress?("Reading sessions and folders…")
         await Task.yield()
-        if !includePasswords {
-            let configuration = ConfigurationBackup(sessions: profiles.map { profile in
-                let key = keyLibrary.keys.first { $0.id == profile.keyID }
-                return PortableSession(profile, keyName: key?.name, keyFingerprint: key?.fingerprint)
-            }, folders: configurationFolders, folderColors: folderColors, folderIcons: folderIcons,
-                buttonBar: try SendStringButtonStore.shared.snapshot())
-            for profile in profiles { progress?("Exporting session: " + profile.name) }
-            progress?("Exporting \(configuration.folders.count) folders and Button Bar.")
-            return FullBackup(configuration: configuration, passwords: [])
-        }
-        try preparePasswordStorage()
+        let bookmarks = SFTPBookmarks.shared
+        if let error = bookmarks.loadError { throw MutyError(error) }
+        if includePasswords { try preparePasswordStorage() }
         let snapshot = profiles
         defer { backupProgress = nil }
-        let configuration = try ConfigurationBackup(sessions: snapshot.map { profile in
-            let profile = try effectiveProfile(profile)
+        var configuration = try ConfigurationBackup(sessions: snapshot.map { profile in
+            let profile = includePasswords ? try effectiveProfile(profile) : profile
             let key = keyLibrary.keys.first { $0.id == profile.keyID }
-            return PortableSession(profile, keyName: key?.name, keyFingerprint: key?.fingerprint, includeCredentialLink: true)
+            return PortableSession(profile, keyName: key?.name, keyFingerprint: key?.fingerprint, includeCredentialLink: includePasswords)
         }, folders: configurationFolders, folderColors: folderColors, folderIcons: folderIcons,
             buttonBar: try SendStringButtonStore.shared.snapshot())
+        let keys = includeKeys ? try keyLibrary.backupKeys(profiles: snapshot, configuration: &configuration, includePasswords: includePasswords) : nil
+        if let keys { progress?("Exporting \(keys.count) SSH private keys.") }
+        progress?("Exporting \(bookmarks.byDestination.values.reduce(0) { $0 + $1.count }) bookmarks.")
         var passwords: [BackupPassword] = []
         let saved = snapshot.filter { $0.connectionType.usesSSH && $0.authentication.supportsPassword && $0.credentialID == nil && $0.savePassword }
-        for profile in saved {
+        for profile in saved where includePasswords {
             try Task.checkCancellation()
             guard let secret = try passwordStore.read(id: profile.id) else { throw MutyError("Saved password is missing for " + profile.name) }
             passwords.append(BackupPassword(sessionID: profile.id, password: secret))
         }
         try Task.checkCancellation()
-        let credentials = try vault.snapshot().credentials
+        let credentials = includePasswords ? try vault.snapshot().credentials : []
         for profile in snapshot { progress?("Exporting session: " + profile.name) }
         progress?("Exporting \(configuration.folders.count) folders and Button Bar.")
         progress?("Exporting \(passwords.count) saved passwords.")
         for credential in credentials { progress?("Exporting shared credential: " + credential.title) }
-        return FullBackup(configuration: configuration, passwords: passwords, credentials: credentials)
+        return FullBackup(configuration: configuration, passwords: passwords, credentials: includePasswords ? credentials : nil,
+                          privateKeys: keys, bookmarks: bookmarks.byDestination)
     }
 
     struct ConfigurationRestorePlan {
@@ -582,7 +613,11 @@ final class AppModel {
         let requiresCredentialApproval: Bool
         fileprivate let source: ProfileCatalog
         fileprivate let catalog: ProfileCatalog
-        fileprivate let keys: Set<UUID>
+        fileprivate let keys: [SSHKeyRecord]
+        fileprivate let externalBindings: Set<UUID>
+        fileprivate let additions: [BackupKey]
+        fileprivate let records: [SSHKeyRecord]
+        fileprivate let bookmarks: SFTPBookmarks.Restore?
         fileprivate let vaultSource: VaultDocument?
         fileprivate let vaultChange: VaultChange?
         fileprivate let buttonBarChange: ButtonBarChange?
@@ -609,7 +644,8 @@ final class AppModel {
         Set(keyLibrary.keys.filter { $0.pendingDeletion != true }.map(\.id))
     }
 
-    func prepareRestore(_ backup: ConfigurationBackup, selected: Set<UUID>, keyBindings: [UUID: UUID], restorePasswords: Bool = false, replacePasswords: Bool = false, linkExistingCredentials: Bool = false, restoreButtonBar: Bool = false) throws -> ConfigurationRestorePlan {
+    func prepareRestore(_ backup: ConfigurationBackup, selected: Set<UUID>, keyBindings: [UUID: UUID],
+                        options: RestoreOptions = .init()) throws -> ConfigurationRestorePlan {
         guard !readOnly else { throw MutyError("Profiles are read-only.") }
         _ = try backup.validated()
         var credentialResults: [String] = []
@@ -618,7 +654,14 @@ final class AppModel {
         let referenced = Set(selectedSessions.compactMap(\.credentialID))
         let restoreAll = backup.sessions.allSatisfy { selected.contains($0.id) }
         let incomingCredentials = backup.restoredCredentials.filter { restoreAll || referenced.contains($0.id) }
-        let hasSecrets = restorePasswords && (!incomingCredentials.isEmpty ||
+        let selectedKeyIDs = Set(selectedSessions.compactMap { entry in
+            entry.connectionType.usesSSH && entry.authentication.supportsKey ? keyBindings[entry.id] : nil
+        })
+        let additions = options.restoreKeys ? backup.newKeys(in: keyLibrary.keys).filter { key in
+            restoreAll || selectedKeyIDs.contains(key.id)
+        } : []
+        var records = additions.map(\.record)
+        let hasSecrets = options.restorePasswords && (additions.contains { $0.passphrase != nil } || !incomingCredentials.isEmpty ||
             selectedSessions.contains { backup.restoredPasswords[$0.id] != nil })
         var before: VaultDocument?
         var candidate: VaultDocument?
@@ -631,6 +674,12 @@ final class AppModel {
         if hasSecrets {
             try vault.ensureAvailable()
             before = try vault.snapshot(); candidate = before
+            for index in additions.indices {
+                guard let secret = additions[index].passphrase else { continue }
+                let id = UUID()
+                records[index].passphraseID = id
+                candidate!.sessionPasswords[id.uuidString] = secret
+            }
             let existingCredentials = before!.credentials
             var matchedCredentialIDs = Set<UUID>()
             for incoming in incomingCredentials {
@@ -647,14 +696,14 @@ final class AppModel {
                     }
                     guard existing.username == incoming.username else { throw MutyError("Shared credential conflict: " + incoming.title + ". Username differs; rename or remove the existing credential first.") }
                     mapping[incoming.id] = existing.id
-                    if replacePasswords { replacedPasswords += 1 } else { keptPasswords += 1 }
-                    if replacePasswords, let index = candidate!.credentials.firstIndex(where: { $0.id == existing.id }) {
+                    if options.replacePasswords { replacedPasswords += 1 } else { keptPasswords += 1 }
+                    if options.replacePasswords, let index = candidate!.credentials.firstIndex(where: { $0.id == existing.id }) {
                         if !existing.password.utf8.elementsEqual(incoming.password.utf8) {
                             changedSharedPasswords.insert(existing.id)
                         }
                         var value = incoming; value.id = existing.id; candidate!.credentials[index] = value
                     }
-                    credentialResults.append(replacePasswords ? "Updated shared credential: " + incoming.title : "Kept shared credential: " + incoming.title)
+                    credentialResults.append(options.replacePasswords ? "Updated shared credential: " + incoming.title : "Kept shared credential: " + incoming.title)
                 } else {
                     addedPasswords += 1
                     candidate!.credentials.append(incoming); mapping[incoming.id] = incoming.id
@@ -664,17 +713,20 @@ final class AppModel {
         }
         for index in prepared.sessions.indices {
             if let id = prepared.sessions[index].credentialID {
-                if restorePasswords && selected.contains(prepared.sessions[index].id) {
+                if options.restorePasswords && selected.contains(prepared.sessions[index].id) {
                     guard let mapped = mapping[id] else { throw MutyError("Shared credential is missing from backup.") }
                     prepared.sessions[index].credentialID = mapped
                 } else { prepared.sessions[index].credentialID = nil }
             }
         }
-        let keys = restoreKeyIDs
+        let keys = restoreKeyIDs.union(records.map(\.id))
         let plan = ConfigurationImportPlan(backup: prepared, existing: profiles, selected: selected, keyBindings: keyBindings, availableKeys: keys)
         guard selected.count == plan.profiles.count + plan.existingIDs.count else {
             throw MutyError("Resolve the highlighted conflicts and missing keys, or exclude those sessions before importing.")
         }
+        let externalBindings = Set(plan.profiles.compactMap(\.keyID))
+            .intersection(keyLibrary.keys.filter { !$0.imported }.map(\.id))
+        for id in externalBindings { try keyLibrary.verifyExternalBinding(id) }
         var credentialLinks: [String] = []
         var updated = profiles + plan.profiles
         var restored = 0
@@ -684,10 +736,10 @@ final class AppModel {
                     if let match = updated.firstIndex(where: { $0.id == entry.id }) ?? updated.firstIndex(where: { $0.name == entry.name && $0.folder == SessionProfile.canonicalFolder(entry.folder) }) {
                         let isNew = !profiles.contains(where: { $0.id == updated[match].id })
                         let ownPassword = candidate!.sessionPasswords[updated[match].id.uuidString]
-                        if isNew || (linkExistingCredentials && updated[match].authentication.supportsPassword &&
-                                     (replacePasswords || (updated[match].credentialID == nil && ownPassword == nil))) {
+                        if isNew || (options.linkExistingCredentials && updated[match].authentication.supportsPassword &&
+                                     (options.replacePasswords || (updated[match].credentialID == nil && ownPassword == nil))) {
                             let destination = updated[match]
-                            if !replacePasswords, let local = before?.credentials.first(where: { $0.id == linked }),
+                            if !options.replacePasswords, let local = before?.credentials.first(where: { $0.id == linked }),
                                !profiles.contains(where: {
                                    $0.credentialID == linked && $0.host.utf8.elementsEqual(destination.host.utf8) &&
                                    $0.port == destination.port && $0.jumpHostID == destination.jumpHostID
@@ -705,13 +757,22 @@ final class AppModel {
                 try VaultStore.validatePassword(secret)
                 guard let index = updated.firstIndex(where: { $0.id == entry.id }) ?? updated.firstIndex(where: { $0.name == entry.name && $0.folder == SessionProfile.canonicalFolder(entry.folder) }),
                       updated[index].connectionType.usesSSH, updated[index].authentication.supportsPassword,
-                      (updated[index].credentialID == nil || (linkExistingCredentials && replacePasswords)), updated[index].host == entry.host,
+                      (updated[index].credentialID == nil || (options.linkExistingCredentials && options.replacePasswords)), updated[index].host == entry.host,
                       updated[index].user == entry.user, updated[index].port == entry.port else {
                     throw MutyError("Cannot restore password for " + entry.name + ": destination or authentication differs.")
                 }
-                let id = updated[index].id.uuidString
-                if linkExistingCredentials && replacePasswords { updated[index].credentialID = nil }
-                if candidate!.sessionPasswords[id] == nil || replacePasswords {
+                let destination = updated[index]
+                // A disabled vault slot may belong to a previous host or username.
+                guard !keyLibrary.keys.contains(where: { $0.passphraseID == destination.id }) else {
+                    throw MutyError("Session ID conflicts with an SSH key passphrase.")
+                }
+                let id = destination.id.uuidString
+                if candidate!.sessionPasswords[id] != nil && !options.replacePasswords &&
+                    (!destination.savePassword || !profiles.contains(where: { $0.id == destination.id && $0.savePassword && $0.credentialID == nil })) {
+                    throw MutyError("Inactive password for " + entry.name + ". Exclude this session or explicitly replace existing passwords.")
+                }
+                if options.linkExistingCredentials && options.replacePasswords { updated[index].credentialID = nil }
+                if candidate!.sessionPasswords[id] == nil || options.replacePasswords {
                     if candidate!.sessionPasswords[id] == nil { addedPasswords += 1 }
                     else { replacedPasswords += 1 }
                     candidate!.sessionPasswords[id] = secret; restored += 1
@@ -740,11 +801,16 @@ final class AppModel {
             restoredFolderIcons[path] = icon
         }
         let addedFolderCount = Set(folders).subtracting(Set(configurationFolders)).count
-        let incomingButtonBar = restoreButtonBar ? backup.buttonBar : nil
+        let incomingButtonBar = options.restoreButtonBar ? backup.buttonBar : nil
         var summaryLines = [
             "Sessions: \(plan.profiles.count) will be added; \(plan.existingIDs.count) existing sessions will be kept.",
             "Folders: \(addedFolderCount) will be added."
         ]
+        let bookmarks = options.restoreBookmarks ? try SFTPBookmarks.shared.prepareMerge(backup.restoredBookmarks, mapping: plan.sessionMapping) : nil
+        if let bookmarks { summaryLines.append("Bookmarks: \(bookmarks.count) will be added. Existing bookmarks will be kept.") }
+        if !records.isEmpty {
+            summaryLines.append("SSH keys: \(records.count) managed copies will be added, including \(records.filter { $0.passphraseID != nil }.count) saved passphrases.")
+        }
         if !credentialLinks.isEmpty {
             summaryLines.insert("Allow these servers to use saved local credentials?\n" + credentialLinks.joined(separator: "\n"), at: 0)
         }
@@ -786,7 +852,7 @@ final class AppModel {
         messages += backup.sessions.filter { selected.contains($0.id) && plan.existingIDs.contains($0.id) }
             .map { "Kept existing session: " + $0.name }
         messages += credentialResults
-        messages.append("Restored \(restored) session passwords; existing passwords \(replacePasswords ? "may be replaced" : "kept").")
+        messages.append("Restored \(restored) session passwords; existing passwords \(options.replacePasswords ? "may be replaced" : "kept").")
         messages.append("Added \(addedFolderCount) folders.")
         let buttonBarChange = incomingButtonBar.map {
             ConfigurationRestorePlan.ButtonBarChange(before: SendStringButtonStore.shared.checkpoint(), after: $0)
@@ -803,7 +869,8 @@ final class AppModel {
             source: restoreCatalog,
             catalog: ProfileCatalog(profiles: updated, folders: folders, folderColors: restoredFolderColors,
                                     folderIcons: restoredFolderIcons),
-            keys: keys, vaultSource: before, vaultChange: vaultChange, buttonBarChange: buttonBarChange, messages: messages,
+            keys: keyLibrary.keys, externalBindings: externalBindings, additions: additions, records: records, bookmarks: bookmarks,
+            vaultSource: before, vaultChange: vaultChange, buttonBarChange: buttonBarChange, messages: messages,
             result: "Import complete: \(plan.profiles.count) sessions added, \(restored) session passwords and \(processedShared) shared credentials processed.",
             passwordSummary: passwordSummary
         )
@@ -816,11 +883,13 @@ final class AppModel {
         }
         let buttons = SendStringButtonStore.shared
         let currentButtons = plan.buttonBarChange.map { _ in buttons.checkpoint() }
-        guard !readOnly, restoreCatalog == plan.source, restoreKeyIDs == plan.keys,
+        guard !readOnly, restoreCatalog == plan.source, keyLibrary.keys == plan.keys,
+              plan.bookmarks.map({ $0.before == SFTPBookmarks.shared.byDestination }) ?? true,
               currentButtons?.data == plan.buttonBarChange?.before.data,
               currentButtons?.loadError == plan.buttonBarChange?.before.loadError else {
             throw MutyError("Configuration changed. Review and confirm the restore again.")
         }
+        for id in plan.externalBindings { try keyLibrary.verifyExternalBinding(id) }
         if let source = plan.vaultSource, try vault.snapshot() != source {
             throw MutyError("Password storage changed. Review and confirm the restore again.")
         }
@@ -828,7 +897,8 @@ final class AppModel {
         if let change = plan.vaultChange { try vault.replace(change.after) }
         do {
             if let change = plan.buttonBarChange { try buttons.restore(change.after) }
-            try store.save(plan.catalog)
+            try keyLibrary.install(plan.additions, records: plan.records) { try store.save(plan.catalog) }
+            if let bookmarks = plan.bookmarks { SFTPBookmarks.shared.apply(bookmarks) }
         } catch {
             progress?("Save failed. Rolling back changes…")
             if let checkpoint = currentButtons { buttons.rollback(checkpoint) }
@@ -852,11 +922,8 @@ final class AppModel {
 
     @discardableResult
     func importConfiguration(_ backup: ConfigurationBackup, selected: Set<UUID>, keyBindings: [UUID: UUID],
-                             restorePasswords: Bool = false, replacePasswords: Bool = false,
-                             linkExistingCredentials: Bool = false, restoreButtonBar: Bool = false) throws -> String {
-        let plan = try prepareRestore(backup, selected: selected, keyBindings: keyBindings,
-                                      restorePasswords: restorePasswords, replacePasswords: replacePasswords,
-                                      linkExistingCredentials: linkExistingCredentials, restoreButtonBar: restoreButtonBar)
+                             options: RestoreOptions = .init()) throws -> String {
+        let plan = try prepareRestore(backup, selected: selected, keyBindings: keyBindings, options: options)
         return try applyRestore(plan)
     }
 
@@ -1353,6 +1420,8 @@ final class AppModel {
     }
 
     private func configurePasswordSaving(_ connection: SSHConnection) {
+        let tabID = connection.id
+        connection.onTransportFailure = { [weak self] in self?.transportFailed(tabID) }
         connection.keyLibrary = keyLibrary
         connection.onSaveKeyPassphrase = { [weak self] id, secret in
             guard let self else { throw MutyError("Key library is unavailable.") }
@@ -1434,6 +1503,7 @@ final class AppModel {
         } else {
             guard !connection.running || confirm("Close Connection?", text: connection.profile.endpoint) else { return }
         }
+        cancelPendingReconnect(connection.id)
         connection.disconnect()
         let index = tabs.firstIndex { $0.id == connection.id } ?? 0
         tabs.removeAll { $0.id == connection.id }
@@ -1452,27 +1522,32 @@ final class AppModel {
 
     @ObservationIgnored private var reconnectingTabs: Set<UUID> = []
 
-    func reconnect(_ connection: SSHConnection, manual: Bool = false, promptForPassword: Bool = false) {
-        guard !reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else { return }
+    private func reconnectProfiles(for connection: SSHConnection) throws -> (SessionProfile, SessionProfile?) {
         guard let saved = connection.temporary ? connection.profile : profiles.first(where: { $0.id == connection.profile.id }) else {
-            errorMessage = "The session profile was deleted. Create a new connection."; return
+            throw MutyError("The session profile was deleted. Create a new connection.")
         }
+        let target = try effectiveProfile(saved)
+        let jump = try target.jumpHostID.map { id in
+            guard let profile = profiles.first(where: { $0.id == id }) else {
+                throw MutyError("Jump host was deleted. Select another session.")
+            }
+            return try effectiveProfile(profile)
+        }
+        return (target, jump)
+    }
+
+    func reconnect(_ connection: SSHConnection, manual: Bool = false, promptForPassword: Bool = false, automatic: Bool = false) {
+        cancelPendingReconnect(connection.id)
+        guard !reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else { return }
         let latest: SessionProfile
         let jump: SessionProfile?
-        do {
-            latest = try effectiveProfile(saved)
-            jump = try latest.jumpHostID.map { id in
-                guard let profile = profiles.first(where: { $0.id == id }) else {
-                    throw MutyError("Jump host was deleted. Select another session.")
-                }
-                return try effectiveProfile(profile)
-            }
-        }
+        do { (latest, jump) = try reconnectProfiles(for: connection) }
         catch { errorMessage = error.localizedDescription; return }
         let jumpChanged = jump.map { current in
             connection.connectedJumpProfile.map { !current.sameDestination(as: $0) } ?? false
         } ?? false
         let destinationChanged = !latest.sameDestination(as: connection.profile) || jumpChanged
+        if automatic && (destinationChanged || connection.running) { return }
         if destinationChanged {
             let route = jump.map { " via " + $0.endpoint } ?? ""
             guard confirm("Destination Changed", text: "New destination: \(latest.endpoint)\(route). Pending transfers from the previous connection will not resume.") else { return }
@@ -1481,13 +1556,19 @@ final class AppModel {
         }
         guard tabs.contains(where: { $0.id == connection.id }) else { return }
         let tunnelOverrides = destinationChanged ? [:] : connection.tunnelStartOverrides(for: latest.forwards)
-        // Retain this tab's authenticated transport before releasing its old owner.
         afterDisconnect(connection) { [self] in
+            // SFTP cleanup may have yielded while the user edited either profile.
+            do {
+                guard try reconnectProfiles(for: connection) == (latest, jump) else {
+                    errorMessage = "Session or jump host settings changed. Reconnect again to use the current settings."
+                    return
+                }
+            } catch { errorMessage = error.localizedDescription; return }
             let replacement = SSHConnection(profile: latest, manual: manual || connection.manual, temporary: connection.temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword || connection.ignoreSavedPassword, transferQueueID: destinationChanged ? UUID() : connection.transferQueueID,
                                             shellDirectory: connection.shellDirectory)
             replacement.initialTunnelStartOverrides = tunnelOverrides
             configurePasswordSaving(replacement)
-            replaceTab(connection, with: replacement)
+            replaceTab(connection, with: replacement, select: !automatic || selectedTab == connection.id)
         }
     }
 
@@ -1508,7 +1589,7 @@ final class AppModel {
         }
     }
 
-    private func replaceTab(_ connection: SSHConnection, with replacement: SSHConnection) {
+    private func replaceTab(_ connection: SSHConnection, with replacement: SSHConnection, select: Bool = true) {
         guard let index = tabs.firstIndex(where: { $0.id == connection.id }) else { replacement.disconnect(); return }
         replacement.tabName = connection.tabName
         if replacement.profile.sameDestination(as: connection.profile) { replacement.inheritLastLog(from: connection) }
@@ -1525,7 +1606,7 @@ final class AppModel {
         if editingTab == connection.id { editingTab = replacement.id }
         tabs[index] = replacement
         releaseUnusedTransferQueues()
-        selectTab(replacement.id)
+        if select { selectTab(replacement.id) }
     }
 
     func forgetBulkSavedPasswords(_ request: BulkEditRequest) throws {
@@ -1742,6 +1823,9 @@ final class AppModel {
     }
 
     func shutdown(completion: @escaping ([String]) -> Void) {
+        reconnectMonitor?.cancel()
+        reconnectMonitor = nil
+        interruptedTabs.removeAll()
         shutdownErrors = []
         reconnectingTabs.removeAll()
         let connections = tabs

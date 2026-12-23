@@ -5,7 +5,12 @@ import CLibSSH
 // One driver per authenticated connection. All libssh calls, including free,
 // run on the owner thread. Other threads exchange bytes and immutable requests.
 final class LibSSHDriver: @unchecked Sendable {
+    struct Prompt {
+        let text: String
+        let echo: Bool
+    }
     enum Challenge {
+        case interactive(instructions: String, prompts: [Prompt])
         case trust(String)
         case passphrase(rejected: Bool)
         case password(rejected: Bool)
@@ -24,9 +29,10 @@ final class LibSSHDriver: @unchecked Sendable {
         case jumpAuthenticated(Bool)
         case ended(String?)
     }
-    typealias Ask = @MainActor (Challenge) throws -> String?
+    typealias Ask = @MainActor (Challenge) throws -> [String]?
     typealias Notify = @MainActor (Event) -> Void
 
+    private let expectedFingerprint: String?
     private let profile: SessionProfile
     private let hosts: URL
     private let ask: Ask
@@ -72,7 +78,8 @@ final class LibSSHDriver: @unchecked Sendable {
         signal()
     }
 
-    init(profile: SessionProfile, hosts: URL, ask: @escaping Ask, notify: @escaping Notify) throws {
+    init(profile: SessionProfile, hosts: URL, expectedFingerprint: String? = nil, ask: @escaping Ask, notify: @escaping Notify) throws {
+        self.expectedFingerprint = expectedFingerprint
         self.profile = profile
         self.hosts = hosts
         self.ask = ask
@@ -82,11 +89,11 @@ final class LibSSHDriver: @unchecked Sendable {
 
     // A separate owner services the bastion while the target authenticates.
     // The target socket is private and never listens on a local TCP port.
-    func via(_ node: SessionProfile, ask: @escaping Ask) throws {
+    func via(_ node: SessionProfile, expectedFingerprint: String? = nil, ask: @escaping Ask) throws {
         let sockets = try Self.pair()
         let pipe = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: true)
         upstream = FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true)
-        let bastion = try LibSSHDriver(profile: node, hosts: hosts, ask: ask) { [weak self] event in
+        let bastion = try LibSSHDriver(profile: node, hosts: hosts, expectedFingerprint: expectedFingerprint, ask: ask) { [weak self] event in
             guard let self else { return }
             switch event {
             case .ready(_, _, _, _, let authentication):
@@ -227,9 +234,14 @@ final class LibSSHDriver: @unchecked Sendable {
     }
 
     private func challenge(_ challenge: Challenge) throws -> String {
+        guard let value = try responses(challenge).first else { throw CancellationError() }
+        return value
+    }
+
+    private func responses(_ challenge: Challenge) throws -> [String] {
         final class Answer: @unchecked Sendable {
             let ready = DispatchSemaphore(value: 0)
-            var value: Result<String?, Error>?
+            var value: Result<[String]?, Error>?
         }
         let answer = Answer()
         DispatchQueue.main.async { [ask] in
@@ -309,6 +321,10 @@ final class LibSSHDriver: @unchecked Sendable {
             }
             guard let key else { throw MutyError("Invalid SSH key.") }
             defer { ssh_key_free(key) }
+            // Check the actual unlocked handle, including after a file swap during a prompt.
+            if let expectedFingerprint, try SSHKeyLibrary.keyFingerprint(key) != expectedFingerprint {
+                throw MutyError("SSH key changed. Verify the file and select the correct key.")
+            }
             let rc = try retry("SSH key authentication", auth: true) {
                 ssh_userauth_publickey(session, nil, key)
             }
@@ -316,6 +332,9 @@ final class LibSSHDriver: @unchecked Sendable {
                 return Authentication(method: "SSH Key", usedPassword: false)
             }
             keyAccepted = rc == SSH_AUTH_PARTIAL.rawValue
+            if keyAccepted && !profile.authentication.supportsPassword {
+                return try finishInteractive(prefix: "SSH Key + ")
+            }
             guard profile.authentication.supportsPassword,
                   rc == SSH_AUTH_PARTIAL.rawValue || rc == SSH_AUTH_DENIED.rawValue else {
                 throw failure("SSH key authentication failed")
@@ -352,41 +371,78 @@ final class LibSSHDriver: @unchecked Sendable {
             if rc == SSH_AUTH_SUCCESS.rawValue {
                 return Authentication(method: prefix + "Password", usedPassword: true)
             }
+            if rc == SSH_AUTH_PARTIAL.rawValue {
+                return try finishInteractive(prefix: prefix + "Password + ")
+            }
             guard rc == SSH_AUTH_DENIED.rawValue else { throw failure("Additional authentication required") }
         }
         throw MutyError("SSH password rejected.")
+    }
+
+    private func finishInteractive(prefix: String) throws -> Authentication {
+        guard UInt32(ssh_userauth_list(session, nil)) & SSH_AUTH_METHOD_INTERACTIVE != 0,
+              case .success(let result) = try authenticateInteractive(rejected: false, prefix: prefix, allowSaved: false)
+        else { throw MutyError("Additional SSH authentication failed or is unsupported.") }
+        return result
     }
 
     private enum InteractiveResult {
         case success(Authentication), rejected, noPrompt
     }
 
-    private func authenticateInteractive(rejected: Bool, prefix: String) throws -> InteractiveResult {
+    private func authenticateInteractive(rejected: Bool, prefix: String, allowSaved: Bool = true) throws -> InteractiveResult {
         var answered = false
-        // PAM may send information-only rounds before or after the password.
-        for _ in 0..<8 {
+        var usedPassword = false
+        var instructions = ""
+        for _ in 0..<32 {
             let rc = try retry("Keyboard-interactive authentication", auth: true) {
                 ssh_userauth_kbdint(session, nil, nil)
             }
             switch rc {
             case SSH_AUTH_SUCCESS.rawValue:
-                return .success(Authentication(method: prefix + "Keyboard-interactive", usedPassword: answered))
+                return .success(Authentication(method: prefix + "Keyboard-interactive", usedPassword: usedPassword))
             case SSH_AUTH_DENIED.rawValue: return answered ? .rejected : .noPrompt
             case SSH_AUTH_INFO.rawValue:
                 let count = ssh_userauth_kbdint_getnprompts(session)
+                guard (0...32).contains(count) else { throw MutyError("Invalid SSH prompt count.") }
+                for raw in [ssh_userauth_kbdint_getname(session), ssh_userauth_kbdint_getinstruction(session)] {
+                    guard let raw else { continue }
+                    let message = String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !message.isEmpty {
+                        if !instructions.isEmpty { instructions += "\n" }
+                        instructions += message
+                    }
+                }
+                guard instructions.utf8.count <= 32768 else { throw MutyError("SSH instructions too long.") }
                 if count == 0 { continue }
-                var echo: CChar = 0
-                guard !answered, count == 1,
-                      let prompt = ssh_userauth_kbdint_getprompt(session, 0, &echo), echo == 0,
-                      ["password:", "password"].contains(String(cString: prompt)
-                          .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
-                    throw MutyError("Unsupported keyboard-interactive challenge. This connection supports a single password prompt.")
+                var prompts: [Prompt] = []
+                for i in 0..<count {
+                    var echo: CChar = 0
+                    guard let raw = ssh_userauth_kbdint_getprompt(session, UInt32(i), &echo) else {
+                        throw MutyError("Missing SSH prompt.")
+                    }
+                    let text = String(cString: raw)
+                    guard text.utf8.count <= 4096 else { throw MutyError("SSH prompt too long.") }
+                    prompts.append(Prompt(text: text, echo: echo != 0))
                 }
-                let password = try challenge(.password(rejected: rejected))
-                guard !password.utf8.contains(0),
-                      ssh_userauth_kbdint_setanswer(session, 0, password) == SSH_OK else {
-                    throw MutyError("Cannot submit the SSH password.")
+                let values: [String]
+                let first = prompts[0]
+                // Only a standalone initial password may access the vault.
+                if allowSaved, !answered, count == 1, !first.echo, instructions.isEmpty,
+                   ["password:", "password"].contains(first.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                    values = [try challenge(.password(rejected: rejected))]
+                    usedPassword = true
+                } else {
+                    values = try responses(.interactive(instructions: instructions, prompts: prompts))
+                    usedPassword = false
                 }
+                guard values.count == prompts.count else { throw MutyError("Incomplete SSH response.") }
+                for (i, value) in values.enumerated() {
+                    guard !value.utf8.contains(0), ssh_userauth_kbdint_setanswer(session, UInt32(i), value) == SSH_OK else {
+                        throw MutyError("Cannot submit SSH response.")
+                    }
+                }
+                instructions = ""
                 answered = true
             default: throw failure("Additional authentication required")
             }
@@ -599,6 +655,13 @@ final class LibSSHDriver: @unchecked Sendable {
                 }
                 progress = progress || received
                 if !received && (ssh_channel_is_eof(shell) != 0 || ssh_channel_is_closed(shell) != 0) {
+                    // A broken transport can close the channel before the outer poll check.
+                    if ssh_is_connected(session) == 0 {
+                        var code = UInt32.max
+                        guard ssh_channel_get_exit_state(shell, &code, nil, nil) == SSH_OK, code <= 255 else {
+                            throw failure("SSH disconnected")
+                        }
+                    }
                     // The browser may need another channel to remove staged files.
                     ssh_channel_free(shell)
                     self.shell = nil

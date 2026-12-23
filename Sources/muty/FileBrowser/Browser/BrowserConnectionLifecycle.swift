@@ -46,13 +46,16 @@ final class BrowserConnectionLifecycle {
                 let alert = NSAlert()
                 alert.messageText = "SFTP sudo authentication"
                 alert.informativeText = "Enter your remote user's sudo password. If prompted again, the previous password was not accepted."
-                alert.addButton(withTitle: "Continue")
-                alert.addButton(withTitle: "Cancel")
+                let submit = alert.addButton(withTitle: "Continue")
+                let cancel = alert.addButton(withTitle: "Cancel")
                 self.sudoPrompt = alert
                 defer { self.sudoPrompt = nil }
                 let field = PasswordInput(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
                 field.placeholderString = "Sudo password"
                 alert.accessoryView = field
+                field.revealButton.nextKeyView = cancel
+                cancel.nextKeyView = submit
+                submit.nextKeyView = field
                 alert.window.initialFirstResponder = field
                 guard alert.runWithoutAnimation() == .alertFirstButtonReturn, !self.disconnected else { return nil }
                 self.sudoPasswordInMemory = field.stringValue

@@ -9,7 +9,7 @@ let package = Package(
     name: "muty",
     platforms: [.macOS(.v14)],
     products: [.executable(name: "muty", targets: ["muty"])],
-    dependencies: [.package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.20.0")],
+    dependencies: [.package(url: "https://github.com/migueldeicaza/SwiftTerm.git", exact: "1.99.6")],
     targets: [
         .systemLibrary(name: "CLibSSH"),
         .target(name: "SecureCRTSupport", exclude: ["README.md", "LICENSE"], publicHeadersPath: "include", cSettings: [.headerSearchPath(".")]),

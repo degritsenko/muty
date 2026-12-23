@@ -355,7 +355,7 @@ struct RemoteTextConflict: LocalizedError {
         let response = ModalPresentation.restoringFocus { panel.runModal() }
         guard response == .OK, let url = panel.url else { return }
         do {
-            try BackupArchive.write(snapshot.encode(editor.string), to: url)
+            try ProtectedStorage.write(snapshot.encode(editor.string), to: url)
             message.stringValue = "Draft copy saved locally."
         } catch {
             message.stringValue = error.localizedDescription

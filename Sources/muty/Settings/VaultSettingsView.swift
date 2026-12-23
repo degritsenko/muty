@@ -207,7 +207,7 @@ private struct CredentialEditor: View {
                 Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
                     do { try model.saveSharedCredential(value); dismiss() } catch { self.error = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction).disabled(value.password.isEmpty || value.password != confirmation)
+                }.keyboardShortcut(.defaultAction).disabled(value.password.isEmpty || !value.password.utf8.elementsEqual(confirmation.utf8))
             }
         }.padding(SettingsStyle.pageInset).frame(width: 440)
         .onDisappear { value.password = ""; confirmation = "" }
@@ -236,10 +236,36 @@ struct SavedPasswordView: View {
     let vault: VaultStore
     let passwordID: UUID
     @ViewState private var revealedPassword: String?
+    @ViewState private var copiedChange: Int?
     @ViewState private var error: String?
+
+    private func savedPassword() throws -> String {
+        try vault.ensureAvailable()
+        guard let password = try vault.read(id: passwordID) else {
+            throw MutyError("No saved password is available.")
+        }
+        return password
+    }
+
+    private func copyPassword(_ password: String) {
+        let item = NSPasteboardItem()
+        guard item.setString(password, forType: .string),
+              item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")) else {
+            error = "Could not prepare the password for copying."
+            return
+        }
+        let board = NSPasteboard.general
+        board.clearContents()
+        guard board.writeObjects([item]) else {
+            error = "Could not copy the password."
+            return
+        }
+        copiedChange = board.changeCount
+    }
 
     private func hide() {
         revealedPassword = nil
+        copiedChange = nil
     }
 
     var body: some View {
@@ -247,6 +273,7 @@ struct SavedPasswordView: View {
             HStack {
                 if let revealedPassword, !vault.isLocked {
                     Text(verbatim: revealedPassword).font(.body.monospaced())
+                        .textSelection(.enabled)
                         .privacySensitive()
                 } else {
                     Text("••••••••").accessibilityLabel("Saved password")
@@ -256,11 +283,7 @@ struct SavedPasswordView: View {
                         hide()
                     } else {
                         do {
-                            try vault.ensureAvailable()
-                            guard let password = try vault.read(id: passwordID) else {
-                                throw MutyError("No saved password is available.")
-                            }
-                            revealedPassword = password
+                            revealedPassword = try savedPassword()
                         } catch {
                             self.error = error.localizedDescription
                         }
@@ -271,6 +294,23 @@ struct SavedPasswordView: View {
                 .buttonStyle(.borderless)
                 .help(revealedPassword == nil ? "Show password" : "Hide password")
                 .accessibilityLabel(revealedPassword == nil ? "Show password" : "Hide password")
+                if let revealedPassword, !vault.isLocked {
+                    Button { copyPassword(revealedPassword) } label: {
+                        Image(systemName: copiedChange == nil ? "doc.on.doc" : "checkmark.circle.fill")
+                            .foregroundStyle(Color.secondary)
+                            .contentTransition(.symbolEffect(.replace))
+                            .symbolEffect(.bounce, value: copiedChange ?? 0)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Copy password")
+                    .accessibilityLabel(copiedChange == nil ? "Copy password" : "Password copied")
+                    .task(id: copiedChange) {
+                        guard copiedChange != nil else { return }
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        copiedChange = nil
+                    }
+                }
             }
         }
         .task(id: revealedPassword) {
@@ -285,7 +325,7 @@ struct SavedPasswordView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in hide() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in hide() }
         .onDisappear { hide() }
-        .alert("Could Not Show Password", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+        .alert("Password Unavailable", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("OK") { error = nil }
         } message: {
             Text(error ?? "")

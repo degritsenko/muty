@@ -10,6 +10,8 @@ struct ConfigurationBackup: Codable, Identifiable {
     var folderIcons: [String: String] = [:]
     var buttonBar: ButtonBarDocument? = nil
     // Transient credentials: never encoded by configuration-only export.
+    var restoredKeys: [BackupKey] = []
+    var restoredBookmarks: [String: [SFTPBookmark]] = [:]
     var sourcePath: String? = nil
     var restoredPasswords: [UUID: String] = [:]
     var restoredCredentials: [SavedCredential] = []
@@ -42,7 +44,7 @@ struct ConfigurationBackup: Codable, Identifiable {
         return self
     }
     static func read(_ url: URL) throws -> Self {
-        try BackupArchive.decode(BackupArchive.load(url))
+        try BackupArchive.decode(ProtectedStorage.load(url))
     }
 }
 
@@ -116,10 +118,20 @@ struct PortableSession: Codable, Identifiable {
     }
 }
 
+struct RestoreOptions {
+    var restorePasswords = false
+    var replacePasswords = false
+    var linkExistingCredentials = false
+    var restoreButtonBar = false
+    var restoreKeys = false
+    var restoreBookmarks = false
+}
+
 struct ConfigurationImportPlan {
     var profiles: [SessionProfile] = []
     var notes: [UUID: String] = [:]
     var existingIDs = Set<UUID>()
+    var sessionMapping: [UUID: UUID] = [:]
 
     init(backup: ConfigurationBackup, existing: [SessionProfile], selected: Set<UUID>, keyBindings: [UUID: UUID], availableKeys: Set<UUID>) {
         func matchesJumpRoute(_ entry: PortableSession, _ profile: SessionProfile) -> Bool {
@@ -175,10 +187,21 @@ struct ConfigurationImportPlan {
                 }
             }
         }
+        sessionMapping = mapping
         profiles = backup.sessions.compactMap { entry in
             guard var p = candidates[entry.id] else { return nil }
             if let jump = p.jumpHostID { p.jumpHostID = mapping[jump] }
             return p
+        }
+    }
+}
+
+extension ConfigurationBackup {
+    func newKeys(in library: [SSHKeyRecord]) -> [BackupKey] {
+        let existing = Set(library.filter { $0.pendingDeletion != true }.map(\.fingerprint))
+        return restoredKeys.filter { key in
+            guard let fingerprint = key.fingerprint else { return true }
+            return !existing.contains(fingerprint)
         }
     }
 }

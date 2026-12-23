@@ -303,8 +303,7 @@ struct SendStringButtonBar: View {
                 }
             }
             Divider()
-            Button("New Set…") { editSet() }
-            Button("Manage Sets…") { managedSet = selectedSet; managingSets = true }
+            Button("Manage Button Sets…") { managedSet = selectedSet; managingSets = true }
         } label: {
             Label(title, systemImage: "square.stack").lineLimit(1)
         }
@@ -421,7 +420,7 @@ struct SendStringButtonBar: View {
                     }
                     Divider()
                     ManagerActionBar {
-                        Button { edit(nil, in: managedSet) } label: {
+                        Button { edit(nil) } label: {
                             Label("Add Button", systemImage: "plus")
                         }.help("Add Button")
                         Button {
@@ -575,22 +574,17 @@ struct SendStringButtonBar: View {
                             } else { Button(button.title) {}.disabled(true) }
                         }
                         .modifier(ButtonBarHelp(text: button.string.count > 240
-                            ? String(button.string.prefix(240)) + "…\nEdit button to view the full command."
+                            ? String(button.string.prefix(240)) + "…\nOpen Manage Button Sets to edit this command."
                             : button.string))
-                        .contextMenu { actions(button) }
                     }
                     if let error = store.loadError { Text("Button Bar unavailable").foregroundStyle(.red).help(error) }
                     if store.loadError == nil && !store.document.buttons.contains(where: { $0.setID == selectedSet }) {
-                        Text("No buttons in this set").foregroundStyle(.secondary)
-                        Button("Add Button…") { edit(nil) }
+                        Text("No buttons in this set. Add one in Manage Button Sets.").foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                 }
             }.scrollIndicators(.hidden)
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-            Button { edit(nil) } label: { Image(systemName: "plus") }
-                .disabled(store.loadError != nil)
-                .modifier(ButtonBarHelp(text: "New Send String Button"))
             Divider().frame(height: 18)
                 .padding(.horizontal, 2)
             setPicker
@@ -627,22 +621,15 @@ struct SendStringButtonBar: View {
             }
         }
         .background(ButtonSetsPanel(isPresented: $managingSets, content: AnyView(setManager)))
-        .contextMenu { Button("New Button…") { edit(nil) }.disabled(store.loadError != nil) }
     }
     private func editSet(_ id: UUID? = nil, name: String = "") {
         ButtonBarEditor.present(title: id == nil ? "New Button Set" : "Rename Button Set", name: name) { name, _ in
-            let saved = try store.saveSet(name: name, id: id)
-            if managingSets { managedSet = saved } else { selectedSet = saved }
+            managedSet = try store.saveSet(name: name, id: id)
         }
     }
 
     private func perform(_ action: () throws -> Void) {
         do { try action() } catch { model.errorMessage = error.localizedDescription }
-    }
-    @ViewBuilder private func actions(_ button: SendStringButton) -> some View {
-        Button("New Button…") { edit(nil, in: button.setID) }
-        Button("Edit…") { edit(button) }
-        buttonManagementActions(button)
     }
     @ViewBuilder private func buttonManagementActions(_ button: SendStringButton) -> some View {
         Button("Duplicate") { perform { try store.duplicate(button) } }
@@ -658,19 +645,14 @@ struct SendStringButtonBar: View {
         }
     }
     private func edit(_ button: SendStringButton?) {
-        edit(button, in: selectedSet)
-    }
-    private func edit(_ button: SendStringButton?, in set: UUID?) {
         var value = button ?? SendStringButton()
-        if button == nil { value.setID = set }
+        if button == nil { value.setID = managedSet }
         ButtonBarEditor.present(title: button == nil ? "New Button" : "Edit Button",
                                 name: value.title, button: value) { _, edited in
             guard let edited else { return }
             try store.save(edited)
-            if managingSets {
-                managedButtonID = edited.id
-                managerFocus = .button(edited.id)
-            }
+            managedButtonID = edited.id
+            managerFocus = .button(edited.id)
         }
     }
 }

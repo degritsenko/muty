@@ -17,11 +17,11 @@ enum BackupRestoreTests {
         let incoming = SavedCredential(id: original.id, title: "Prod", username: "tester", password: "backup-fixture")
         var backup = try BackupArchive.decode(BackupArchive.encode(
             FullBackup(configuration: ConfigurationBackup(sessions: [], folders: []),
-                       passwords: [], credentials: [incoming]), masterPassword: nil))
+                       passwords: [], credentials: [incoming]), masterPassword: "fixture"), masterPassword: "fixture")
         for replace in [false, true] {
             do {
                 _ = try model.prepareRestore(backup, selected: [], keyBindings: [:],
-                                             restorePasswords: true, replacePasswords: replace)
+                                             options: .init(restorePasswords: true, replacePasswords: replace))
                 preconditionFailure("Conflicting UUID and credential name were accepted")
             } catch {
                 assert(error.localizedDescription.contains("Shared credential conflict"))
@@ -32,7 +32,7 @@ enum BackupRestoreTests {
         }
         backup.restoredCredentials[0].title = "Recovered"
         let plan = try model.prepareRestore(backup, selected: [], keyBindings: [:],
-                                            restorePasswords: true, replacePasswords: true)
+                                            options: .init(restorePasswords: true, replacePasswords: true))
         try model.applyRestore(plan)
         let restored = try model.vault.credential(original.id)
         let untouched = try model.vault.credential(other.id)
@@ -86,8 +86,8 @@ enum BackupRestoreTests {
         let backup = try BackupArchive.decode(BackupArchive.encode(
             FullBackup(configuration: configuration, passwords: [
                 BackupPassword(sessionID: ssh.id, password: "excluded-fixture")
-            ]), masterPassword: nil))
-        let plan = try model.prepareRestore(backup, selected: [files.id], keyBindings: [:], restorePasswords: true)
+            ]), masterPassword: "fixture"), masterPassword: "fixture")
+        let plan = try model.prepareRestore(backup, selected: [files.id], keyBindings: [:], options: .init(restorePasswords: true))
         try model.applyRestore(plan)
         let vaultBytes = try Data(contentsOf: vaultFile)
         assert(model.profiles.map(\.id) == [files.id])
@@ -114,8 +114,8 @@ enum BackupRestoreTests {
         let backup = try BackupArchive.decode(BackupArchive.encode(
             FullBackup(configuration: configuration, passwords: [
                 BackupPassword(sessionID: profile.id, password: "unchanged-fixture")
-            ]), masterPassword: nil))
-        let plan = try model.prepareRestore(backup, selected: [profile.id], keyBindings: [:], restorePasswords: true)
+            ]), masterPassword: "fixture"), masterPassword: "fixture")
+        let plan = try model.prepareRestore(backup, selected: [profile.id], keyBindings: [:], options: .init(restorePasswords: true))
         try model.applyRestore(plan)
         let afterBytes = try Data(contentsOf: model.vault.file)
         assert(beforeBytes == afterBytes, "Restoring unchanged secrets rewrote the vault")

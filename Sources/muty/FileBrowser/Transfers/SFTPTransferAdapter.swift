@@ -4,6 +4,8 @@ import Darwin
 @MainActor
 final class SFTPTransferAdapter: SFTPTransferExecuting {
   private let client: SFTPClient
+  // The queue resolves one conflict at a time. Never persist approval across retries.
+  private var replacement: (id: UUID, attributes: SFTPAttributes)?
   var mergesDirectories: Bool { !localOnly }
   private let localOnly: Bool
   private let validateDestination: ((String, Bool) throws -> Void)?
@@ -92,10 +94,18 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
         return jobs
       case .download(let files, let target):
         let target = localOnly ? try client.canonical(target) : target
+        let volume = try URL(fileURLWithPath: target, isDirectory: true)
+          .resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        let caseSensitive = volume.volumeSupportsCaseSensitiveNames == true
+        var destinations = Set<String>()
         var jobs: [SFTPTransfer] = []
         func visit(_ inputSource: String, _ destination: String, _ depth: Int) throws {
           guard depth < 64, jobs.count < 100000, let a = try client.attributes(inputSource)
           else { throw MutyError("Unsupported file or excessive nesting: " + inputSource) }
+          let key = caseSensitive ? destination : destination.folding(options: .caseInsensitive, locale: nil)
+          guard destinations.insert(key).inserted else {
+            throw MutyError("Multiple items map to the same local path: " + destination + ". Download them separately with different names.")
+          }
           if !localOnly, a.isSymlink {
             jobs.append(.init(kind: .download, source: inputSource, destination: destination, symbolicLink: true))
             return
@@ -148,14 +158,16 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
     }
   }
   func canReplace(_ transfer: SFTPTransfer) async throws -> Bool {
+    replacement = nil
     if transfer.symbolicLink == true { return false }
-    if !localOnly {
-      if transfer.isDirectory { return true }
-      if transfer.isUpload { return try await client.perform { try $0.attributes(transfer.destination)?.isRegular == true } }
-      return try SFTPClient.localAttributes(transfer.destination)?.isRegular == true
+    if transfer.isDirectory { return !localOnly }
+    let remote = transfer.isUpload && !localOnly
+    let snapshot = try await client.perform { client in
+      try remote ? client.attributes(transfer.destination) : SFTPClient.localAttributes(transfer.destination)
     }
-    guard !transfer.isDirectory else { return false }
-    return try await client.perform { try $0.attributes(transfer.destination)?.isRegular == true }
+    guard let snapshot, snapshot.isRegular, snapshot.size != nil, snapshot.modified != nil else { return false }
+    replacement = (transfer.id, snapshot)
+    return true
   }
   func availableDestination(for transfer: SFTPTransfer) async throws -> String {
     try await client.perform { client in
@@ -184,9 +196,8 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
     let remoteTarget = !localOnly && transfer.isUpload
     let checkReplacement = localOnly || (replace && !transfer.isDirectory)
     if checkReplacement { try validateDestination?(target, remoteTarget) }
-    let beforeCommit = {
-      if replace { try DispatchQueue.main.sync { try validateDestination?(target, remoteTarget) } }
-    }
+    let expected = replacement?.id == transfer.id ? replacement?.attributes : nil
+    replacement = nil
     let localOnly = localOnly
     let sink = SFTPProgressSink(publish: progress)
     let report: (String, UInt64, UInt64?) -> Void = { sink.update(name: $0, bytes: $1, total: $2) }
@@ -194,6 +205,15 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
       let target = localOnly ? try BrowserFile.join(client.canonical((target as NSString).deletingLastPathComponent), (target as NSString).lastPathComponent) : target
       if localOnly, try client.attributes(transfer.source)?.isSymlink == false {
         try Self.validateLocalCopy(transfer.source, to: target, directory: transfer.isDirectory)
+      }
+      let beforeCommit = {
+        guard replace else { return }
+        try DispatchQueue.main.sync { try validateDestination?(target, remoteTarget) }
+        let current = try remoteTarget ? client.attributes(target) : SFTPClient.localAttributes(target)
+        guard let expected, current == expected else {
+          throw MutyError("Destination changed during transfer. Replacement cancelled: " + target)
+        }
+        try client.checkCancellation()
       }
       let upload = transfer.isUpload
       if upload {

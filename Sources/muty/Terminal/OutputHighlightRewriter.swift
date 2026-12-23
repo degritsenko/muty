@@ -4,10 +4,8 @@ import SwiftTerm
 
 /// Compiled highlight rules.
 ///
-/// Literal rules are matched with a byte-level search over an ASCII-lowercased copy of each
-/// text run (`memmem`), so a run is scanned once per keyword without unicode collation
-/// overhead. Rules containing non-ASCII text, and all regular-expression rules, use
-/// `String`/`NSRegularExpression` matching.
+/// ASCII literals are indexed by their first lowercase byte to avoid scanning the whole
+/// text run once per keyword. Unicode literals and custom regexes use Foundation.
 struct OutputHighlightRuleSet {
     struct LiteralRule {
         let pattern: String
@@ -20,6 +18,7 @@ struct OutputHighlightRuleSet {
     }
 
     struct RegexRule {
+        let isIPv4: Bool
         let expression: NSRegularExpression
         let color: String
         let order: Int
@@ -30,19 +29,27 @@ struct OutputHighlightRuleSet {
     /// turning a 128 KB read into quadratic work on the main thread.
     static let maxCandidatesPerRun = 4096
 
-    let literalRules: [LiteralRule]
+    private let asciiRules: [LiteralRule]
+    private let asciiByFirstByte: [[Int]]
+    private let unicodeRules: [LiteralRule]
+    private var ipv6Rule: (color: String, order: Int)?
+    var literalRules: [LiteralRule] { asciiRules + unicodeRules }
     let regexRules: [RegexRule]
 
-    var isEmpty: Bool { literalRules.isEmpty && regexRules.isEmpty }
+    var isEmpty: Bool { asciiRules.isEmpty && unicodeRules.isEmpty && regexRules.isEmpty && ipv6Rule == nil }
 
     init(rules: [OutputHighlightRule]) {
         var literals: [LiteralRule] = []
         var expressions: [RegexRule] = []
         for (order, rule) in rules.enumerated() {
-            guard rule.enabled, !rule.pattern.isEmpty else { continue }
+            guard rule.enabled, rule.isIPv6 || !rule.pattern.isEmpty else { continue }
+            if rule.isIPv6 {
+                ipv6Rule = (rule.color, order)
+                continue
+            }
             if rule.isRegex == true {
                 guard let expression = try? NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]) else { continue }
-                expressions.append(RegexRule(expression: expression, color: rule.color, order: order))
+                expressions.append(RegexRule(isIPv4: rule.pattern == OutputHighlightRule.ipv4Pattern, expression: expression, color: rule.color, order: order))
                 continue
             }
             let wholeWord = rule.wholeWord == true
@@ -56,7 +63,13 @@ struct OutputHighlightRuleSet {
                 requiresTrailingBoundary: wholeWord && Self.endsWithWordCharacter(rule.pattern)
             ))
         }
-        literalRules = literals
+        asciiRules = literals.filter { $0.patternBytes != nil }
+        var buckets = [[Int]](repeating: [], count: 128)
+        for (index, rule) in asciiRules.enumerated() {
+            if let first = rule.patternBytes?.first { buckets[Int(first)].append(index) }
+        }
+        asciiByFirstByte = buckets
+        unicodeRules = literals.filter { $0.patternBytes == nil }
         regexRules = expressions
     }
 
@@ -124,28 +137,26 @@ extension OutputHighlightRuleSet {
         guard !bytes.isEmpty, !isEmpty else { return [] }
         var candidates: [(range: Range<Int>, color: String, order: Int)] = []
 
-        let asciiRules = literalRules.filter { $0.patternBytes != nil }
         if !asciiRules.isEmpty {
-            let lowered = bytes.map(Self.asciiLowercase)
-            for rule in asciiRules {
-                guard candidates.count < Self.maxCandidatesPerRun else { break }
-                guard let needle = rule.patternBytes, needle.count <= lowered.count else { continue }
-                var offset = 0
-                while offset + needle.count <= lowered.count,
-                      let start = Self.search(lowered, needle, from: offset) {
-                    let end = start + needle.count
-                    if Self.boundariesOK(rule, start: start, end: end, bytes: bytes,
-                                         leadingBoundary: leadingBoundary,
-                                         trailingBoundary: trailingBoundary) {
-                        candidates.append((start..<end, rule.color, rule.order))
-                        if candidates.count >= Self.maxCandidatesPerRun { break }
+            positions: for start in bytes.indices {
+                let first = bytes[start]
+                guard first < 128 else { continue }
+                rules: for index in asciiByFirstByte[Int(Self.asciiLowercase(first))] {
+                    let rule = asciiRules[index]
+                    guard let needle = rule.patternBytes, needle.count <= bytes.count - start else { continue }
+                    for offset in 1..<needle.count where Self.asciiLowercase(bytes[start + offset]) != needle[offset] {
+                        continue rules
                     }
-                    offset = start + 1
+                    let end = start + needle.count
+                    guard Self.boundariesOK(rule, start: start, end: end, bytes: bytes,
+                                           leadingBoundary: leadingBoundary,
+                                           trailingBoundary: trailingBoundary) else { continue }
+                    candidates.append((start..<end, rule.color, rule.order))
+                    if candidates.count >= Self.maxCandidatesPerRun { break positions }
                 }
             }
         }
 
-        let unicodeRules = literalRules.filter { $0.patternBytes == nil }
         for rule in unicodeRules {
             guard candidates.count < Self.maxCandidatesPerRun else { break }
             var searchStart = text.startIndex
@@ -168,10 +179,24 @@ extension OutputHighlightRuleSet {
         }
 
         let asciiOnly = bytes.allSatisfy { $0 < 0x80 }
-        let regexDeadline = ProcessInfo.processInfo.systemUptime + 0.002
+        if let rule = ipv6Rule, candidates.count < Self.maxCandidatesPerRun {
+            Self.scanIPv6(bytes) { range in
+                candidates.append((range, rule.color, rule.order))
+                return candidates.count < Self.maxCandidatesPerRun
+            }
+        }
+        var regexDeadline: TimeInterval = 0
         for rule in regexRules {
-            guard candidates.count < Self.maxCandidatesPerRun,
-                  ProcessInfo.processInfo.systemUptime < regexDeadline else { break }
+            guard candidates.count < Self.maxCandidatesPerRun else { break }
+            if rule.isIPv4 && asciiOnly {
+                Self.scanIPv4(bytes) { range in
+                    candidates.append((range, rule.color, rule.order))
+                    return candidates.count < Self.maxCandidatesPerRun
+                }
+                continue
+            }
+            if regexDeadline == 0 { regexDeadline = ProcessInfo.processInfo.systemUptime + 0.002 }
+            guard ProcessInfo.processInfo.systemUptime < regexDeadline else { break }
             let candidateStart = candidates.count
             var timedOut = false
             var cursor = text.startIndex
@@ -224,16 +249,68 @@ extension OutputHighlightRuleSet {
         return accepted.map { FoundMatch(range: $0.range, color: $0.color) }
     }
 
-    private static func search(_ haystack: [UInt8], _ needle: [UInt8], from offset: Int) -> Int? {
-        guard !needle.isEmpty, offset <= haystack.count - needle.count else { return nil }
-        return haystack.withUnsafeBytes { haystackBuffer -> Int? in
-            needle.withUnsafeBytes { needleBuffer -> Int? in
-                guard let haystackBase = haystackBuffer.baseAddress,
-                      let needleBase = needleBuffer.baseAddress else { return nil }
-                guard let found = memmem(haystackBase.advanced(by: offset), haystackBuffer.count - offset,
-                                         needleBase, needle.count) else { return nil }
-                return UnsafeRawPointer(found) - UnsafeRawPointer(haystackBase)
+    // The built-in IPv4 regex has Unicode word boundaries. Use this equivalent
+    // byte scan only on ASCII runs, leaving ICU in charge of Unicode boundaries.
+    private static func scanIPv4(_ bytes: [UInt8], emit: (Range<Int>) -> Bool) {
+        func digit(_ b: UInt8) -> Bool { b >= 48 && b <= 57 }
+        var i = 0
+        while i < bytes.count {
+            guard digit(bytes[i]), i == 0 || (bytes[i - 1] != 46 && !isWordByte(bytes[i - 1])) else {
+                i += 1
+                continue
             }
+            let start = i
+            for part in 0..<4 {
+                let first = i
+                var value = 0
+                while i < bytes.count && digit(bytes[i]) && i - first < 3 {
+                    value = value * 10 + Int(bytes[i] - 48)
+                    i += 1
+                }
+                guard i > first, value <= 255, i == first + 1 || bytes[first] != 48 else { break }
+                if part == 3 {
+                    if i < bytes.count && isWordByte(bytes[i]) { break }
+                    if i + 1 < bytes.count && bytes[i] == 46 && digit(bytes[i + 1]) { break }
+                    if !emit(start..<i) { return }
+                } else {
+                    guard i < bytes.count, bytes[i] == 46 else { break }
+                    i += 1
+                }
+            }
+        }
+    }
+
+    private static func scanIPv6(_ bytes: [UInt8], emit: (Range<Int>) -> Bool) {
+        func hex(_ b: UInt8) -> Bool { (48...57).contains(b) || (97...102).contains(asciiLowercase(b)) }
+        var i = 0
+        while i < bytes.count {
+            guard bytes[i] == 58 else { i += 1; continue }
+            let separator = i
+            var start = i
+            while start > 0 && hex(bytes[start - 1]) { start -= 1 }
+            // In "src:2001:db8::1" the trailing c belongs to the field name.
+            if isWordCharacter(before: start, in: bytes) {
+                start = separator + 1
+            }
+            var colons = 0
+            var compressed = false
+            while i < bytes.count {
+                if bytes[i] == 58 {
+                    colons += 1
+                    if i > start && bytes[i - 1] == 58 { compressed = true }
+                } else if bytes[i] != 46 && !hex(bytes[i]) { break }
+                i += 1
+            }
+            // Skip timestamps and MAC addresses before allocating a C string.
+            guard compressed || (6...7).contains(colons),
+                  i - start <= INET6_ADDRSTRLEN,
+                  !isWordCharacter(before: start, in: bytes),
+                  !isWordCharacter(after: i, in: bytes) else { continue }
+            let end = bytes[i - 1] == 46 ? i - 1 : i
+            var address = in6_addr()
+            guard start < end else { continue }
+            let token = String(decoding: bytes[start..<end], as: UTF8.self)
+            if inet_pton(AF_INET6, token, &address) == 1 && !emit(start..<end) { return }
         }
     }
 
@@ -281,16 +358,15 @@ enum OutputHighlightSegment {
     case raw([UInt8])
     /// Plain text bytes that should be drawn in `color` while keeping the current background
     /// and character style. The applier wraps these bytes in foreground-only SGR sequences.
-    case highlighted([UInt8], color: String)
+    case highlighted([UInt8], color: String, restore: Attribute.Color)
 }
 
 /// Rewrites a terminal output stream so that keyword matches are drawn in a different
 /// foreground colour, without changing the background, the character attributes, the bytes
 /// kept for copy and the original output sent to the session log parser.
 ///
-/// SwiftTerm 1.20 has no public per-cell text-colour hook (`draw` is not `open` and
-/// `Attribute` has no public initializer), so MobaXterm-style foreground highlighting is
-/// implemented on the bytes before the terminal parses them rather than in the renderer.
+/// SwiftTerm 1.99 does not expose the active SGR foreground on TerminalView.
+/// Track it on the parser queue, even when matching is disabled.
 ///
 /// Known tradeoffs of the byte-stream approach, kept conservative on purpose:
 /// - a keyword ending exactly at a read boundary is not highlighted with whole-word matching
@@ -316,6 +392,15 @@ struct OutputHighlightTransformer {
 
     private(set) var containsVisibleText = false
     private var state: ParserState = .ground
+    private var foreground: Attribute.Color = .defaultColor
+    private var savedNormal: Attribute.Color = .defaultColor
+    private var savedAlternate: Attribute.Color = .defaultColor
+    private var alternate = false
+    private var savedForeground: Attribute.Color {
+        get { alternate ? savedAlternate : savedNormal }
+        set { if alternate { savedAlternate = newValue } else { savedNormal = newValue } }
+    }
+    private var csi: [UInt8] = []
     private var text: [UInt8] = []
     private var lastRenderedWasWord = false
     private var outputSegments: [OutputHighlightSegment] = []
@@ -358,6 +443,7 @@ struct OutputHighlightTransformer {
                 }
             } else {
                 rawBytes.append(byte)
+                trackForeground(byte)
                 Self.advanceSequence(&state, byte)
             }
             index += 1
@@ -396,7 +482,7 @@ struct OutputHighlightTransformer {
             if cursor < match.range.lowerBound {
                 outputSegments.append(.raw(Array(bytes[cursor..<match.range.lowerBound])))
             }
-            outputSegments.append(.highlighted(Array(bytes[match.range]), color: match.color))
+            outputSegments.append(.highlighted(Array(bytes[match.range]), color: match.color, restore: foreground))
             cursor = match.range.upperBound
         }
         if cursor < bytes.count {
@@ -408,6 +494,98 @@ struct OutputHighlightTransformer {
         guard !rawBytes.isEmpty else { return }
         outputSegments.append(.raw(rawBytes))
         rawBytes.removeAll(keepingCapacity: true)
+    }
+
+    private mutating func trackForeground(_ byte: UInt8) {
+        if state == .escape {
+            switch byte {
+            case 0x5B: csi.removeAll(keepingCapacity: true)
+            case 0x37: savedForeground = foreground
+            case 0x38: foreground = savedForeground
+            case 0x63: // RIS
+                alternate = false
+                foreground = .defaultColor
+                savedNormal = .defaultColor
+                savedAlternate = .defaultColor
+            default: break
+            }
+            return
+        }
+        guard state == .csi else { return }
+        // Bound storage even if a peer never sends the final byte.
+        if (0x20...0x3F).contains(byte) {
+            if csi.count < 512 { csi.append(byte) }
+            return
+        }
+        guard csi.count < 512 else { return }
+        switch byte {
+        case 0x6D: applySGR()
+        case 0x73 where csi.isEmpty: savedForeground = foreground
+        case 0x75 where csi.isEmpty: foreground = savedForeground
+        case 0x70 where csi == [0x21]: // DECSTR
+            foreground = .defaultColor
+            savedForeground = .defaultColor
+        case 0x68, 0x6C:
+            guard csi.first == 0x3F else { return }
+            let enabled = byte == 0x68
+            for mode in csi.dropFirst().split(separator: 0x3B) {
+                switch Int(String(decoding: mode, as: UTF8.self)) {
+                case 1048:
+                    if enabled { savedForeground = foreground } else { foreground = savedForeground }
+                case 1049:
+                    if enabled { savedForeground = foreground }
+                    alternate = enabled
+                    if !enabled { foreground = savedNormal }
+                case 47, 1047: alternate = enabled
+                default: break
+                }
+            }
+        default: break
+        }
+    }
+
+    private mutating func applySGR() {
+        if csi.isEmpty { foreground = .defaultColor; return }
+        guard csi.allSatisfy({ (0x30...0x3B).contains($0) }) else { return }
+        let fields = csi.split(separator: 0x3B, omittingEmptySubsequences: false)
+        func number(_ bytes: ArraySlice<UInt8>) -> Int {
+            bytes.reduce(0) { min(65535, $0 * 10 + Int($1) - 48) }
+        }
+        var index = 0
+        while index < fields.count {
+            let field = fields[index]
+            index += 1
+            let code = number(field.prefix { $0 != 0x3A })
+            switch code {
+            case 0, 39: foreground = .defaultColor
+            case 30...37: foreground = .ansi256(code: UInt8(code - 30))
+            case 90...97: foreground = .ansi256(code: UInt8(code - 90 + 8))
+            case 38, 48, 58:
+                // Consume background and underline parameters too: RGB components
+                // such as 0 or 31 are not standalone foreground commands.
+                let parts: [Int]
+                if field.contains(0x3A) {
+                    parts = field.split(separator: 0x3A, omittingEmptySubsequences: false).dropFirst().map(number)
+                } else {
+                    guard index < fields.count else { return }
+                    let kind = number(fields[index])
+                    let count = kind == 2 ? 4 : (kind == 5 ? 2 : 1)
+                    guard index + count <= fields.count else { return }
+                    parts = fields[index..<(index + count)].map(number)
+                    index += count
+                }
+                guard code == 38 else { continue }
+                if parts.first == 5, parts.count >= 2 {
+                    foreground = .ansi256(code: UInt8(clamping: parts[1]))
+                } else if parts.first == 2, parts.count >= 4 {
+                    let start = parts.count >= 5 ? 2 : 1 // Optional colour-space ID.
+                    foreground = .trueColor(red: UInt8(clamping: parts[start]),
+                                            green: UInt8(clamping: parts[start + 1]),
+                                            blue: UInt8(clamping: parts[start + 2]))
+                }
+            default: break
+            }
+        }
     }
 
     static func advanceSequence(_ state: inout ParserState, _ byte: UInt8) {
@@ -534,39 +712,35 @@ final class TerminalOutputPipeline: @unchecked Sendable {
     private var transformer = OutputHighlightTransformer()
     private let lock = NSLock()
     private struct Batch {
-        let size: Int
+        let bytes: ArraySlice<UInt8>
+        let sourceCount: Int
         let unreadGeneration: UInt64?
-        let segments: [OutputHighlightSegment]
         let driver: LibSSHDriver?
     }
     private var completed: [Batch] = []
     @MainActor var readGeneration: UInt64 = 0
     @MainActor private var pendingBytes = 0
     @MainActor private var pendingChunks = 0
-    @MainActor var deliver: ((Bool, [OutputHighlightSegment]) -> Void)?
+    @MainActor var deliver: ((Bool, ArraySlice<UInt8>) -> Void)?
 
-    @MainActor func submit(_ bytes: ArraySlice<UInt8>, rules: OutputHighlightRuleSet?,
-                           trackUnread: Bool, driver: LibSSHDriver?) {
+    @MainActor func submit(_ bytes: ArraySlice<UInt8>, rules: OutputHighlightRuleSet?, trackUnread: Bool, driver: LibSSHDriver?) {
         let generation = trackUnread ? readGeneration : nil
-        // SwiftTerm owns the local PTY read loop. Under load keep parsing escapes
-        // and forwarding every byte, but skip costly matching until it catches up.
         let overloaded = driver == nil && (pendingBytes >= 512 * 1024 || pendingChunks >= 128)
         pendingBytes += bytes.count
         pendingChunks += 1
         queue.async { [weak self] in
             guard let self else { return }
-            let segments: [OutputHighlightSegment]
+            let display: ArraySlice<UInt8>
             if let rules, !overloaded {
-                segments = transformer.process(bytes, ruleSet: rules)
+                display = OutputHighlightApplier.render(transformer.process(bytes, ruleSet: rules))[...]
             } else {
-                // Preserve escape state across highlight toggles.
                 transformer.consume(bytes)
-                segments = [.raw(Array(bytes))]
+                display = bytes
             }
             let schedule = lock.withLock {
-                self.completed.append(Batch(size: bytes.count,
+                self.completed.append(Batch(bytes: display, sourceCount: bytes.count,
                                             unreadGeneration: self.transformer.containsVisibleText ? generation : nil,
-                                            segments: segments, driver: driver))
+                                            driver: driver))
                 return self.completed.count == 1
             }
             if schedule { DispatchQueue.main.async { [weak self] in self?.drain() } }
@@ -585,43 +759,28 @@ final class TerminalOutputPipeline: @unchecked Sendable {
             return completed
         }
         for batch in batches {
-            pendingBytes -= batch.size
+            pendingBytes -= batch.sourceCount
             pendingChunks -= 1
-            deliver?(batch.unreadGeneration == readGeneration, batch.segments)
-            batch.driver?.consumedOutput(batch.size)
+            deliver?(batch.unreadGeneration == readGeneration, batch.bytes)
+            batch.driver?.consumedOutput(batch.sourceCount)
         }
     }
 }
 
 enum OutputHighlightApplier {
-    static func feed(_ segments: [OutputHighlightSegment],
-                     currentForeground: () -> Attribute.Color,
-                     feed: ([UInt8]) -> Void) {
+    static func render(_ segments: [OutputHighlightSegment]) -> [UInt8] {
+        if segments.count == 1, case .raw(let bytes) = segments[0] { return bytes }
         var buffer: [UInt8] = []
-        var restore: [UInt8]?
         for segment in segments {
             switch segment {
             case .raw(let bytes):
-                // The first run may complete an escape from the preceding chunk.
-                // Let SwiftTerm apply colour changes before sampling its foreground.
-                if restore == nil || bytes.contains(0x1B) || bytes.contains(0x9B) {
-                    if !buffer.isEmpty {
-                        feed(buffer)
-                        buffer.removeAll(keepingCapacity: true)
-                    }
-                    feed(bytes)
-                    restore = nil
-                } else {
-                    buffer.append(contentsOf: bytes)
-                }
-            case .highlighted(let bytes, let color):
-                let suffix = restore ?? Array(OutputHighlightColorStyle.restoring(currentForeground()).utf8)
-                restore = suffix
+                buffer.append(contentsOf: bytes)
+            case .highlighted(let bytes, let color, let restore):
                 buffer.append(contentsOf: OutputHighlightColorStyle.sgr(for: color).utf8)
                 buffer.append(contentsOf: bytes)
-                buffer.append(contentsOf: suffix)
+                buffer.append(contentsOf: OutputHighlightColorStyle.restoring(restore).utf8)
             }
         }
-        if !buffer.isEmpty { feed(buffer) }
+        return buffer
     }
 }

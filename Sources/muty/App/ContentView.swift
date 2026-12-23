@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import struct SwiftTerm.SearchOptions
 
 struct ContentView: View {
     @Bindable var model: AppModel
@@ -717,7 +718,9 @@ private struct SessionPane: View {
 
     @ViewState private var searchVisible = false
     @ViewState private var terminalQuery = ""
-    @ViewState private var matchFound = true
+    @ViewState private var searchOptions = SearchOptions()
+    @ViewState private var searchStatus = ""
+    @ViewState private var pendingSearch: Task<Void, Never>?
     @ViewState private var searchRequest = UUID()
 
     private func openSearch() {
@@ -726,16 +729,76 @@ private struct SessionPane: View {
         searchRequest = UUID()
     }
 
+    private func resetSearch() {
+        pendingSearch?.cancel()
+        pendingSearch = nil
+        searchStatus = ""
+        connection.terminal.searchView.clearSearch()
+        connection.terminal.searchView.setSearchSelectionHighlight(false)
+    }
+
     private func closeSearch() {
+        resetSearch()
         searchVisible = false
-        connection.terminal.setSearchSelectionHighlight(false)
         connection.terminal.window?.makeFirstResponder(connection.terminal)
     }
 
+    private func scheduleSearch() {
+        resetSearch()
+        guard searchVisible, !terminalQuery.isEmpty else { return }
+        pendingSearch = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            findInTerminal(backward: false)
+        }
+    }
+
     private func findInTerminal(backward: Bool) {
-        guard !terminalQuery.isEmpty else { return }
-        connection.terminal.setSearchSelectionHighlight(true)
-        matchFound = backward ? connection.terminal.findPrevious(terminalQuery) : connection.terminal.findNext(terminalQuery)
+        pendingSearch?.cancel()
+        pendingSearch = nil
+        guard !terminalQuery.isEmpty else { resetSearch(); return }
+        let terminal = connection.terminal.searchView
+        if searchOptions.regex, (try? NSRegularExpression(pattern: terminalQuery)) == nil {
+            terminal.clearSearch()
+            searchStatus = "Invalid regex"
+            return
+        }
+        terminal.setSearchSelectionHighlight(true)
+        let found = backward ? terminal.findPrevious(terminalQuery, options: searchOptions)
+                             : terminal.findNext(terminalQuery, options: searchOptions)
+        guard found else { searchStatus = "No match"; return }
+        // Count one extra result to distinguish exactly 1,000 from a capped count.
+        let count = terminal.searchMatchSummary(terminalQuery, options: searchOptions, limit: 1001)
+        let total = count.total > 1000 ? "1000+" : String(count.total)
+        searchStatus = count.index > 0 && count.index <= 1000 ? "\(count.index)/\(total)" : total
+    }
+
+    private var terminalSearchBar: some View {
+        HStack(spacing: 4) {
+            TerminalSearchField(text: $terminalQuery, options: $searchOptions, request: searchRequest, cancel: closeSearch,
+                                focusOnAppear: true, submit: findInTerminal)
+                .frame(minWidth: 65, maxWidth: .infinity).frame(height: 24)
+            if !searchStatus.isEmpty {
+                Text(searchStatus).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+            }
+            Button { findInTerminal(backward: true) } label: { Image(systemName: "chevron.up") }
+                .accessibilityLabel("Previous match")
+                .help("Previous match (Shift-Return)")
+            Button { findInTerminal(backward: false) } label: { Image(systemName: "chevron.down") }
+                .accessibilityLabel("Next match")
+                .help("Next match (Return)")
+            Button(action: closeSearch) { Image(systemName: "xmark") }.accessibilityLabel("Close search")
+                .help("Close search (Esc)")
+        }
+        .controlSize(.small)
+        .padding(8)
+        .frame(maxWidth: 380)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.5)))
+        .padding(10)
+        .onAppear { if !terminalQuery.isEmpty { scheduleSearch() } }
+        .onDisappear { resetSearch() }
+        .onChange(of: terminalQuery) { _, _ in scheduleSearch() }
+        .onChange(of: searchOptions) { _, _ in scheduleSearch() }
     }
 
     private var paneVisible: Bool {
@@ -806,24 +869,9 @@ private struct SessionPane: View {
         }
         .overlay(alignment: .topTrailing) {
             if searchVisible && !connection.showingSFTP && !connection.profile.tunnelOnly {
-                HStack(spacing: 6) {
-                        TerminalSearchField(text: $terminalQuery, request: searchRequest, cancel: closeSearch, focusOnAppear: true) {
-                            findInTerminal(backward: false)
-                        }.frame(minWidth: 80, maxWidth: .infinity).frame(height: 24)
-                        Button { findInTerminal(backward: true) } label: { Image(systemName: "chevron.up") }.help("Previous match")
-                        Button { findInTerminal(backward: false) } label: { Image(systemName: "chevron.down") }.help("Next match")
-                        if !matchFound { Text("No match").font(.caption).foregroundStyle(.secondary) }
-                        Button(action: closeSearch) { Image(systemName: "xmark") }.help("Close search (Esc)")
-                }
-                .controlSize(.small)
-                .padding(8)
-                .frame(maxWidth: 380)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator.opacity(0.5)))
-                .padding(10)
+                terminalSearchBar
             }
         }
-        .onChange(of: terminalQuery) { _, _ in matchFound = true }
         .onChange(of: model.terminalFindRequest) { _, _ in
             if selected && !connection.showingSFTP { openSearch() }
         }
@@ -841,7 +889,7 @@ private struct SessionPane: View {
             }
         }.sheetWithoutAnimation(isPresented: $tunnelsVisible) {
             if let tunnels = connection.activeTunnels { ActiveTunnelsView(manager: tunnels, model: model, connection: connection) }
-        }.onAppear {
+        }.onAppear { [model, connection] in
             applySettings()
             openSFTPIfNeeded()
             connection.terminal.onFindRequested = { [weak model, weak connection] in

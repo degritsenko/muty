@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct SFTPBookmark: Codable, Identifiable {
+struct SFTPBookmark: Codable, Identifiable, Equatable {
     var id = UUID()
     let name: String
     let localPath: String
@@ -58,6 +58,43 @@ final class SFTPBookmarks {
         }
         if !merged.isEmpty { result[filesDestination] = merged }
         return result
+    }
+
+    struct Restore {
+        let before: [String: [SFTPBookmark]]
+        let after: [String: [SFTPBookmark]]
+        let data: Data
+        let count: Int
+    }
+
+    func prepareMerge(_ incoming: [String: [SFTPBookmark]], mapping: [UUID: UUID]) throws -> Restore {
+        if let loadError { throw MutyError(loadError) }
+        var next = byDestination
+        var count = 0
+        for (scope, bookmarks) in Self.mergingFilesBookmarks(incoming) {
+            let destination: String
+            if scope == Self.filesDestination || scope.hasPrefix("quick-connect|") {
+                destination = scope
+            } else {
+                guard let split = scope.firstIndex(of: "|"), let id = UUID(uuidString: String(scope[..<split])),
+                      let mapped = mapping[id] else { continue }
+                destination = mapped.uuidString + scope[split...]
+            }
+            var ids = Set((next[destination] ?? []).map(\.id))
+            var names = Set((next[destination] ?? []).map { $0.name.lowercased() })
+            for item in bookmarks where !ids.contains(item.id) && !names.contains(item.name.lowercased()) {
+                ids.insert(item.id)
+                names.insert(item.name.lowercased())
+                next[destination, default: []].append(item)
+                count += 1
+            }
+        }
+        return Restore(before: byDestination, after: next, data: try JSONEncoder().encode(next), count: count)
+    }
+
+    func apply(_ restore: Restore) {
+        UserDefaults.standard.set(restore.data, forKey: key)
+        byDestination = restore.after
     }
 
     func save(_ bookmarks: [SFTPBookmark], for destination: String) throws {

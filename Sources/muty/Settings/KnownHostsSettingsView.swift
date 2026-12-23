@@ -69,7 +69,7 @@ final class KnownHostsStore {
         let data = Data(((text.isEmpty || text.hasSuffix("\n") ? "" : "\n") + additions.joined(separator: "\n") + "\n").utf8)
         guard current.count + data.count <= 16_000_000 else { throw MutyError("Host-key file exceeds 16 MB.") }
         if !current.isEmpty {
-            try BackupArchive.write(current, to: file.appendingPathExtension("muty-backup-" + UUID().uuidString))
+            try ProtectedStorage.write(current, to: file.appendingPathExtension("muty-backup-" + UUID().uuidString))
         }
         try handle.write(contentsOf: data)
         try handle.synchronize()
@@ -114,7 +114,7 @@ final class KnownHostsStore {
         guard let current = try handle.readToEnd(), current.count <= 16_000_000,
               current.starts(with: snapshot) else { throw MutyError("Host-key file changed. Refresh before deleting.") }
         let backup = file.appendingPathExtension("muty-backup-" + UUID().uuidString)
-        try BackupArchive.write(current, to: backup)
+        try ProtectedStorage.write(current, to: backup)
         var expected = snapshot
         var offset = 0
         for (index, line) in lines.enumerated() {
