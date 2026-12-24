@@ -364,6 +364,7 @@ struct ProfileEditor: View {
             HStack {
                 if let error {
                     Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
+                        .lineLimit(3).help(error)
                 } else {
                     Text(saveHint).font(.caption).foregroundStyle(.secondary)
                 }

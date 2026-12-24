@@ -37,6 +37,19 @@ struct SFTPTransfer: Codable, Identifiable {
   var canRetry: Bool { state == .failed || state == .cancelled || state == .interrupted }
   var isFinished: Bool { state != .waiting && state != .copying && state != .interrupted }
   var needsRecovery: Bool { !isFinished || state == .failed }
+
+  // Paths on the server may differ only in Unicode normalization.
+  struct Route: Hashable {
+    let source, destination: Data
+    let kind: Kind
+    let privilege: Privilege
+    let link: Bool
+  }
+  var route: Route? {
+    guard let privilege, countsProgress else { return nil }
+    return Route(source: Data(source.utf8), destination: Data(destination.utf8),
+                 kind: kind, privilege: privilege, link: symbolicLink == true)
+  }
 }
 
 enum SFTPTransferRequest {
@@ -52,6 +65,7 @@ struct SFTPConflictResolution {
 
 @MainActor
 protocol SFTPTransferExecuting: AnyObject {
+  var omittedMetadata: Bool { get }
   var mergesDirectories: Bool { get }
   func plan(_ request: SFTPTransferRequest) async throws -> [SFTPTransfer]
   func destinationExists(for transfer: SFTPTransfer) async throws -> Bool
@@ -65,6 +79,7 @@ protocol SFTPTransferExecuting: AnyObject {
 }
 
 extension SFTPTransferExecuting {
+  var omittedMetadata: Bool { false }
   var mergesDirectories: Bool { true }
   func canReplace(_ transfer: SFTPTransfer) async throws -> Bool { true }
 }
@@ -105,6 +120,7 @@ final class SFTPTransferQueue {
   }
 
   private func saveItems(_ updated: [SFTPTransfer] = [], removing removed: [UUID] = []) {
+    for id in removed { transferredBytes.removeValue(forKey: id) }
     guard let save, !updated.isEmpty || !removed.isEmpty else { return }
     pendingRemovals.formUnion(removed)
     do {
@@ -125,6 +141,7 @@ final class SFTPTransferQueue {
   private(set) var running = false
   private(set) var transferredBytes: [UUID: UInt64] = [:]
   private(set) var bytesPerSecond: Double?
+  private var metadataWarning = false
   private var speedSamples: [(time: TimeInterval, bytes: UInt64)] = []
 
   var fileCount: Int { items.filter { $0.countsProgress }.count }
@@ -205,6 +222,7 @@ final class SFTPTransferQueue {
     if let recoveryStore, persistenceError == nil, items.contains(where: \.needsRecovery) {
       recoveryStore.returnForRecovery(items)
       items.removeAll()
+      transferredBytes.removeAll()
       awaitingStart = false
       paused = false
     }
@@ -250,6 +268,7 @@ final class SFTPTransferQueue {
         (item.privilege == privilege || approved.contains(item.id))
     }
     for index in retrying {
+      transferredBytes.removeValue(forKey: items[index].id)
       items[index].state = .waiting
       items[index].error = nil
       items[index].privilege = privilege
@@ -281,8 +300,9 @@ final class SFTPTransferQueue {
   func showCompletion(owner: UUID, skipped: Int, cleanupSucceeded: Bool) {
     guard self.owner == owner, operation == nil else { return }
     let result = skipped == 0 ? "Completed" : "Completed with skipped items (\(skipped) skipped)"
-    let message = cleanupSucceeded ? result : result + " · Cleanup incomplete"
-    showCompletion(owner: owner, message: message, kind: cleanupSucceeded && skipped == 0 ? .success : .warning)
+    var message = cleanupSucceeded ? result : result + " · Cleanup incomplete"
+    if metadataWarning { message += " · Some optional SMB metadata was not preserved" }
+    showCompletion(owner: owner, message: message, kind: cleanupSucceeded && skipped == 0 && !metadataWarning ? .success : .warning)
   }
 
   func showCompletion(owner: UUID, message: String, kind: OperationNotice.Kind) {
@@ -313,9 +333,21 @@ final class SFTPTransferQueue {
     let token = UUID()
     operation = token
     isolatedTransfer = transferID
+    // Reconcile only failures that predate this run, never pending work or Keep Both copies.
+    let oldFailures = Set((items + (recoveryStore?.recovered ?? [])).filter { $0.state == .failed }.map(\.id))
+    var completed = Set<SFTPTransfer.Route>()
     cancelled = false
     defer {
       if operation == token {
+        if !completed.isEmpty {
+          let obsolete: (SFTPTransfer) -> Bool = { item in
+            oldFailures.contains(item.id) && item.state == .failed && item.route.map(completed.contains) == true
+          }
+          var removed = items.filter(obsolete).map(\.id)
+          items.removeAll(where: obsolete)
+          removed += recoveryStore?.discardFailures(matching: obsolete) ?? []
+          saveItems(removing: removed)
+        }
         operation = nil
         isolatedTransfer = nil
         running = false
@@ -331,6 +363,7 @@ final class SFTPTransferQueue {
         return item
       }
       try check(token)
+      metadataWarning = false
       let history = items.filter { $0.state == .done || $0.state == .cancelled || $0.state == .skipped }.map(\.id)
       let historyIDs = Set(history)
       items.removeAll { historyIDs.contains($0.id) }
@@ -403,7 +436,9 @@ final class SFTPTransferQueue {
         if let copied = transferredBytes[transfer.id], transfer.countsProgress {
           items[index].size = copied
         }
+        if executor.omittedMetadata { metadataWarning = true }
         items[index].state = .done
+        if !oldFailures.isEmpty, let route = items[index].route { completed.insert(route) }
       } catch {
         guard operation == token else { break }
         items[index].state =

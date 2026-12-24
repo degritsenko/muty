@@ -363,7 +363,7 @@ final class AppModel {
                 self.interruptedTabs.removeAll()
                 guard self.shutdownErrors == nil, UserDefaults.standard.bool(forKey: "autoReconnect") else { return }
                 for tab in self.tabs where pending.contains(tab.id) && !tab.running {
-                    self.reconnect(tab, automatic: true)
+                    self.reconnect(tab, mode: .automatic)
                 }
             }
         }
@@ -394,14 +394,7 @@ final class AppModel {
         var savedOrder = order ?? manualOrder
         if !savedOrder.isEmpty {
             // Remove deleted and relocated rows so a recreated folder starts fresh.
-            var members = [String: Set<String>]()
-            for path in Self.folderPaths(profiles, folders) {
-                let parent = path.split(separator: "/").dropLast().joined(separator: "/")
-                members[parent, default: []].insert(TreeItem.folder(path).id)
-            }
-            for profile in profiles {
-                members[normalizedFolder(profile.folder) ?? "", default: []].insert(TreeItem.session(profile).id)
-            }
+            let members = Self.treeGroups(profiles, folders).mapValues { Set($0.map(\.id)) }
             for (parent, keys) in savedOrder {
                 let valid = keys.filter { members[parent]?.contains($0) == true }
                 savedOrder[parent] = valid.isEmpty ? nil : valid
@@ -680,28 +673,11 @@ final class AppModel {
         _ = try backup.validated()
         var credentialResults: [String] = []
         var prepared = backup
-        // Independent categories may refer to matching local profiles, but must never create sessions.
-        let selected: Set<UUID>
-        if options.restoreSessions {
-            selected = requested
-        } else {
-            selected = ConfigurationImportPlan(backup: backup, existing: profiles, selected: Set(backup.sessions.map(\.id)),
-                                               keyBindings: [:], availableKeys: []).existingIDs
-        }
-        let selectedSessions = backup.sessions.filter { selected.contains($0.id) }
-        let referenced = Set(selectedSessions.compactMap(\.credentialID))
-        let restoreAll = options.restoreSessions && backup.sessions.allSatisfy { selected.contains($0.id) }
-        let includeUnlinked = restoreAll || !options.restoreSessions
-        let incomingCredentials = backup.restoredCredentials.filter { includeUnlinked || referenced.contains($0.id) }
-        let selectedKeyIDs = Set(selectedSessions.compactMap { entry in
-            entry.connectionType.usesSSH && entry.authentication.supportsKey ? keyBindings[entry.id] : nil
-        })
-        let additions = options.restoreKeys ? backup.newKeys(in: keyLibrary.keys).filter { key in
-            includeUnlinked || selectedKeyIDs.contains(key.id)
-        } : []
+        let scope = options.selection(in: backup, requested: requested, existing: profiles,
+                                      bindings: keyBindings, newKeys: backup.newKeys(in: keyLibrary.keys))
+        let selected = scope.ids
+        let additions = scope.keys
         var records = additions.map(\.record)
-        let hasSecrets = options.restorePasswords && (additions.contains { $0.passphrase != nil } || !incomingCredentials.isEmpty ||
-            selectedSessions.contains { backup.restoredPasswords[$0.id] != nil })
         var before: VaultDocument?
         var candidate: VaultDocument?
         var mapping: [UUID: UUID] = [:]
@@ -710,7 +686,7 @@ final class AppModel {
         var addedPasswords = 0
         var replacedPasswords = 0
         var keptPasswords = 0
-        if hasSecrets {
+        if scope.hasSecrets {
             try vault.ensureAvailable()
             before = try vault.snapshot(); candidate = before
             for index in additions.indices {
@@ -721,7 +697,7 @@ final class AppModel {
             }
             let existingCredentials = before!.credentials
             var matchedCredentialIDs = Set<UUID>()
-            for incoming in incomingCredentials {
+            for incoming in scope.credentials {
                 processedShared += 1
                 _ = try incoming.validated()
                 let idMatch = existingCredentials.first { $0.id == incoming.id }
@@ -769,7 +745,7 @@ final class AppModel {
         var credentialLinks: [String] = []
         var updated = profiles + plan.profiles
         var restored = 0
-        if hasSecrets {
+        if scope.hasSecrets {
             for entry in prepared.sessions where selected.contains(entry.id) {
                 if let linked = entry.credentialID {
                     if let match = updated.firstIndex(where: { $0.id == entry.id }) ?? updated.firstIndex(where: { $0.name == entry.name && $0.folder == SessionProfile.canonicalFolder(entry.folder) }) {
@@ -820,7 +796,7 @@ final class AppModel {
             }
         }
         let passwordSummary = "\(addedPasswords) missing passwords will be restored. \(replacedPasswords) existing passwords will be replaced. \(keptPasswords) existing passwords will be kept. Counts include session passwords and shared credentials."
-        let paths = restoreAll ? backup.folders.compactMap(SessionProfile.canonicalFolder) : []
+        let paths = scope.allSessions ? backup.folders.compactMap(SessionProfile.canonicalFolder) : []
         let folders = paths.isEmpty ? emptyFolders : Array(Set(emptyFolders + paths)).sorted()
         let knownFolders = Set(Self.folderPaths(plan.profiles, paths))
         let existingFolders = Set(self.folders)
@@ -836,10 +812,11 @@ final class AppModel {
         }
         let addedFolderCount = newFolders.count
         let incomingButtonBar = options.restoreButtonBar ? backup.buttonBar : nil
-        var summaryLines = [
-            "Sessions: \(plan.profiles.count) will be added; \(plan.existingIDs.count) existing sessions will be kept.",
-            "Folders: \(addedFolderCount) will be added."
-        ]
+        var summaryLines = [String]()
+        if options.restoreSessions {
+            summaryLines.append("Sessions: \(plan.profiles.count) will be added; \(plan.existingIDs.count) existing sessions will be kept.")
+            summaryLines.append("Folders: \(addedFolderCount) will be added.")
+        }
         let settings = options.restoreSettings ? backup.restoredSettings?.mapped(to: plan.sessionMapping) : nil
         let highlights = options.restoreHighlights ? backup.restoredHighlights : nil
         if let settings {
@@ -852,7 +829,7 @@ final class AppModel {
             try highlights.validate()
             summaryLines.append("Syntax Highlighting will be replaced with \(highlights.rules.count) rules.")
         }
-        let restoreLayout = restoreAll && profiles.isEmpty && existingFolders.isEmpty
+        let restoreLayout = scope.allSessions && profiles.isEmpty && existingFolders.isEmpty
         let restoredMode = restoreLayout ? backup.treeLayout?.manual : nil
         var restoredOrder = manualOrder
         if options.restoreSessions, let layout = backup.treeLayout, !plan.profiles.isEmpty || !newFolders.isEmpty {
@@ -872,12 +849,12 @@ final class AppModel {
         if !credentialLinks.isEmpty {
             summaryLines.insert("Allow these servers to use saved local credentials?\n" + credentialLinks.joined(separator: "\n"), at: 0)
         }
-        if hasSecrets {
+        if scope.hasSecrets {
             summaryLines.append("Passwords: \(addedPasswords) will be added; \(replacedPasswords) replaced; \(keptPasswords) kept.")
             summaryLines.append("Password counts include session passwords and shared credentials.")
         }
         if !changedSharedPasswords.isEmpty {
-            let selectedExistingIDs = Set(selectedSessions.compactMap { entry -> UUID? in
+            let selectedExistingIDs = Set(scope.sessions.compactMap { entry -> UUID? in
                 guard plan.existingIDs.contains(entry.id) else { return nil }
                 let folder = SessionProfile.canonicalFolder(entry.folder)
                 return (profiles.first { $0.id == entry.id } ??
@@ -906,12 +883,24 @@ final class AppModel {
         if missingButtonBarCount > 0 {
             summaryLines.append("Button Bar: \(missingButtonBarCount) sessions reference unavailable sets and will use their folder or default set.")
         }
-        var messages = plan.profiles.map { "Added session: " + $0.name }
-        messages += backup.sessions.filter { selected.contains($0.id) && plan.existingIDs.contains($0.id) }
-            .map { "Kept existing session: " + $0.name }
-        messages += credentialResults
-        messages.append("Restored \(restored) session passwords; existing passwords \(options.replacePasswords ? "may be replaced" : "kept").")
-        messages.append("Added \(addedFolderCount) folders.")
+        var messages = [String]()
+        var totals = [String]()
+        if options.restoreSessions {
+            totals.append("\(plan.profiles.count) sessions added")
+            messages += plan.profiles.map { "Added session: " + $0.name }
+            messages += backup.sessions.filter { selected.contains($0.id) && plan.existingIDs.contains($0.id) }
+                .map { "Kept existing session: " + $0.name }
+            messages.append("Added \(addedFolderCount) folders.")
+        }
+        if scope.hasSecrets {
+            messages += credentialResults
+            totals.append("\(restored) session passwords and \(processedShared) shared credentials processed")
+            messages.append("Existing passwords " + (options.replacePasswords ? "may be replaced." : "kept."))
+        }
+        if settings != nil { messages.append("Restored global settings.") }
+        if highlights != nil { messages.append("Restored Syntax Highlighting.") }
+        if let bookmarks { messages.append("Added \(bookmarks.count) bookmarks.") }
+        if !records.isEmpty { messages.append("Added \(records.count) SSH keys.") }
         let buttonBarChange = incomingButtonBar.map {
             ConfigurationRestorePlan.ButtonBarChange(before: SendStringButtonStore.shared.checkpoint(), after: $0,
                                                     localSet: backup.restoredSettings?.localButtonSet)
@@ -931,7 +920,7 @@ final class AppModel {
                                     folderIcons: restoredFolderIcons, manualOrder: restoredOrder),
             keys: keyLibrary.keys, externalBindings: externalBindings, additions: additions, records: records, bookmarks: bookmarks,
             vaultSource: before, vaultChange: vaultChange, buttonBarChange: buttonBarChange, messages: messages,
-            result: "Import complete: \(plan.profiles.count) sessions added, \(restored) session passwords and \(processedShared) shared credentials processed.",
+            result: totals.isEmpty ? "Import complete." : "Import complete: " + totals.joined(separator: ", ") + ".",
             passwordSummary: passwordSummary
         )
     }
@@ -1022,9 +1011,14 @@ final class AppModel {
             guard let jump = profiles.first(where: { $0.id == jumpID }), jump.connectionType == .ssh,
                   jump.jumpHostID == nil, jump.id != p.id else { throw MutyError("Select one existing SSH jump host without another jump host.") }
         }
-        if (p.jumpHostID != nil || p.connectionType != .ssh) && profiles.contains(where: { $0.jumpHostID == p.id }) {
-            throw MutyError("This session is used as a jump host; nested jump hosts are not supported.")
-        }
+        guard p.jumpHostID != nil || p.connectionType != .ssh else { return }
+        let dependents = profiles.filter { $0.jumpHostID == p.id }
+        guard !dependents.isEmpty else { return }
+        let names = dependents.map { ($0.folder.map { $0 + "/" } ?? "") + $0.name }.joined(separator: ", ")
+        let reason = p.connectionType == .ssh
+            ? "Cannot set a jump host."
+            : "Cannot change the protocol."
+        throw MutyError(reason + " This session is already a jump host for: " + names)
     }
 
     func save(_ value: SessionProfile, password: String, reuse: Bool, revokeActiveAuthentication: Bool = true) throws {
@@ -1115,31 +1109,34 @@ final class AppModel {
         }
     }
 
-    func treeItems(in parent: String?, manual: Bool) -> [TreeItem] {
-        let children = folders.filter {
-            $0.split(separator: "/").dropLast().joined(separator: "/") == (parent ?? "")
+    private static func treeGroups(_ profiles: [SessionProfile], _ folders: [String]) -> [String: [TreeItem]] {
+        var groups = [String: [TreeItem]]()
+        for path in folderPaths(profiles, folders) {
+            let parent = path.split(separator: "/").dropLast().joined(separator: "/")
+            groups[parent, default: []].append(.folder(path))
         }
-        let sessions = profiles(in: parent).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        let items = children.map(TreeItem.folder) + sessions.map(TreeItem.session)
-        guard manual, let keys = manualOrder[parent ?? ""] else { return items }
-        // Unranked entries follow the saved siblings in their normal name order.
-        var remaining = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-        let ordered = keys.compactMap { remaining.removeValue(forKey: $0) }
-        return ordered + items.filter { remaining[$0.id] != nil }
+        for profile in profiles.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+            groups[SessionProfile.canonicalFolder(profile.folder) ?? "", default: []].append(.session(profile))
+        }
+        return groups
+    }
+
+    func sessionTree(manual: Bool) -> [String: [TreeItem]] {
+        var groups = Self.treeGroups(profiles, emptyFolders)
+        if manual {
+            for (parent, keys) in manualOrder {
+                guard let items = groups[parent] else { continue }
+                var remaining = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+                let ordered = keys.compactMap { remaining.removeValue(forKey: $0) }
+                groups[parent] = ordered + items.filter { remaining[$0.id] != nil }
+            }
+        }
+        return groups
     }
 
     private func mergeTreeOrder(_ incoming: [String: [String]], source: ConfigurationBackup, mapping: [UUID: UUID],
                                 profiles: [SessionProfile], folders: [String], restoreAll: Bool) -> [String: [String]] {
-        // Match the tree's default order, including implicit parent folders.
-        var groups = [String: [String]]()
-        for path in Self.folderPaths(profiles, folders) {
-            let parent = path.split(separator: "/").dropLast().joined(separator: "/")
-            groups[parent, default: []].append(TreeItem.folder(path).id)
-        }
-        for profile in profiles.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
-            groups[normalizedFolder(profile.folder) ?? "", default: []].append(TreeItem.session(profile).id)
-        }
-
+        let groups = Self.treeGroups(profiles, folders).mapValues { $0.map(\.id) }
         let existing = Set(self.profiles.map { TreeItem.session($0).id } + self.folders.map { TreeItem.folder($0).id })
         let sessions = Dictionary(uniqueKeysWithValues: mapping.map {
             ("muty-session:" + $0.key.uuidString, "muty-session:" + $0.value.uuidString)
@@ -1171,15 +1168,20 @@ final class AppModel {
 
     func reorderTreeItem(_ source: String, relativeTo target: String, after: Bool, in parent: String?) {
         guard !readOnly, source != target else { return }
-        var keys = treeItems(in: parent, manual: true).map(\.id)
+        let manual = UserDefaults.standard.bool(forKey: Self.manualOrderKey)
+        let visible = sessionTree(manual: manual)[parent ?? "", default: []].map(\.id)
+        var keys = visible
         guard let from = keys.firstIndex(of: source) else { return }
         keys.remove(at: from)
         guard let index = keys.firstIndex(of: target) else { return }
         keys.insert(source, at: index + (after ? 1 : 0))
+        guard keys != visible else { return }
         var updated = manualOrder
         updated[parent ?? ""] = keys
-        do { try saveCatalog(profiles, folders: emptyFolders, order: updated) }
-        catch { errorMessage = error.localizedDescription }
+        do {
+            try saveCatalog(profiles, folders: emptyFolders, order: updated)
+            if !manual { UserDefaults.standard.set(true, forKey: Self.manualOrderKey) }
+        } catch { errorMessage = error.localizedDescription }
     }
 
     func copySessionItems(_ rows: Set<SessionRowID>, cut: Bool) {
@@ -1209,7 +1211,9 @@ final class AppModel {
                 try preparePasswordStorage()
             }
             let plan = try clipboard.plan(profiles: profiles, folders: folders, destination: destination)
-            guard !plan.added.isEmpty || plan.folders != folders || plan.profiles != profiles else { return nil }
+            guard !plan.added.isEmpty || plan.folders != folders || plan.profiles != profiles else {
+                return clipboard.cut ? "Already in this folder — choose another destination" : nil
+            }
             var written: [UUID] = []
             do {
                 for pair in plan.added where pair.copy.savePassword && pair.copy.credentialID == nil {
@@ -1699,7 +1703,9 @@ final class AppModel {
         return (target, jump)
     }
 
-    func reconnect(_ connection: SSHConnection, manual: Bool = false, promptForPassword: Bool = false, automatic: Bool = false) {
+    enum ReconnectMode { case standard, promptForPassword, automatic }
+
+    func reconnect(_ connection: SSHConnection, mode: ReconnectMode = .standard) {
         cancelPendingReconnect(connection.id)
         guard !reconnectingTabs.contains(connection.id), tabs.contains(where: { $0.id == connection.id }) else { return }
         let latest: SessionProfile
@@ -1710,7 +1716,7 @@ final class AppModel {
             connection.connectedJumpProfile.map { !current.sameDestination(as: $0) } ?? false
         } ?? false
         let destinationChanged = !latest.sameDestination(as: connection.profile) || jumpChanged
-        if automatic && (destinationChanged || connection.running) { return }
+        if mode == .automatic && (destinationChanged || connection.running) { return }
         if destinationChanged {
             let route = jump.map { " via " + $0.endpoint } ?? ""
             guard confirm("Destination Changed", text: "New destination: \(latest.endpoint)\(route). Pending transfers from the previous connection will not resume.") else { return }
@@ -1727,11 +1733,14 @@ final class AppModel {
                     return
                 }
             } catch { errorMessage = error.localizedDescription; return }
-            let replacement = SSHConnection(profile: latest, manual: manual || connection.manual, temporary: connection.temporary, credentials: passwordStore, ignoreSavedPassword: promptForPassword || connection.ignoreSavedPassword, transferQueueID: destinationChanged ? UUID() : connection.transferQueueID,
+            let replacement = SSHConnection(profile: latest, manual: connection.manual, temporary: connection.temporary,
+                                            credentials: passwordStore,
+                                            ignoreSavedPassword: mode == .promptForPassword || connection.ignoreSavedPassword,
+                                            transferQueueID: destinationChanged ? UUID() : connection.transferQueueID,
                                             shellDirectory: connection.shellDirectory)
             replacement.initialTunnelStartOverrides = tunnelOverrides
             configurePasswordSaving(replacement)
-            replaceTab(connection, with: replacement, select: !automatic || selectedTab == connection.id)
+            replaceTab(connection, with: replacement, select: mode != .automatic || selectedTab == connection.id)
         }
     }
 

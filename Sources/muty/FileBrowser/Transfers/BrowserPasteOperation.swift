@@ -222,17 +222,25 @@ struct BrowserPasteOperation {
         let finalTarget = target
         let expectedTarget = replacementID
         let replacing = expectedTarget != nil
-        try DispatchQueue.main.sync {
+        @MainActor func validateMove() throws {
             try validateEditors(replacing ? [source, finalTarget] : [source], "moving or replacing")
             guard try MoveIdentity.read(source) == sourceID else { throw MutyError("The source changed.") }
             if let expectedTarget, try MoveIdentity.read(finalTarget) != expectedTarget { throw MutyError("The destination changed.") }
-            let result = replacing ? Darwin.rename(source, finalTarget) : renamex_np(source, finalTarget, UInt32(RENAME_EXCL))
-            guard result == 0 else {
-                if errno == EXDEV { throw MutyError("Move across volumes is not supported. Copy the items first, then move the originals to Trash.") }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            recordMove()
         }
+        let failure: Int32 = try DispatchQueue.main.sync {
+            try validateMove()
+            let result = replacing ? Darwin.rename(source, finalTarget) : renamex_np(source, finalTarget, UInt32(RENAME_EXCL))
+            guard result == 0 else { return errno }
+            recordMove()
+            return 0
+        }
+        guard failure != 0 else { return true }
+        if failure == EXDEV { throw MutyError("Move across volumes is not supported. Copy the items first, then move the originals to Trash.") }
+        guard !replacing else { throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO) }
+        try SMBFileSupport.fallback(source, finalTarget, failure: failure, check: client.checkCancellation) {
+            try DispatchQueue.main.sync { try validateMove() }
+        }
+        DispatchQueue.main.sync { recordMove() }
         return true
     }
 }

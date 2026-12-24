@@ -5,7 +5,19 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
     private var terminationPending = false
+    @objc private func menuTrackingChanged(_ note: Notification) {
+        guard let menu = note.object as? NSMenu else { return }
+        if note.name == NSMenu.didBeginTrackingNotification {
+            ModalPresentation.trackingMenu = menu
+        } else if ModalPresentation.trackingMenu === menu {
+            ModalPresentation.trackingMenu = nil
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        for name in [NSMenu.didBeginTrackingNotification, NSMenu.didEndTrackingNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(menuTrackingChanged(_:)), name: name, object: nil)
+        }
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let icon = NSImage(contentsOf: url), icon.isValid {
             NSApplication.shared.applicationIconImage = icon

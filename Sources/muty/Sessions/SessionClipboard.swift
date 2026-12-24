@@ -100,6 +100,12 @@ struct SessionClipboard {
         let resultFolders = cut && names == Set(currentFolders) ? currentFolders : names.sorted()
         return Plan(profiles: result, folders: resultFolders, added: added, movedFolders: cut ? mappedRoots : [:], copiedFolders: cut ? [:] : mappedRoots)
     }
+    func isCut(folder: String?, profileID: UUID? = nil) -> Bool {
+        guard cut else { return false }
+        if let profileID, profiles.contains(where: { $0.id == profileID }) { return true }
+        return contained(folder)
+    }
+
     private func contained(_ path: String?) -> Bool {
         guard let path else { return false }
         return roots.contains { FolderPaths.contains(path, in: $0) }

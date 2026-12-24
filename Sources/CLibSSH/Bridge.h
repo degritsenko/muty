@@ -45,7 +45,41 @@ static inline int muty_nonblocking(int fd) {
 }
 
 // DNS and outbound connect run on a worker, never on the SSH owner.
-static inline int muty_endpoint(const char *host, int port, int listener) {
+#include <libproc.h>
+#include <stdio.h>
+
+// Best effort only. Inaccessible processes and truncated lists leave the owner unknown.
+static inline pid_t muty_listener_owner(const struct sockaddr *address, int port) {
+    pid_t pids[4096];
+    struct proc_fdinfo fds[2048];
+    int bytes = proc_listpids(PROC_UID_ONLY, getuid(), pids, sizeof(pids));
+    for (int i = 0; i < bytes / (int)sizeof(pid_t); i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+        int n = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, sizeof(fds));
+        for (int j = 0; j < n / (int)sizeof(*fds); j++) {
+            if (fds[j].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+            struct socket_fdinfo info;
+            if (proc_pidfdinfo(pid, fds[j].proc_fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) != sizeof(info)) continue;
+            const struct socket_info *s = &info.psi;
+            const struct tcp_sockinfo *tcp = &s->soi_proto.pri_tcp;
+            if (s->soi_kind != SOCKINFO_TCP || s->soi_family != address->sa_family ||
+                tcp->tcpsi_state != TSI_S_LISTEN || ntohs(tcp->tcpsi_ini.insi_lport) != port) continue;
+            if (address->sa_family == AF_INET) {
+                in_addr_t a = ((const struct sockaddr_in *)address)->sin_addr.s_addr;
+                in_addr_t b = tcp->tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr;
+                if (!a || !b || a == b) return pid;
+            } else if (address->sa_family == AF_INET6) {
+                const struct in6_addr *a = &((const struct sockaddr_in6 *)address)->sin6_addr;
+                const struct in6_addr *b = &tcp->tcpsi_ini.insi_laddr.ina_6;
+                if (IN6_IS_ADDR_UNSPECIFIED(a) || IN6_IS_ADDR_UNSPECIFIED(b) || IN6_ARE_ADDR_EQUAL(a, b)) return pid;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int muty_endpoint_checked(const char *host, int port, int listener, pid_t *owner) {
     struct addrinfo hints = {0}, *list = NULL, local = {0};
     struct sockaddr_un path = {0};
     char service[16];
@@ -60,9 +94,10 @@ static inline int muty_endpoint(const char *host, int port, int listener) {
         list = &local;
     } else {
         snprintf(service, sizeof(service), "%d", port);
-        if (getaddrinfo(host, service, &hints, &list)) return -1;
+        if (getaddrinfo(host, service, &hints, &list)) { errno = EADDRNOTAVAIL; return -1; }
     }
-    int fd = -1;
+    int fd = -1, failure = 0;
+    const struct sockaddr *busy = NULL;
     for (struct addrinfo *a = list; a; a = a->ai_next) {
         fd = muty_nonblocking(socket(a->ai_family, SOCK_STREAM, 0));
         if (fd < 0) continue;
@@ -72,6 +107,8 @@ static inline int muty_endpoint(const char *host, int port, int listener) {
             if (a->ai_family == AF_INET6)
                 setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
             if (!bind(fd, a->ai_addr, a->ai_addrlen) && !listen(fd, 32)) break;
+            failure = errno;
+            if (failure == EADDRINUSE) busy = a->ai_addr;
         } else {
             if (!connect(fd, a->ai_addr, a->ai_addrlen)) break;
             if (errno == EINPROGRESS) {
@@ -84,6 +121,12 @@ static inline int muty_endpoint(const char *host, int port, int listener) {
         close(fd);
         fd = -1;
     }
+    if (fd < 0 && busy && owner) *owner = muty_listener_owner(busy, port);
     if (list != &local) freeaddrinfo(list);
+    if (fd < 0 && failure) errno = busy ? EADDRINUSE : failure;
     return fd;
+}
+
+static inline int muty_endpoint(const char *host, int port, int listener) {
+    return muty_endpoint_checked(host, port, listener, NULL);
 }

@@ -410,6 +410,7 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
 
     var onTerminalClick: (() -> Void)?
     private var dragAnchor: Position?
+    private var triplePress: NSEvent?
 
     // SwiftTerm clamps a character selection to cols - 1. Its painter includes
     // that cell, but getSelection() treats the same endpoint as exclusive.
@@ -520,22 +521,36 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
         setSearchSelectionHighlight(false)
         onTerminalClick?()
         dragAnchor = nil
-        super.mouseDown(with: event)
-        guard event.modifierFlags.intersection([.option, .shift, .command, .control]).isEmpty,
-              !allowMouseReporting || currentMouseMode == .off,
-              let info = terminalContentSnapshot(region: .rows(0..<0)),
-              let hit = pointerCell(event, in: info) else { return }
-        if event.clickCount == 1 {
-            dragAnchor = hit
-        } else if event.clickCount == 3 {
+        triplePress = nil
+        let local = event.modifierFlags.intersection([.option, .shift, .command, .control]).isEmpty &&
+            (!allowMouseReporting || currentMouseMode == .off)
+        if local, event.clickCount == 3,
+           let info = terminalContentSnapshot(region: .rows(0..<0)),
+           let hit = pointerCell(event, in: info) {
+            // Avoid SwiftTerm's whole-row selection, including its trailing blank cells.
+            triplePress = event
+            selectNone()
             selectText(from: Position(col: 0, row: hit.row),
                        through: Position(col: info.dimensions.cols - 1, row: hit.row), in: info)
+            return
+        }
+        super.mouseDown(with: event)
+        guard local else { return }
+        if event.clickCount == 1, let info = terminalContentSnapshot(region: .rows(0..<0)) {
+            dragAnchor = pointerCell(event, in: info)
         } else if getSelection()?.allSatisfy({ $0.isWhitespace || $0 == "\0" }) == true {
             selectNone()
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let down = triplePress {
+            // Let SwiftTerm handle a deliberate multi-row drag as before.
+            guard hypot(event.locationInWindow.x - down.locationInWindow.x,
+                        event.locationInWindow.y - down.locationInWindow.y) >= 3 else { return }
+            triplePress = nil
+            super.mouseDown(with: down)
+        }
         super.mouseDragged(with: event)
         guard let dragAnchor, selectionActive,
               let info = terminalContentSnapshot(region: .rows(0..<0)),
@@ -545,6 +560,11 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
 
     override func mouseUp(with event: NSEvent) {
         dragAnchor = nil
+        if triplePress != nil {
+            triplePress = nil
+            if selectionActive { selectionFinished(source: self) }
+            return
+        }
         super.mouseUp(with: event)
     }
 

@@ -127,15 +127,6 @@ struct BrowserLocationsMenu: View {
     }
 
     static func isSMB(_ current: String) async -> Bool {
-        await Task.detached(priority: .utility) {
-            var info = statfs()
-            guard statfs(current, &info) == 0 else { return false }
-            let capacity = MemoryLayout.size(ofValue: info.f_fstypename)
-            return withUnsafePointer(to: &info.f_fstypename) {
-                $0.withMemoryRebound(to: CChar.self, capacity: capacity) {
-                    String(cString: $0) == "smbfs"
-                }
-            }
-        }.value
+        await Task.detached(priority: .utility) { SMBFileSupport.isSMB(current) }.value
     }
 }

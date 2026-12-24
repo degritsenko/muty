@@ -41,10 +41,13 @@ struct FileTextPreview: View {
     let file: BrowserFile
     let localText: TextPreviewContent?
     let browser: SFTPBrowserModel
+    let endpoint: String
     let dismiss: () -> Void
     @FocusState private var focused: Bool
     @ViewState private var text: TextPreviewContent?
     @ViewState private var failure: String?
+
+    @ViewState private var search = FileTextSearch(editor: NSTextView())
 
     static func readLocal(_ file: BrowserFile) async -> TextPreviewContent? {
         await Task.detached(priority: .userInitiated) {
@@ -54,22 +57,34 @@ struct FileTextPreview: View {
     }
 
     var body: some View {
-        let textFrame = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        VStack(spacing: 10) {
+        let location = endpoint + " · " + file.path
+        let directory = String(location.dropLast(file.name.count))
+        VStack(spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: "doc.plaintext")
-                    .foregroundStyle(Color.accentColor)
-                    .accessibilityHidden(true)
-                Text(file.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                    .help(file.name)
-                Spacer()
+                Button(action: dismiss) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+                .help("Close")
+                (Text(verbatim: directory) + Text(verbatim: file.name).bold())
+                    .font(.system(size: 12))
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .help(location)
                 if let size = (localText ?? text)?.truncatedSize {
                     Text("Showing first 256 KiB of " + SFTPBrowserView.bytes(size))
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Button("Close") { dismiss() }.keyboardShortcut(.space, modifiers: [])
+                if (localText ?? text)?.text.isEmpty == false {
+                    Button("Find…") { search.findText() }
+                }
             }
-            .padding(.leading, 3)
             Group {
                 if let failure {
                     Text(failure).foregroundStyle(.secondary)
@@ -78,12 +93,7 @@ struct FileTextPreview: View {
                     if text.isEmpty {
                         Text("Empty file").foregroundStyle(.secondary)
                     } else {
-                        ScrollView([.horizontal, .vertical]) {
-                            Text(verbatim: text).font(.system(.body, design: .monospaced))
-                                .textSelection(.enabled).fixedSize().padding(12)
-                        }
-                        .scrollIndicators(.visible, axes: [.horizontal, .vertical])
-                        .persistentScrollIndicators()
+                        PreviewTextView(search: search, text: text)
                     }
                 } else {
                     ProgressView()
@@ -91,11 +101,10 @@ struct FileTextPreview: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .textBackgroundColor))
-            .clipShape(textFrame)
-            .overlay { textFrame.strokeBorder(.separator).allowsHitTesting(false) }
         }
-        .padding(12)
-        .frame(maxWidth: 720, maxHeight: 480)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 850, maxHeight: 580)
         .overlay {
             RoundedRectangle(cornerRadius: 12)
                 .strokeBorder(.primary.opacity(0.18))
@@ -105,8 +114,16 @@ struct FileTextPreview: View {
         .focusEffectDisabled()
         .focused($focused)
         .onAppear { focused = true }
-        .onKeyPress(.space) { dismiss(); return .handled }
-        .onExitCommand { dismiss() }
+        .onChange(of: browser.filterFocusRequest) { _, _ in if search.editor.window != nil { search.findText() } }
+        .onKeyPress(.space) {
+            guard search.bar.isHidden else { return .ignored }
+            dismiss()
+            return .handled
+        }
+        .onExitCommand {
+            if !search.bar.isHidden { search.closeSearch() }
+            else { dismiss() }
+        }
         .task {
             guard localText == nil else { return }
             do {
@@ -116,4 +133,37 @@ struct FileTextPreview: View {
             }
         }
     }
+}
+
+private struct PreviewTextView: NSViewRepresentable {
+    let search: FileTextSearch
+    let text: String
+
+    func makeNSView(context: Context) -> NSStackView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.autohidesScrollers = true
+        scroll.verticalScrollElasticity = .none
+        scroll.scrollerStyle = .legacy
+        scroll.verticalScroller?.controlSize = .small
+        let view = search.editor
+        view.isEditable = false
+        view.isRichText = false
+        view.textContainerInset = NSSize(width: 8, height: 8)
+        view.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        view.string = text
+        scroll.documentView = view
+        let stack = NSStackView(views: [search.bar, scroll])
+        stack.orientation = .vertical
+        stack.spacing = 10
+        stack.alignment = .leading
+        search.bar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        return stack
+    }
+
+    func updateNSView(_ view: NSStackView, context: Context) {}
 }

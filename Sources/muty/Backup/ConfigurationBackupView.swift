@@ -45,25 +45,23 @@ struct ConfigurationImportView: View {
     private var hasPasswords: Bool {
         !backup.restoredPasswords.isEmpty || !backup.restoredCredentials.isEmpty || hasPassphrases
     }
-    private var canRestoreExtras: Bool {
+    private func canRestoreExtras(_ scope: RestoreOptions.Selection) -> Bool {
         (restore.restoreSettings && backup.restoredSettings != nil) ||
         (restore.restoreHighlights && backup.restoredHighlights != nil) ||
         (restore.restoreButtonBar && backup.buttonBar != nil) ||
         (restore.restoreBookmarks && !backup.restoredBookmarks.isEmpty) ||
-        (restore.restoreKeys && !additions.isEmpty) || (restore.restorePasswords && hasPasswords)
+        !scope.keys.isEmpty || scope.hasSecrets
     }
 
-    private func passwordConflict(_ plan: ConfigurationImportPlan) -> Bool {
+    private func passwordConflict(_ plan: ConfigurationImportPlan, scope: RestoreOptions.Selection) -> Bool {
         guard restore.restorePasswords else { return false }
         let saved = model.vault.savedSessionIDs
         if plan.sessionMapping.contains(where: { backup.restoredPasswords[$0.key] != nil && saved.contains($0.value) }) {
             return true
         }
-        let referenced = Set(backup.sessions.filter { selected.contains($0.id) }.compactMap(\.credentialID))
         let local = model.vault.credentials
-        return backup.restoredCredentials.contains { entry in
-            (!restore.restoreSessions || selected.count == backup.sessions.count || referenced.contains(entry.id)) &&
-                local.contains { $0.id == entry.id || $0.title.caseInsensitiveCompare(entry.title) == .orderedSame }
+        return scope.credentials.contains { entry in
+            local.contains { $0.id == entry.id || $0.title.caseInsensitiveCompare(entry.title) == .orderedSame }
         }
     }
 
@@ -149,8 +147,10 @@ struct ConfigurationImportView: View {
     private var options: some View {
         let keys = self.keys
         let available = Set(keys.map(\.id))
-        let selection = restore.restoreSessions ? selected : []
-        let plan = ConfigurationImportPlan(backup: backup, existing: model.profiles, selected: restore.restoreSessions ? selection : Set(backup.sessions.map(\.id)),
+        let scope = restore.selection(in: backup, requested: selected, existing: model.profiles,
+                                      bindings: bindings, newKeys: additions)
+        let selection = scope.ids
+        let plan = ConfigurationImportPlan(backup: backup, existing: model.profiles, selected: selection,
                                            keyBindings: bindings, availableKeys: available)
         let unmapped = backup.sessions.filter {
             selection.contains($0.id) && $0.connectionType.usesSSH && $0.authentication.supportsKey &&
@@ -162,7 +162,7 @@ struct ConfigurationImportView: View {
             SettingsPageTitle("Restore Backup")
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    categories(conflict: passwordConflict(plan))
+                    categories(conflict: passwordConflict(plan, scope: scope))
                     if restore.restoreSessions && !backup.sessions.isEmpty {
                         Text("\(plan.profiles.count) ready · \(plan.existingIDs.count) already exist · \(selection.count - plan.profiles.count - plan.existingIDs.count) need attention")
                             .font(.headline)
@@ -232,7 +232,7 @@ struct ConfigurationImportView: View {
                         } catch { log.fail(error) }
                     }
                 }.disabled(model.readOnly || (restore.restoreSessions && selection.count > plan.profiles.count + plan.existingIDs.count) ||
-                    (!canRestoreExtras && !(restore.restoreSessions && (!plan.profiles.isEmpty || (selection.count == backup.sessions.count && !backup.folders.isEmpty)))))
+                    (!canRestoreExtras(scope) && plan.profiles.isEmpty && !(scope.allSessions && !backup.folders.isEmpty)))
             }
         }.padding(SettingsStyle.pageInset).frame(width: 680, height: 560)
     }

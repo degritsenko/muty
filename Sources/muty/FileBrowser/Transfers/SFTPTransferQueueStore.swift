@@ -100,6 +100,12 @@ final class SFTPTransferQueueStore {
         }
     }
 
+    func discardFailures(matching obsolete: (SFTPTransfer) -> Bool) -> [UUID] {
+        let ids = recovered.filter(obsolete).map(\.id)
+        recovered.removeAll(where: obsolete)
+        return ids
+    }
+
     func takeRecovered() -> [SFTPTransfer] {
         let items = recovered
         recovered.removeAll()

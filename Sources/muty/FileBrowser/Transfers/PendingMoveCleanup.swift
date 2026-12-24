@@ -13,10 +13,12 @@ struct PendingMoveCleanup {
     var notice: String { "Copy saved at " + target + ". Source cleanup incomplete at " + source + "." }
 
     func retry(using client: SFTPClient, progress: (String) -> Void) throws {
+        try remoteDirectory.checkRoute(using: client)
         guard let expected = targetSnapshot, try snapshotTarget(using: client) == expected else {
             throw MutyError("The saved copy changed or is missing. " + notice)
         }
         do {
+            try verifyContents(expected, using: client, retry: true)
             try removeSource(using: client, retry: true, progress: progress)
         } catch {
             throw MutyError(notice + " " + error.localizedDescription)
@@ -54,8 +56,25 @@ struct PendingMoveCleanup {
                 guard let size = entry.size, saved.size == size else { throw mismatch }
             }
         }
+        try verifyContents(copy, using: client)
         // Only a verified target may authorize a later cleanup retry.
         targetSnapshot = copy
+    }
+
+    private func verifyContents(_ copy: [String: BrowserFile], using client: SFTPClient, retry: Bool = false) throws {
+        for entry in sourceSnapshot.values where !entry.isDirectory && !entry.isSymlink {
+            try client.checkCancellation()
+            let suffix = String(decoding: entry.path.utf8.dropFirst(source.utf8.count), as: UTF8.self)
+            let destination = target + suffix
+            if retry {
+                let current = try sourceRemote ? client.attributes(entry.path) : SFTPClient.localAttributes(entry.path)
+                if current == nil { continue }
+            }
+            guard let size = copy[destination]?.size else { throw MutyError("Cannot verify the saved file size.") }
+            try client.verifyMove(local: sourceRemote ? destination : entry.path,
+                                  remote: sourceRemote ? entry.path : destination, size: size)
+        }
+        guard try snapshotTarget(using: client) == copy else { throw MutyError("The saved copy changed during verification.") }
     }
 
     private func snapshotTarget(using client: SFTPClient) throws -> [String: BrowserFile] {
@@ -77,7 +96,7 @@ struct PendingMoveCleanup {
     }
 }
 
-private enum SFTPMoveVerification {
+enum SFTPMoveVerification {
     static func snapshot(_ source: URL, depth: Int = 0,
                          checkCancellation: () throws -> Void) throws -> [BrowserFile] {
         try checkCancellation()
@@ -92,7 +111,7 @@ private enum SFTPMoveVerification {
         }
         return entries
     }
-    private static func inspect(_ url: URL) throws -> BrowserFile? {
+    static func inspect(_ url: URL) throws -> BrowserFile? {
         let parent = url.deletingLastPathComponent()
         guard parent.resolvingSymlinksInPath().path == parent.standardizedFileURL.path else {
             throw MutyError("The move parent became a symbolic link.")
@@ -105,19 +124,25 @@ private enum SFTPMoveVerification {
     }
 
     static func remove(_ expected: [BrowserFile], allowMissing: Bool, checkCancellation: () throws -> Void,
-                       progress: (String) -> Void) throws {
+                       validateCopy: (BrowserFile, BrowserFile) throws -> Void = { entry, current in
+                           if !entry.isDirectory, entry.modified != current.modified { throw MutyError("The move source changed: " + entry.path) }
+                       }, progress: (String) -> Void) throws {
         for entry in expected.sorted(by: { $0.path.count > $1.path.count }) {
             try checkCancellation()
             guard let current = try inspect(URL(fileURLWithPath: entry.path, isDirectory: entry.isDirectory)) else {
                 if allowMissing { continue }
                 throw POSIXError(.ENOENT)
             }
-            guard current.localIdentity == entry.localIdentity,
+            // Samba may derive directory birth time from mtime, which changes as children are removed.
+            let sameFolder = entry.isDirectory && current.localIdentity?.device == entry.localIdentity?.device &&
+                current.localIdentity?.inode == entry.localIdentity?.inode && SMBFileSupport.isSMB(entry.path)
+            guard current.localIdentity == entry.localIdentity || sameFolder,
                   current.isDirectory == entry.isDirectory, current.isSymlink == entry.isSymlink,
-                  entry.isDirectory || (current.size == entry.size && current.modified == entry.modified &&
+                  entry.isDirectory || (current.size == entry.size &&
                                         current.moveLinkTarget == entry.moveLinkTarget) else {
                 throw MutyError("The move source changed: " + entry.path)
             }
+            try validateCopy(entry, current)
             try checkCancellation()
             // rmdir refuses newly added files instead of recursively deleting them.
             let result = entry.isDirectory ? Darwin.rmdir(entry.path) : Darwin.unlink(entry.path)

@@ -65,7 +65,8 @@ struct FullBackupExportView: View {
                 }
             }
             SettingsSection {
-                Text("All backups are encrypted. Choose a backup password. It can differ from your app master password.")
+                Text("Backups are encrypted. The backup password can differ from your master password.")
+                    .fixedSize(horizontal: false, vertical: true)
                     .font(.callout).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Backup password").font(.callout)

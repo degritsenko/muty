@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ManagerActionBar<Content: View>: View {
+    var height: CGFloat = 36
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -9,7 +10,7 @@ struct ManagerActionBar<Content: View>: View {
             .buttonStyle(PanelIconStyle())
             .controlSize(.regular)
             .padding(.horizontal, 6)
-            .frame(height: 36)
+            .frame(height: height)
     }
 }
 

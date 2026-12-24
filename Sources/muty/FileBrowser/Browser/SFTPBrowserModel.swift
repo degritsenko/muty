@@ -1025,9 +1025,16 @@ final class SFTPBrowserModel {
                 }) { [weak self] bytes, expected in
                     let result: RemoteTextSnapshot
                     do {
-                        result = try await Task.detached { try LocalTextDocument.save(path, bytes: bytes, expected: expected) }.value
+                        let saved = try await Task.detached {
+                            var warning = false
+                            let document = try LocalTextDocument.save(path, bytes: bytes, expected: expected) { warning = true }
+                            return (document, warning)
+                        }.value
+                        result = saved.0
+                        if saved.1 { self?.showTemporaryNotice("Saved. The SMB share could not preserve all optional metadata.") }
                     } catch {
-                        guard let self, self.localOnly, AdministratorSave.canRetry(error, expected: expected) else { throw error }
+                        let cause = (error as? LocalTextDocument.CreationDateError)?.cause ?? error
+                        guard let self, self.localOnly, AdministratorSave.canRetry(cause, expected: expected) else { throw error }
                         let target = try AdministratorSave.destination(path)
                         guard self.confirm("Save as Administrator?", target, action: "Save as Administrator") else {
                             throw MutyError("Save cancelled.")
@@ -1114,12 +1121,16 @@ final class SFTPBrowserModel {
                 self.beginOperation(); self.status = "Saving file…"
                 defer { self.finishOperation(); self.refreshAfterRemovalIfNeeded() }
                 let directory = self.remotePath
+                var saved = false
+                defer { if !saved { self.status = "Save not verified" } }
                 let result = try await self.client.perform { client in
                     try origin.checkRoute(using: client)
                     let snapshot = try client.saveDocument(file.path, bytes: bytes, expected: expected)
                     return (snapshot, try? client.directoryListing(directory))
                 }
+                saved = true
                 if let entries = result.1 { self.applyRemoteListing(entries) }
+                else if !self.disconnected { self.showTemporaryNotice("File saved. Refresh the folder to see changes.") }
                 self.status = "Saved"
                 return result.0
             }
@@ -1237,6 +1248,11 @@ final class SFTPBrowserModel {
             return target
         } catch {
             status = "Failed"
+            if case .rename(let source) = change, !remote || localOnly,
+               let failure = error as? POSIXError, failure.code == .ENOTSUP || failure.code == .EOPNOTSUPP {
+                let original = (source as NSString).lastPathComponent
+                throw MutyError("“\(original)” kept its name. This volume can’t safely rename it without risking an overwrite. Try renaming it in Finder.")
+            }
             throw BrowserFileOperations.itemNameError(error, name: name)
         }
     }

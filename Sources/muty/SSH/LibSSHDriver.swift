@@ -120,8 +120,21 @@ final class LibSSHDriver: @unchecked Sendable {
         var listener: FileHandle?
         if start && rule.kind != .remote {
             listener = try await Task.detached {
-                let fd = muty_endpoint(rule.bindAddress, Int32(rule.listenPort), 1)
-                guard fd >= 0 else { throw MutyError("Cannot listen on \(rule.bindAddress):\(rule.listenPort).") }
+                var owner: pid_t = 0
+                let fd = muty_endpoint_checked(rule.bindAddress, Int32(rule.listenPort), 1, &owner)
+                guard fd >= 0 else {
+                    let code = errno
+                    guard code == EADDRINUSE else {
+                        throw MutyError("Cannot listen on \(rule.bindAddress):\(rule.listenPort): \(String(cString: strerror(code))).")
+                    }
+                    let message = "Port \(rule.listenPort) is already in use"
+                    if owner == getpid() { throw MutyError(message + " by another muty tunnel.") }
+                    var name = [CChar](repeating: 0, count: 256)
+                    if owner > 0, proc_name(owner, &name, UInt32(name.count)) > 0 {
+                        throw MutyError(message + " by \(String(cString: name)) (PID \(owner)).")
+                    }
+                    throw MutyError(message + ".")
+                }
                 return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             }.value
         }
@@ -254,8 +267,30 @@ final class LibSSHDriver: @unchecked Sendable {
         return secret
     }
 
+    private static func negotiationError(_ detail: String) -> String? {
+        let prefix = "kex error : no match for method "
+        guard detail.hasPrefix(prefix), let server = detail.range(of: ": server [") else { return nil }
+        let method = detail[..<server.lowerBound].dropFirst(prefix.count)
+        let category: String
+        switch method {
+        case "kex algos": category = "key exchange algorithm (KEX)"
+        case "server host key algo": category = "host key algorithm"
+        case "encryption client->server", "encryption server->client": category = "cipher"
+        case "mac algo client->server", "mac algo server->client": category = "integrity algorithm (MAC)"
+        default: return nil
+        }
+        let message = "No compatible SSH " + category + "."
+        let offered = detail[server.upperBound...].prefix { $0 != "]" }
+        guard !offered.isEmpty, offered.utf8.allSatisfy({ (33...126).contains($0) }) else { return message }
+        if category == "cipher", offered.split(separator: ",").allSatisfy({ $0.hasSuffix("-cbc") }) {
+            return message + " Server offers only CBC ciphers. Enable AES-CTR on the server if supported."
+        }
+        return message + " Server offers: " + offered.replacingOccurrences(of: ",", with: ", ")
+    }
+
     private func failure(_ stage: String) -> MutyError {
         let detail = String(cString: ssh_get_error(UnsafeMutableRawPointer(session)))
+        if stage == "SSH connect", let message = Self.negotiationError(detail) { return MutyError(message) }
         return MutyError(detail.isEmpty ? stage : stage + ": " + detail)
     }
 

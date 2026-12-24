@@ -15,6 +15,7 @@ struct ContentView: View {
     @ViewState private var sessionSearchFocused = false
     @ViewState private var pasteNotice: (id: UUID, message: String)?
     @ViewState private var selectedRows: Set<SessionRowID> = []
+    @ViewState private var lastSessionRow: SessionRowID?
     @ViewState private var expandedFolders: Set<String> = []
     @FocusState private var managerListFocused: Bool
     @ViewState private var favoritesExpanded = true
@@ -99,8 +100,19 @@ struct ContentView: View {
             transaction.disablesAnimations = true
         }
         .onChange(of: sessionManagerVisible) { _, visible in
-            if visible { sessionSearchFocused = true }
-            else {
+            if visible {
+                if let row = lastSessionRow, let id = row.profileID,
+                   let profile = model.profiles.first(where: { $0.id == id }),
+                   row.location != .favorites || profile.favorite {
+                    selectedRows = [row]
+                    managerListFocused = true
+                } else {
+                    sessionSearchFocused = true
+                }
+            } else {
+                lastSessionRow = selectedRows.count == 1 ? selectedRows.first : nil
+                managerListFocused = false
+                selectedRows.removeAll()
                 pasteNotice = nil
                 sessionSearchFocused = false
                 if !dismissedByOutsideClick {
@@ -114,6 +126,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: search) { _, _ in
+            lastSessionRow = nil
             selectedRows = []
             if !search.isEmpty { sessionsExpanded = true }
         }
@@ -234,10 +247,17 @@ struct ContentView: View {
             }
     }
 
+    private var treeOrderPicker: some View {
+        Picker("Arrange Tree", selection: $manualOrder) {
+            Text("Sort by Name").tag(false)
+            Text("Manual Order").tag(true)
+        }.labelsHidden().pickerStyle(.inline)
+    }
+
     private var managerToolbar: some View {
-        let items = selectedRows.filter { $0.profileID != nil || $0.folderPath != nil }
         let bulkCount = model.sessionsForBulkEdit(selectedRows).count
-        return ManagerActionBar {
+        let profile = selectedRows.count == 1 ? model.profiles.first { $0.id == selectedRows.first?.profileID } : nil
+        return ManagerActionBar(height: 30) {
             Button("New Session", systemImage: "plus") {
                 var profile = SessionProfile()
                 profile.folder = pasteDestination(selectedRows)
@@ -247,30 +267,44 @@ struct ContentView: View {
                 model.selectedFolder = pasteDestination(selectedRows)
                 model.newFolderPrompt = true
             }.disabled(model.readOnly).help("New Folder")
-            Divider().frame(height: 16)
-            Button("Bulk Edit Selected Sessions…", systemImage: "pencil") {
-                model.editSelectedSessions(selectedRows)
+            Button(profile == nil ? "Bulk Edit Selected Sessions…" : "Edit Session…", systemImage: "pencil") {
+                if let profile { model.editing = ProfileDraft(profile) }
+                else { model.editSelectedSessions(selectedRows) }
             }
             .disabled(bulkCount == 0 || model.readOnly)
-            .help("Bulk Edit \(bulkCount) Sessions")
-            Button("Cut", systemImage: "scissors") { model.copySessionItems(items, cut: true) }
-                .disabled(items.isEmpty || model.readOnly).help("Cut")
-            Button("Copy", systemImage: "doc.on.doc") { model.copySessionItems(items, cut: false) }
-                .disabled(items.isEmpty || model.readOnly).help("Copy")
-            Button("Paste", systemImage: "clipboard") { pasteIntoSessionManager(selectedRows) }
-                .disabled(model.sessionClipboard == nil || model.readOnly).help("Paste")
-            Button("Delete Selected Items", systemImage: "trash") { deleteFromManager(items) }
-                .disabled(items.isEmpty || model.readOnly).help("Delete Selected Items")
-            Spacer(minLength: 0)
-            if bulkCount > 0 {
-                ViewThatFits(in: .horizontal) {
-                    Text("\(bulkCount) selected")
-                    Text("\(bulkCount)")
-                }
-                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                    .help("Sessions affected by Bulk Edit; selected folders include subfolders.")
+            .help(profile == nil ? "Bulk Edit \(bulkCount) Sessions" : "Edit Session")
+            Rectangle().fill(.primary.opacity(0.25)).frame(width: 2, height: 18)
+            Menu {
+                treeOrderPicker
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .foregroundStyle(manualOrder ? Color.accentColor : Color.primary)
             }
+            .panelIconMenu()
+            .accessibilityLabel("Arrange Tree")
+            .help(manualOrder ? "Arrange Tree — Manual Order" : "Arrange Tree — Sort by Name")
+            Menu {
+                ForEach(10...15, id: \.self) { size in
+                    Button {
+                        managerFontSize = size
+                    } label: {
+                        if size == managerTextSize { Label("\(size) pt", systemImage: "checkmark") }
+                        else { Text("\(size) pt") }
+                    }
+                }
+            } label: { Image(systemName: "textformat.size") }
+                .panelIconMenu()
+                .accessibilityLabel("Text Size").help("Session Manager Text Size")
+            Button {
+                sessionManagerPinned.toggle()
+                if !sessionManagerPinned { sessionManagerVisible = false }
+            } label: {
+                Image(systemName: sessionManagerPinned ? "pin.fill" : "pin")
+            }.buttonStyle(PanelIconStyle(active: sessionManagerPinned))
+                .help(sessionManagerPinned ? "Unpin Session Manager" : "Keep Session Manager open")
+                .accessibilityLabel(sessionManagerPinned ? "Unpin Session Manager" : "Pin Session Manager")
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var sessionManager: some View {
@@ -279,26 +313,10 @@ struct ContentView: View {
                 HStack(spacing: 2) {
                     Text("Session Manager").panelTitle()
                     Spacer()
-                    Button {
-                        sessionManagerPinned.toggle()
-                        if !sessionManagerPinned { sessionManagerVisible = false }
-                    } label: {
-                        Image(systemName: sessionManagerPinned ? "pin.fill" : "pin")
-                    }.buttonStyle(PanelIconStyle(active: sessionManagerPinned))
-                        .help(sessionManagerPinned ? "Unpin Session Manager" : "Keep Session Manager open")
-                        .accessibilityLabel(sessionManagerPinned ? "Unpin Session Manager" : "Pin Session Manager")
-                    Menu {
-                        ForEach(10...15, id: \.self) { size in
-                            Button {
-                                managerFontSize = size
-                            } label: {
-                                if size == managerTextSize { Label("\(size) pt", systemImage: "checkmark") }
-                                else { Text("\(size) pt") }
-                            }
-                        }
-                    } label: { Image(systemName: "textformat.size") }
-                        .panelIconMenu()
-                        .accessibilityLabel("Text Size").help("Session Manager Text Size")
+                    if selectedRows.count > 1 {
+                        Text("\(selectedRows.count) selected")
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    }
                     Button { sessionManagerVisible = false } label: {
                         Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
                     }.buttonStyle(PanelIconStyle()).help("Close Session Manager")
@@ -322,7 +340,8 @@ struct ContentView: View {
                     } else {
                         DisclosureGroup(isExpanded: $favoritesExpanded) {
                             ForEach(model.profiles.filter(\.favorite)) { profile in
-                                SessionRow(profile: profile, location: .favorites, model: model, textFont: managerTextFont)
+                                SessionRow(profile: profile, model: model, textFont: managerTextFont)
+                                    .tag(SessionRowID(profileID: profile.id, location: .favorites))
                             }
                             if !model.profiles.contains(where: \.favorite) {
                                 Text("Mark sessions with a star to add them here.")
@@ -332,12 +351,17 @@ struct ContentView: View {
                             Label("Favorites", systemImage: "star.fill").font(managerTextFont).foregroundStyle(.yellow).padding(.vertical, 2)
                         }.listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
                         DisclosureGroup(isExpanded: $sessionsExpanded) {
-                            FolderBranch(parent: nil, model: model, textFont: managerTextFont, manual: manualOrder, expandedFolders: $expandedFolders)
+                            FolderBranch(parent: nil, tree: model.sessionTree(manual: manualOrder), model: model, textFont: managerTextFont, manual: manualOrder, expandedFolders: $expandedFolders)
                         } label: {
                             Label { Text("Sessions").font(managerTextFont) } icon: { Image(systemName: "folder.fill").foregroundStyle(.blue) }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.vertical, 2)
                                 .contentShape(Rectangle())
+                                .background {
+                                    if !model.readOnly {
+                                        TreeDragRow(key: nil, parent: nil, folder: nil, model: model)
+                                    }
+                                }
                                 .background(rootDropTarget ? Color.accentColor.opacity(0.25) : Color.clear)
                                 .dropDestination(for: String.self) { items, _ in
                                     model.dropSessions(items, into: nil)
@@ -349,6 +373,11 @@ struct ContentView: View {
                     }
                 }
                 .id(search)
+                .background {
+                    if search.isEmpty && !model.readOnly {
+                        TreeDragRow(key: nil, parent: nil, folder: nil, model: model, monitorOnly: true)
+                    }
+                }
                 .focused($managerListFocused)
                 .listStyle(.sidebar)
                 .scrollContentBackground(.hidden)
@@ -367,8 +396,8 @@ struct ContentView: View {
                 .font(managerTextFont)
                 .controlSize(.small)
                 .background(SessionManagerCommands(active: sessionManagerVisible,
-                    copy: { model.copySessionItems(selectedRows, cut: false) },
-                    cut: { model.copySessionItems(selectedRows, cut: true) },
+                    copy: { copyFromManager(selectedRows, cut: false) },
+                    cut: { copyFromManager(selectedRows, cut: true) },
                     paste: { pasteIntoSessionManager(selectedRows) }))
                 .contextMenu(forSelectionType: SessionRowID.self) { ids in
                     let canCopy = ids.contains { $0.profileID != nil || $0.folderPath != nil }
@@ -424,15 +453,12 @@ struct ContentView: View {
                         Button("Bulk Edit Sessions…") { model.editFolderSessions(row.folderPath) }.disabled(model.readOnly)
                     }
                     if !ids.isEmpty { Divider() }
-                    Button("Cut") { model.copySessionItems(ids, cut: true) }.disabled(!canCopy || model.readOnly)
-                    Button("Copy") { model.copySessionItems(ids, cut: false) }.disabled(!canCopy || model.readOnly)
+                    Button("Cut") { copyFromManager(ids, cut: true) }.disabled(!canCopy || model.readOnly)
+                    Button("Copy") { copyFromManager(ids, cut: false) }.disabled(!canCopy || model.readOnly)
                     Button("Paste") { pasteIntoSessionManager(ids) }.disabled(model.sessionClipboard == nil || model.readOnly)
                     Divider()
                     Menu("Arrange Tree") {
-                        Picker("Arrange Tree", selection: $manualOrder) {
-                            Text("Sort by Name").tag(false)
-                            Text("Manual Order").tag(true)
-                        }.labelsHidden().pickerStyle(.inline)
+                        treeOrderPicker
                     }
                     if let profile {
                         Divider()
@@ -465,10 +491,32 @@ struct ContentView: View {
                         }
                 }
             }
+            .onKeyPress(.escape) {
+                guard sessionManagerVisible, model.sessionClipboard?.cut == true else { return .ignored }
+                model.sessionClipboard = nil
+                pasteNotice = nil
+                return .handled
+            }
+    }
+
+    private func copyFromManager(_ rows: Set<SessionRowID>, cut: Bool) {
+        guard !model.readOnly, rows.contains(where: { $0.profileID != nil || $0.folderPath != nil }) else { return }
+        model.copySessionItems(rows, cut: cut)
+        pasteNotice = cut ? nil : (UUID(), "Copied to Session Manager clipboard")
     }
 
     private func pasteIntoSessionManager(_ rows: Set<SessionRowID>) {
-        pasteNotice = model.pasteSessionItems(into: pasteDestination(rows)).map { (UUID(), $0) }
+        let destination = pasteDestination(rows)
+        guard let message = model.pasteSessionItems(into: destination) else {
+            pasteNotice = nil
+            return
+        }
+        pasteNotice = (UUID(), message)
+        sessionsExpanded = true
+        if let destination {
+            let parts = destination.split(separator: "/")
+            for index in parts.indices { expandedFolders.insert(parts[...index].joined(separator: "/")) }
+        }
     }
 
     private func pasteDestination(_ rows: Set<SessionRowID>) -> String? {
@@ -646,7 +694,7 @@ struct SessionTab: View {
                     Button(connection.profile.connectionType == .localShell ? "Restart Shell" : "Reconnect") { model.reconnect(connection) }
                     Button(connection.profile.connectionType == .localShell ? "Stop Shell" : "Disconnect") { connection.disconnect(preservingLocalBrowser: true) }.disabled(!connection.running)
                     if !connection.running && connection.profile.connectionType == .ssh && connection.profile.authentication.supportsPassword {
-                        Button("Enter Password Again…") { model.reconnect(connection, promptForPassword: true) }
+                        Button("Enter Password Again…") { model.reconnect(connection, mode: .promptForPassword) }
                     }
                     Divider()
                     SessionLoggingMenu(connection: connection, model: model)
@@ -975,12 +1023,12 @@ private struct SessionPasswordAction: View {
 
 private struct SessionRow: View {
     let profile: SessionProfile
-    var location: SessionRowID.Location = .sessions
     let model: AppModel
     let textFont: Font
     var body: some View {
         HStack(spacing: 6) {
             SessionProfileLabel(profile: profile).font(textFont)
+                .opacity(model.sessionClipboard?.isCut(folder: profile.folder, profileID: profile.id) == true ? 0.45 : 1)
                 .background(SessionHostnameTooltip(text: profile.endpoint))
             Spacer(minLength: 4)
             Button { model.toggleFavorite(profile) } label: {
@@ -990,7 +1038,7 @@ private struct SessionRow: View {
                 .help(profile.favorite ? "Remove from Favorites" : "Add to Favorites")
         }.padding(.vertical, 2).frame(maxWidth: .infinity, alignment: .leading)
             .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
-            .contentShape(Rectangle()).tag(SessionRowID(profileID: profile.id, location: location))
+            .contentShape(Rectangle())
             .draggable("muty-session:" + profile.id.uuidString) {
                 Label { Text(profile.name) } icon: { SessionProfileIcon(profile: profile) }
                     .padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
@@ -1033,7 +1081,8 @@ private struct SessionSearchBranch: View {
             SessionSearchFolder(folder: folder, profiles: profiles, model: model, textFont: textFont)
         }
         ForEach(profiles.filter { $0.folder == parent }) { profile in
-            SessionRow(profile: profile, location: .search, model: model, textFont: textFont)
+            SessionRow(profile: profile, model: model, textFont: textFont)
+                .tag(SessionRowID(profileID: profile.id, location: .search))
         }
     }
 }
@@ -1054,6 +1103,7 @@ private struct SessionSearchFolder: View {
             } icon: {
                 FolderIconView(icon: model.folderIcon(folder), color: model.folderColor(folder).map(sessionColor) ?? .blue)
             }.font(textFont)
+                .opacity(model.sessionClipboard?.isCut(folder: folder) == true ? 0.45 : 1)
         }
         .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
     }
@@ -1061,17 +1111,19 @@ private struct SessionSearchFolder: View {
 
 private struct FolderBranch: View {
     let parent: String?
+    let tree: [String: [AppModel.TreeItem]]
     let model: AppModel
     let textFont: Font
     let manual: Bool
     @Binding var expandedFolders: Set<String>
 
     var body: some View {
-        ForEach(model.treeItems(in: parent, manual: manual)) { item in
+        ForEach(tree[parent ?? ""] ?? []) { item in
             switch item {
             case .session(let profile):
                 SessionRow(profile: profile, model: model, textFont: textFont)
-                    .modifier(TreeDropTarget(model: model, parent: parent, key: item.id, manual: manual))
+                    .modifier(TreeDropTarget(row: TreeDragRow(key: item.id, parent: parent, folder: nil, model: model), manual: manual))
+                    .tag(SessionRowID(profileID: profile.id, location: .sessions))
             case .folder(let path):
                 folder(path, key: item.id)
             }
@@ -1082,53 +1134,47 @@ private struct FolderBranch: View {
         DisclosureGroup(isExpanded: Binding(get: { expandedFolders.contains(path) }, set: { expanded in
             if expanded { expandedFolders.insert(path) } else { expandedFolders.remove(path) }
         })) {
-            AnyView(FolderBranch(parent: path, model: model, textFont: textFont, manual: manual, expandedFolders: $expandedFolders))
+            AnyView(FolderBranch(parent: path, tree: tree, model: model, textFont: textFont, manual: manual, expandedFolders: $expandedFolders))
         } label: {
             Label { Text(String(path.split(separator: "/").last ?? "")).font(textFont).lineLimit(1) } icon: {
                 FolderIconView(icon: model.folderIcon(path), color: model.folderColor(path).map(sessionColor) ?? .blue)
             }
+                .opacity(model.sessionClipboard?.isCut(folder: path) == true ? 0.45 : 1)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())
                 .draggable(key)
-                .modifier(TreeDropTarget(model: model, parent: parent, key: key, manual: manual, folder: path))
+                .modifier(TreeDropTarget(row: TreeDragRow(key: key, parent: parent, folder: path, model: model), manual: manual))
         }.tag(SessionRowID.folder(path))
         .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
     }
 }
 
 private struct TreeDropTarget: ViewModifier {
-    let model: AppModel
-    let parent: String?
-    let key: String
+    let row: TreeDragRow
     let manual: Bool
-    var folder: String?
     @ViewState private var height: CGFloat = 0
-    @ViewState private var position: TreeDrop.Position?
+    @ViewState private var position: TreeDragRow.Position?
 
-    @ViewBuilder func body(content: Content) -> some View {
-        if manual && !model.readOnly {
+    func body(content: Content) -> some View {
+        target(content).background(row)
+            .background(position == .inside ? Color.accentColor.opacity(0.25) : .clear)
+    }
+
+    @ViewBuilder private func target(_ content: Content) -> some View {
+        if manual && !row.model.readOnly {
             content
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-                .background(position == .inside ? Color.accentColor.opacity(0.25) : .clear)
                 .overlay(alignment: position == .before ? .top : .bottom) {
                     if position == .before || position == .after {
                         Color.accentColor.frame(height: 2).allowsHitTesting(false)
                     }
                 }
-                .onDrop(of: [.plainText], delegate: TreeDrop(height: height, isFolder: folder != nil,
-                    position: $position) { value, placement in
-                    if placement == .inside {
-                        model.dropSessions([value], into: folder)
-                    } else {
-                        model.reorderTreeItem(value, relativeTo: key, after: placement == .after, in: parent)
-                    }
-                })
-        } else if let folder {
+                .onDrop(of: [.plainText], delegate: TreeDrop(row: row, height: height, position: $position))
+        } else if let folder = row.folder {
             content
-                .background(position == .inside ? Color.accentColor.opacity(0.25) : .clear)
                 .dropDestination(for: String.self) { items, _ in
-                    model.dropSessions(items, into: folder)
+                    row.model.dropSessions(items, into: folder)
                 } isTargeted: { position = $0 ? .inside : nil }
         } else {
             content
@@ -1137,16 +1183,12 @@ private struct TreeDropTarget: ViewModifier {
 }
 
 private struct TreeDrop: DropDelegate {
-    enum Position { case before, inside, after }
+    let row: TreeDragRow
     let height: CGFloat
-    let isFolder: Bool
-    @Binding var position: Position?
-    let move: @MainActor (String, Position) -> Void
+    @Binding var position: TreeDragRow.Position?
 
-    private func placement(_ info: DropInfo) -> Position {
-        let fraction = info.location.y / max(height, 1)
-        if isFolder && (0.25...0.75).contains(fraction) { return .inside }
-        return fraction < 0.5 ? .before : .after
+    private func placement(_ info: DropInfo) -> TreeDragRow.Position {
+        row.placement(y: info.location.y, height: height)
     }
 
     func dropEntered(info: DropInfo) { position = placement(info) }
@@ -1163,7 +1205,7 @@ private struct TreeDrop: DropDelegate {
         let destination = placement(info)
         _ = provider.loadTransferable(type: String.self) { result in
             guard case .success(let value) = result else { return }
-            Task { @MainActor in move(value, destination) }
+            Task { @MainActor in row.move(value, to: destination) }
         }
         return true
     }

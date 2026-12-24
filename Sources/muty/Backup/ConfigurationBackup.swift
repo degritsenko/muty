@@ -136,6 +136,42 @@ struct RestoreOptions {
     var restoreBookmarks = false
     var restoreSettings = false
     var restoreHighlights = false
+
+    struct Selection {
+        let ids: Set<UUID>
+        let sessions: [PortableSession]
+        let allSessions: Bool
+        let credentials: [SavedCredential]
+        let keys: [BackupKey]
+        let hasSecrets: Bool
+    }
+
+    func selection(in backup: ConfigurationBackup, requested: Set<UUID>, existing: [SessionProfile],
+                   bindings: [UUID: UUID], newKeys: [BackupKey]) -> Selection {
+        // Independent categories may refer to matching local profiles, but must never create sessions.
+        let selected: Set<UUID>
+        if restoreSessions {
+            selected = requested
+        } else {
+            selected = ConfigurationImportPlan(backup: backup, existing: existing, selected: Set(backup.sessions.map(\.id)),
+                                               keyBindings: [:], availableKeys: []).existingIDs
+        }
+        let selectedSessions = backup.sessions.filter { selected.contains($0.id) }
+        let referenced = Set(selectedSessions.compactMap(\.credentialID))
+        let restoreAll = restoreSessions && backup.sessions.allSatisfy { selected.contains($0.id) }
+        let includeUnlinked = restoreAll || !restoreSessions
+        let incomingCredentials = backup.restoredCredentials.filter { includeUnlinked || referenced.contains($0.id) }
+        let selectedKeyIDs = Set(selectedSessions.compactMap { entry in
+            entry.connectionType.usesSSH && entry.authentication.supportsKey ? bindings[entry.id] : nil
+        })
+        let additions = restoreKeys ? newKeys.filter { key in
+            includeUnlinked || selectedKeyIDs.contains(key.id)
+        } : []
+        let hasSecrets = restorePasswords && (additions.contains { $0.passphrase != nil } || !incomingCredentials.isEmpty ||
+            selectedSessions.contains { backup.restoredPasswords[$0.id] != nil })
+        return Selection(ids: selected, sessions: selectedSessions, allSessions: restoreAll,
+                         credentials: incomingCredentials, keys: additions, hasSecrets: hasSecrets)
+    }
 }
 
 struct ConfigurationImportPlan {

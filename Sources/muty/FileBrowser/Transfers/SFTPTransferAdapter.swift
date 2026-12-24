@@ -6,6 +6,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
   private let client: SFTPClient
   // The queue resolves one conflict at a time. Never persist approval across retries.
   private var replacement: (id: UUID, attributes: SFTPAttributes)?
+  private(set) var omittedMetadata = false
   var mergesDirectories: Bool { !localOnly }
   private let localOnly: Bool
   private let validateDestination: ((String, Bool) throws -> Void)?
@@ -201,7 +202,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
     let localOnly = localOnly
     let sink = SFTPProgressSink(publish: progress)
     let report: (String, UInt64, UInt64?) -> Void = { sink.update(name: $0, bytes: $1, total: $2) }
-    try await client.perform { client in
+    omittedMetadata = try await client.perform { client in
       let target = localOnly ? try BrowserFile.join(client.canonical((target as NSString).deletingLastPathComponent), (target as NSString).lastPathComponent) : target
       if localOnly, try client.attributes(transfer.source)?.isSymlink == false {
         try Self.validateLocalCopy(transfer.source, to: target, directory: transfer.isDirectory)
@@ -250,7 +251,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
         }, progress: { name, bytes, total in
           sink.update(name: name, bytes: bytes, total: total, filesCopied: copyingFolder ? filesCopied : nil)
         })
-        return
+        return client.omittedMetadata
       }
       switch transfer.kind {
       case .upload:
@@ -280,6 +281,7 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
             attributes: [.posixPermissions: 0o700])
         }
       }
+      return false
     }
   }
 }

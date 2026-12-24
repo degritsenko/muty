@@ -21,6 +21,8 @@ extension View {
 }
 
 @MainActor enum ModalPresentation {
+    static weak var trackingMenu: NSMenu?
+
     // Let SwiftUI complete the originating action, including inside Settings.
     static func schedule(_ action: @escaping @MainActor () -> Void) {
         let parent = NSApp.modalWindow
@@ -33,6 +35,8 @@ extension View {
     }
 
     static func restoringFocus<T>(_ action: () -> T) -> T {
+        // Cancel only when a dialog is actually about to enter its modal loop.
+        trackingMenu?.cancelTrackingWithoutAnimation()
         let parent = NSApp.modalWindow ?? NSApp.keyWindow
         defer {
             if let parent, parent.isVisible, parent.attachedSheet == nil,

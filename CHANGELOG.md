@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3.0
+
+### Added
+
+- Drag sessions and folders into place with **Arrange Tree → Manual Order**. Switch to **Sort by Name** and back without losing your custom order.
+- Encrypted backups now include global settings, Syntax Highlighting rules and SFTP bookmarks. You can also include SSH private keys, which are excluded by default.
+- Restore selected sessions, passwords, SSH keys, bookmarks, Button Bars, global settings and Syntax Highlighting independently.
+- Enable **Auto reconnect** to reconnect dropped SSH sessions automatically.
+- Use Tab to complete paths in SFTP.
+- Enable **Copy on select** and **Paste on right-click** independently in terminal settings.
+- Search with **Match Case**, **Whole Words** or **Regular Expression**.
+- Highlight IPv6 addresses, whole words and regular expression matches in terminal output.
+
+### Fixed
+
+- Closing Local Shell tabs no longer leaves child processes running.
+- Improved scrollback and selection when switching between the shell and full-screen programs such as Vim, less, screen and tmux.
+- Restoring selected sessions preserves unrelated folders.
+
+### Changed
+
+- Updated SwiftTerm to 1.99.6 and improved Metal rendering, terminal search and output highlighting.
+- Reduced memory use during large SFTP transfers.
+- New backups use encrypted format v3 and require a password. External SSH keys are restored as managed copies.
+
 ## 1.2.0
 
 ### Added

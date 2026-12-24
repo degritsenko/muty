@@ -8,14 +8,37 @@ private extension FileHandle {
     }
 }
 
+private struct LocalCopyFailure: LocalizedError {
+    let path: String
+    let step: String
+    let cause: NSError
+
+    var summary: String { "“\((path as NSString).lastPathComponent)” — \(step)." }
+    var details: String { "\(path)\n\(cause.localizedDescription) [\(cause.domain) \(cause.code)]" }
+    var errorDescription: String? { summary + "\n" + details }
+}
+
 struct LocalCopyCleanupError: LocalizedError {
     let path: String
     let cause: Error
     var leftAtDestination = false
     var errorDescription: String? {
-        let message = leftAtDestination ? "Incomplete copy left at " : "Could not remove temporary copy at "
-        let detail = cause is CancellationError ? "Copy cancelled." : cause.localizedDescription
-        return message + path + ": " + detail
+        let failure = cause as? LocalCopyFailure
+        let reason = failure?.summary ?? (cause is CancellationError ? "Copy cancelled." : "Copy failed.")
+        let action = leftAtDestination
+            ? "Check the incomplete copy before retrying."
+            : "Could not remove the temporary copy."
+        var details = failure?.details ?? cause.localizedDescription
+        if failure?.path != path { details += "\n" + path }
+        return reason + " " + action + "\n" + details
+    }
+}
+
+struct UnverifiedRemoteSave: LocalizedError {
+    let acknowledged: Bool
+    var errorDescription: String? {
+        let status = acknowledged ? "The server confirmed the save, but verification failed." : "The server did not confirm the save."
+        return status + " Check the remote file before retrying. Your draft is still available."
     }
 }
 
@@ -150,6 +173,7 @@ final class SFTPClient: @unchecked Sendable {
     private var posixRename = false
     private var copyData = false
     private var linkTargetFirst: Bool?
+    private(set) var omittedMetadata = false
     private var pendingCleanup: [(String, Bool, String?)] = []
     init(localFilesystem: Bool = false, executable: URL? = nil, arguments: [String], driver: LibSSHDriver? = nil, sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", sudoPassword: ((Bool) -> String?)? = nil) {
         self.localFilesystem = localFilesystem
@@ -188,7 +212,7 @@ final class SFTPClient: @unchecked Sendable {
                 } catch {
                     disconnectProcess()
                     lock.lock(); let wasCancelled = cancelled || closed; busy = false; lock.unlock()
-                    continuation.resume(throwing: wasCancelled && !(error is LocalCopyCleanupError) ? CancellationError() : error)
+                    continuation.resume(throwing: wasCancelled && !(error is LocalCopyCleanupError) && !(error is UnverifiedRemoteSave) ? CancellationError() : error)
                 }
             }
         }
@@ -958,8 +982,9 @@ final class SFTPClient: @unchecked Sendable {
     }
     func rename(_ old: String, _ new: String, replace: Bool = false) throws {
         if localFilesystem {
-            let result = replace ? Darwin.rename(old, new) : renamex_np(old, new, UInt32(RENAME_EXCL))
-            guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }; return
+            if !replace { return try SMBFileSupport.renameExclusive(old, new, check: checkCancellation) }
+            guard Darwin.rename(old, new) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            return
         }
         try checkCancellation()
         if replace {
@@ -1004,6 +1029,7 @@ final class SFTPClient: @unchecked Sendable {
     private func forgetTemporary(_ path: String) { pendingCleanup.removeAll { $0.0 == path || $0.0.hasPrefix(path + "/") } }
     func upload(_ local: URL, to remote: String, replace: Bool, preserveOwnership: Bool = false, beforeCommit: (() throws -> Void)? = nil, localFileCopied: ((String, UInt64) -> Void)? = nil, fileCopied: (() -> Void)? = nil, progress: (String, UInt64, UInt64?) -> Void) throws {
         if localFilesystem {
+            omittedMetadata = false
             var copied: UInt64 = 0
             var previous: UInt64 = 0
             var current = ""
@@ -1039,7 +1065,9 @@ final class SFTPClient: @unchecked Sendable {
             }
             try checkCancellation()
             try beforeCommit?()
-            try rename(temporary, remote, replace: existing != nil)
+            do { try rename(temporary, remote, replace: existing != nil) }
+            catch let failure as SFTPStatus { throw failure }
+            catch where preserveOwnership && posixRename { throw UnverifiedRemoteSave(acknowledged: false) }
             forgetTemporary(temporary)
         } catch { try? cleanup(); throw error }
     }
@@ -1049,7 +1077,7 @@ final class SFTPClient: @unchecked Sendable {
         catch {
             let failure = error as NSError
             let underlying = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
-            throw MutyError("\(step) “\((path as NSString).lastPathComponent)”: \(underlying.localizedDescription) [\(underlying.domain) \(underlying.code)]")
+            throw LocalCopyFailure(path: path, step: step, cause: underlying)
         }
     }
 
@@ -1089,7 +1117,7 @@ final class SFTPClient: @unchecked Sendable {
         } else {
             try SFTPTransferAdapter.validateLocalCopy(source, to: target, directory: a.isDirectory)
         }
-        let creationDate = a.isSymlink ? nil : try localCopyStep("Read metadata", path: source) {
+        let creationDate = a.isSymlink ? nil : try localCopyStep("could not read file attributes", path: source) {
             try FileManager.default.attributesOfItem(atPath: source)[.creationDate] as? Date
         }
         let parent = URL(fileURLWithPath: (target as NSString).deletingLastPathComponent, isDirectory: true)
@@ -1103,7 +1131,7 @@ final class SFTPClient: @unchecked Sendable {
             if a.isDirectory {
                 try mkdir(temporary)
                 ownsTemporary = true
-                for entry in try localCopyStep("List folder", path: source, work: { try list(source) }) {
+                for entry in try localCopyStep("could not list the folder", path: source, work: { try list(source) }) {
                     try copyLocal(entry.path, to: BrowserFile.join(temporary, entry.name), replace: false, beforeCommit: nil, depth: depth + 1, fileCopied: fileCopied, progress: progress)
                 }
             } else if a.isSymlink {
@@ -1131,9 +1159,9 @@ final class SFTPClient: @unchecked Sendable {
                 var bytes: UInt64 = 0
                 while true {
                     try checkCancellation()
-                    let chunk = try localCopyStep("Read file", path: source) { try input.readTransferChunk(upToCount: 262144) }
+                    let chunk = try localCopyStep("could not read the file", path: source) { try input.readTransferChunk(upToCount: 262144) }
                     guard let data = chunk, !data.isEmpty else { break }
-                    try localCopyStep("Write destination", path: target) { try output.write(contentsOf: data) }
+                    try localCopyStep("could not write the file", path: target) { try output.write(contentsOf: data) }
                     bytes += UInt64(data.count)
                     progress(source, bytes, a.size)
                 }
@@ -1141,29 +1169,42 @@ final class SFTPClient: @unchecked Sendable {
                 guard fstat(fd, &final) == 0, bytes == UInt64(opened.st_size), final.st_size == opened.st_size,
                       final.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
                       final.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec else { throw MutyError("Source changed while copying.") }
-                try localCopyStep("Copy file metadata", path: target) {
-                    guard fcopyfile(fd, outputFD, nil, copyfile_flags_t(COPYFILE_METADATA)) == 0 else {
-                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                try localCopyStep("file data written, but attributes could not be preserved", path: target) {
+                    if try !SMBFileSupport.copyMetadata(from: fd, to: outputFD, parent: parent.path,
+                                                        flags: copyfile_flags_t(COPYFILE_METADATA)) {
+                        omittedMetadata = true
                     }
                 }
-                try localCopyStep("Flush destination", path: target) { try output.synchronize() }
+                try localCopyStep("could not confirm the data was saved", path: target) { try output.synchronize() }
             }
             if a.isDirectory {
-                try localCopyStep("Copy folder metadata", path: target) {
-                    guard copyfile(source, temporary, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW)) == 0 else {
+                try localCopyStep("could not preserve folder attributes", path: target) {
+                    if SMBFileSupport.isSMB(parent.path) {
+                        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+                        let src = open(source, flags)
+                        guard src >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                        defer { Darwin.close(src) }
+                        let dst = open(temporary, flags)
+                        guard dst >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                        defer { Darwin.close(dst) }
+                        if try !SMBFileSupport.copyMetadata(from: src, to: dst, parent: parent.path,
+                                                            flags: copyfile_flags_t(COPYFILE_METADATA)) {
+                            omittedMetadata = true
+                        }
+                    } else if copyfile(source, temporary, nil, copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW)) != 0 {
                         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                     }
                 }
             }
             if let creationDate {
-                try localCopyStep("Set creation date", path: target) {
-                    try FileManager.default.setAttributes([.creationDate: creationDate], ofItemAtPath: temporary)
+                try localCopyStep("could not preserve the creation date", path: target) {
+                    if try !SMBFileSupport.preserveCreationDate(creationDate, at: temporary) { omittedMetadata = true }
                 }
             }
             try checkCancellation(); try beforeCommit?()
             if !a.isSymlink { try SFTPTransferAdapter.validateLocalCopy(source, to: target, directory: a.isDirectory) }
             if !directCopy {
-                try localCopyStep("Publish destination", path: target) { try rename(temporary, target, replace: replace) }
+                try localCopyStep("could not put the copy in its final location", path: target) { try rename(temporary, target, replace: replace) }
             }
             if a.isRegular { fileCopied(source) }
         } catch {
@@ -1371,9 +1412,11 @@ final class SFTPClient: @unchecked Sendable {
         }
         try checkCancellation()
         if replace { try beforeCommit?() }
-        // renamex_np with RENAME_EXCL prevents a race from overwriting a new file.
-        let result = replace && exists ? Darwin.rename(temporary.path, local.path) : renamex_np(temporary.path, local.path, UInt32(RENAME_EXCL))
-        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if replace && exists {
+            guard Darwin.rename(temporary.path, local.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        } else {
+            try SMBFileSupport.renameExclusive(temporary.path, local.path, check: checkCancellation)
+        }
     }
     private func downloadDirectory(_ remote: String, to local: URL, root: String, depth: Int, fileCopied: (() -> Void)?, progress: (String, UInt64, UInt64?) -> Void) throws {
         guard depth < 64 else { throw MutyError("Folder nesting exceeds 64 levels.") }
@@ -1499,7 +1542,9 @@ final class SFTPClient: @unchecked Sendable {
                 throw RemoteTextConflict(latest: latest)
             }
         }, progress: { _, _, _ in })
-        let result = try readDocument(path)
+        let result: RemoteTextSnapshot
+        do { result = try readDocument(path) }
+        catch { throw UnverifiedRemoteSave(acknowledged: true) }
         guard result.bytes == bytes else {
             throw RemoteTextConflict(latest: result)
         }
@@ -1539,6 +1584,26 @@ final class SFTPClient: @unchecked Sendable {
             bytes.replaceSubrange(start..<(start + data.count), with: data)
         }, progress: { _ in })
         return try TextPreviewContent(bytes: bytes, attributes: attributes)
+    }
+
+    // A move may discard the only original. Compare the remote bytes at their
+    // actual offsets, including out-of-order and short SFTP replies.
+    func verifyMove(local: String, remote: String, size: UInt64) throws {
+        let mismatch = MutyError("The copy could not be verified. The source was kept.")
+        let fd = open(local, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw mismatch }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == size else { throw mismatch }
+        let (handle, opened) = try openReadFile(remote)
+        defer { if initiated { try? close(handle) } }
+        guard opened.size == size else { throw mismatch }
+        try downloadBlocks(handle, size: size, write: { offset, data in
+            try file.seek(toOffset: offset)
+            guard try file.readTransferChunk(upToCount: data.count) == data else { throw mismatch }
+        }, progress: { _ in })
+        guard try handleAttributes(handle) == opened else { throw mismatch }
     }
 
     private func downloadBlocks(_ handle: Data, size: UInt64, write: (UInt64, Data) throws -> Void,

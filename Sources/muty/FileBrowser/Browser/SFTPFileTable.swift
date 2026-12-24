@@ -64,7 +64,38 @@ enum SFTPFileTableIdentity {
     }
 }
 
+@MainActor final class FolderScrollPositions {
+    weak var table: NSTableView?
+    private var offsets: [(id: String, y: CGFloat)] = []
+    private var pending: (request: UUID, y: CGFloat)?
+
+    func remember(_ id: String, row: Int) {
+        guard let table, row < table.numberOfRows else { return }
+        let rect = table.rect(ofRow: row)
+        guard rect.intersects(table.visibleRect) else { return }
+        offsets.removeAll { $0.id == id }
+        offsets.append((id, rect.minY - table.visibleRect.minY))
+        if offsets.count > 100 { offsets.removeFirst() }
+    }
+
+    func restore(_ id: String, request: UUID) {
+        guard let index = offsets.lastIndex(where: { $0.id == id }) else { return }
+        pending = (request, offsets.remove(at: index).y)
+    }
+
+    func apply(to table: NSTableView, row: Int, request: UUID) {
+        guard let pending, pending.request == request,
+              let clip = table.enclosingScrollView?.contentView else { return }
+        let rect = table.rect(ofRow: row)
+        let offset = min(pending.y, max(0, table.visibleRect.height - rect.height))
+        let delta = rect.minY - table.visibleRect.minY - offset
+        let bounds = clip.bounds.offsetBy(dx: 0, dy: delta)
+        clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
+    }
+}
+
 struct SFTPTableConfiguration: NSViewRepresentable {
+    let positions: FolderScrollPositions
     let remote: Bool
     let tableIdentifier: NSUserInterfaceItemIdentifier
     let rowIDs: [String]
@@ -77,6 +108,7 @@ struct SFTPTableConfiguration: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ConfigurationView {
         let view = ConfigurationView()
+        view.positions = positions
         view.autosaveKey = SFTPFileTableIdentity.name(remote: remote)
         view.tableIdentifier = tableIdentifier
         return view
@@ -108,6 +140,7 @@ struct SFTPTableConfiguration: NSViewRepresentable {
 
     final class ConfigurationView: NSView {
         let editResponder = EditResponder()
+        weak var positions: FolderScrollPositions?
         private weak var editTable: NSTableView?
         var autosaveKey = ""
         var tableIdentifier: NSUserInterfaceItemIdentifier?
@@ -174,6 +207,7 @@ struct SFTPTableConfiguration: NSViewRepresentable {
                             self.editResponder.nextResponder = table.nextResponder
                             table.nextResponder = self.editResponder
                             self.editTable = table
+                            self.positions?.table = table
                         }
                         table.identifier = self.tableIdentifier
                         guard table.autosaveName != self.autosaveKey else {
@@ -230,6 +264,7 @@ struct SFTPTableConfiguration: NSViewRepresentable {
             handledFocusRequest = request
             table.scrollRowToVisible(row)
             table.layoutSubtreeIfNeeded()
+            positions?.apply(to: table, row: row, request: request)
             if focusTable { window?.makeFirstResponder(table) }
         }
 

@@ -126,8 +126,9 @@ struct SFTPTransfersView: View {
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if queue.items.contains(where: { $0.state == .failed }) || !interrupted.isEmpty {
-                        Text(queue.items.first(where: { $0.state != .cancelled && $0.error != nil })?.error ?? "Some transfers need attention.")
+                    if !expanded && (queue.items.contains(where: { $0.state == .failed }) || !interrupted.isEmpty) {
+                        let error = queue.items.first(where: { $0.state != .cancelled && $0.error != nil })?.error
+                        Text(error?.split(whereSeparator: { $0.isNewline }).first.map(String.init) ?? "Some transfers need attention.")
                             .font(.caption).foregroundStyle(.orange).lineLimit(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -155,7 +156,7 @@ struct SFTPTransfersView: View {
                             .simultaneousGesture(TapGesture().onEnded { selectedTransferID = item.id })
                         }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
                             .persistentScrollIndicators()
-                            .frame(height: 100)
+                            .frame(height: queue.items.contains(where: { $0.error != nil }) ? 156 : 100)
                     }
                 } else if cleaningUp {
                     Text("Cleaning up…")

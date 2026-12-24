@@ -2,6 +2,13 @@ import Foundation
 import Darwin
 
 enum LocalTextDocument {
+    struct CreationDateError: LocalizedError {
+        let cause: Error
+        var errorDescription: String? {
+            "Could not preserve the creation date. The original file is unchanged. Use Save Draft Locally to keep your edits."
+        }
+    }
+
     static func read(_ path: String) throws -> RemoteTextSnapshot {
         let (bytes, attributes) = try read(path, preview: false)
         return try RemoteTextSnapshot(bytes: bytes, attributes: attributes)
@@ -27,7 +34,7 @@ enum LocalTextDocument {
         return (bytes, attributes)
     }
 
-    static func save(_ path: String, bytes: Data, expected: RemoteTextSnapshot) throws -> RemoteTextSnapshot {
+    static func save(_ path: String, bytes: Data, expected: RemoteTextSnapshot, metadataWarning: () -> Void = {}) throws -> RemoteTextSnapshot {
         let latest = try read(path)
         let creationDate = try FileManager.default.attributesOfItem(atPath: path)[.creationDate] as? Date
         guard latest == expected else { throw RemoteTextConflict(latest: latest) }
@@ -46,15 +53,19 @@ enum LocalTextDocument {
         let sourceFD = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard sourceFD >= 0 else { throw POSIXError(.EIO) }
         defer { close(sourceFD) }
-        guard fcopyfile(sourceFD, fd, nil, copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR)) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+        var preserved = try SMBFileSupport.copyMetadata(from: sourceFD, to: fd, parent: parent,
+                                                         flags: copyfile_flags_t(COPYFILE_ACL | COPYFILE_XATTR))
         guard fchmod(fd, mode_t((latest.attributes.permissions ?? 0o600) & 0o7777)) == 0 else { throw POSIXError(.EACCES) }
-        if let creationDate { try FileManager.default.setAttributes([.creationDate: creationDate], ofItemAtPath: temporary) }
+        if let creationDate {
+            do { if try !SMBFileSupport.preserveCreationDate(creationDate, at: temporary) { preserved = false } }
+            catch { throw CreationDateError(cause: error) }
+        }
         try handle.synchronize()
         let current = try read(path)
         guard current == expected else { throw RemoteTextConflict(latest: current) }
         guard rename(temporary, path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        return try read(path)
+        let saved = try read(path)
+        if !preserved { metadataWarning() }
+        return saved
     }
 }
