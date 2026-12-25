@@ -158,7 +158,7 @@ struct RestoreOptions {
         }
         let selectedSessions = backup.sessions.filter { selected.contains($0.id) }
         let referenced = Set(selectedSessions.compactMap(\.credentialID))
-        let restoreAll = restoreSessions && backup.sessions.allSatisfy { selected.contains($0.id) }
+        let restoreAll = restoreSessions && selectedSessions.count == backup.sessions.count
         let includeUnlinked = restoreAll || !restoreSessions
         let incomingCredentials = backup.restoredCredentials.filter { includeUnlinked || referenced.contains($0.id) }
         let selectedKeyIDs = Set(selectedSessions.compactMap { entry in

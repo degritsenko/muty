@@ -75,7 +75,6 @@ final class SSHConnection: NSObject, Identifiable {
     @ObservationIgnored private var lastLogOutput = ContinuousClock.now
     @ObservationIgnored private var logDrain: Task<Void, Never>?
 
-    private let startTime = Date()
     let terminal = ReconnectTerminalView(frame: .zero)
     @ObservationIgnored private var started = false
     @ObservationIgnored private var stopping = false
@@ -636,12 +635,6 @@ final class SSHConnection: NSObject, Identifiable {
     }
 
     func showLogFile() { if let logURL { NSWorkspace.shared.activateFileViewerSelecting([logURL]) } }
-
-    func showFind() {
-        let item = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
-        item.tag = Int(NSFindPanelAction.showFindPanel.rawValue)
-        terminal.performFindPanelAction(item)
-    }
 
     func setFontSize(_ size: Double) {
         let name = UserDefaults.standard.string(forKey: "terminalFontName") ?? ""

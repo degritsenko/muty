@@ -241,8 +241,6 @@ final class SFTPBrowserModel {
         }
     }
     @ObservationIgnored private weak var app: AppModel?
-    var visibleLocal: [BrowserFile] { left.files.filter { showHidden || !$0.name.hasPrefix(".") } }
-    var visibleRemote: [BrowserFile] { right.files.filter { showHidden || !$0.name.hasPrefix(".") } }
     init(localOnly: Bool = false, sudoArguments: [String]? = nil, sudoPTYArguments: [String]? = nil, sudoReadyMarker: String = "R", loginIsRoot: Bool = false, client: SFTPClient, app: AppModel, sessionID: UUID, transferQueue: SFTPTransferQueue, endpoint: String? = nil, sftpLocalPath: String? = nil, jumpEndpoint: String? = nil, temporary: Bool = false, filesProfileID: UUID? = nil, filesShowHidden: Bool? = nil) {
         self.localOnly = localOnly
         activePaneRemote = localOnly ? false : true
@@ -530,7 +528,6 @@ final class SFTPBrowserModel {
         left.selection = selection
         error = nil
     }
-    func localUp() { navigateLocal(left.directory.parentPath) }
     func localHome() { navigateLocal(FileManager.default.homeDirectoryForCurrentUser.path) }
     func remoteUp() { navigateRemote(right.directory.parentPath) }
     func goRemoteHome() { navigateRemote(localOnly ? FileManager.default.homeDirectoryForCurrentUser.path : ".") }
@@ -621,6 +618,22 @@ final class SFTPBrowserModel {
                 state.replaceFiles(directory.files, available: directory.available)
             }
         }
+    }
+
+    func refreshAvailableBytes(for pane: BrowserPaneState) async {
+        let path = pane.directory.canonicalPath
+        let revision = pane.filesRevision
+        guard !path.isEmpty, !Task.isCancelled else { return }
+        let bytes: UInt64?
+        if localOnly || pane === left {
+            bytes = await Task.detached(priority: .utility) { SFTPClient.localAvailableBytes(path) }.value
+        } else {
+            guard !disconnected, !busy, !removing, !loadingCopyDirectory else { return }
+            bytes = try? await client.perform(existingChannelOnly: true) { try $0.remoteAvailableBytes(path) }
+        }
+        guard let bytes, !Task.isCancelled, pane.directory.canonicalPath == path,
+              pane.filesRevision == revision else { return }
+        pane.availableBytes = bytes
     }
 
     func refresh(preservingError: Bool = false) {

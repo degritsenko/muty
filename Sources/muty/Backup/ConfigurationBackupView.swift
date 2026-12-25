@@ -152,8 +152,8 @@ struct ConfigurationImportView: View {
         let selection = scope.ids
         let plan = ConfigurationImportPlan(backup: backup, existing: model.profiles, selected: selection,
                                            keyBindings: bindings, availableKeys: available)
-        let unmapped = backup.sessions.filter {
-            selection.contains($0.id) && $0.connectionType.usesSSH && $0.authentication.supportsKey &&
+        let unmapped = scope.sessions.filter {
+            $0.connectionType.usesSSH && $0.authentication.supportsKey &&
                 !plan.existingIDs.contains($0.id) && bindings[$0.id].map(available.contains) != true
         }
         let validKey = Binding<UUID?>(get: { bulkKey.flatMap { available.contains($0) ? $0 : nil } },

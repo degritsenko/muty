@@ -177,7 +177,12 @@ private struct ConnectionDetailsMenu: NSViewRepresentable {
                 ForEach(rows.indices, id: \.self) { index in
                     GridRow {
                         Text(rows[index].0).foregroundStyle(.secondary)
-                        Text(verbatim: rows[index].1)
+                        HStack(spacing: 6) {
+                            Text(verbatim: rows[index].1)
+                            if Self.isLegacyAlgorithm(rows[index]) {
+                                Text("Legacy").foregroundStyle(.orange)
+                            }
+                        }
                     }
                 }
             }
@@ -198,6 +203,13 @@ private struct ConnectionDetailsMenu: NSViewRepresentable {
             copy.target = self
             copy.representedObject = rows.map { $0.0 + "  " + $0.1 }.joined(separator: "\n")
             return menu
+        }
+
+        private static func isLegacyAlgorithm(_ row: (String, String)) -> Bool {
+            guard ["Cipher", "MAC", "KEX"].contains(row.0) else { return false }
+            return row.1.split(whereSeparator: \.isWhitespace).contains {
+                $0.hasSuffix("-cbc") || $0.hasSuffix("-sha1") || $0 == "hmac-sha1-etm@openssh.com"
+            }
         }
 
         @objc private func copyDetails(_ sender: NSMenuItem) {

@@ -907,13 +907,3 @@ private struct KeyLibraryView: View {
         perform { try library.remove(key) }
     }
 }
-
-private struct KeyPickerWindowAnchor: NSViewRepresentable {
-    let update: (NSWindow?) -> Void
-    func makeNSView(context: Context) -> Anchor { let view = Anchor(); view.update = update; return view }
-    func updateNSView(_ view: Anchor, context: Context) { view.update = update }
-    final class Anchor: NSView {
-        var update: ((NSWindow?) -> Void)?
-        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); update?(window) }
-    }
-}

@@ -22,6 +22,8 @@ Use **⌘⇧K** to find a saved session and **⌘⌥←** or **⌘⌥→** to sw
 
 muty supports passwords, private keys, key plus password and multi-round keyboard-interactive authentication, including PAM password changes and one-time codes. SSH agent authentication is unsupported.
 
+Legacy SHA-1 and AES-CBC compatibility is enabled by default for older SSH devices, with modern algorithms preferred. Right-click the connection status bar to see negotiated algorithms and orange **Legacy** indicators.
+
 ## SSH keys and backups
 
 In **Settings → SSH Keys**, use **Link Key File…** to reference an existing file or **Import Key Copy…** to keep an independent copy. Setting, changing or removing a passphrase rewrites the linked original or the imported copy. Back up the key separately before editing it. **Save Passphrase…** and **Forget Passphrase…** only affect the local vault.

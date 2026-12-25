@@ -124,9 +124,7 @@ enum SFTPMoveVerification {
     }
 
     static func remove(_ expected: [BrowserFile], allowMissing: Bool, checkCancellation: () throws -> Void,
-                       validateCopy: (BrowserFile, BrowserFile) throws -> Void = { entry, current in
-                           if !entry.isDirectory, entry.modified != current.modified { throw MutyError("The move source changed: " + entry.path) }
-                       }, progress: (String) -> Void) throws {
+                       progress: (String) -> Void) throws {
         for entry in expected.sorted(by: { $0.path.count > $1.path.count }) {
             try checkCancellation()
             guard let current = try inspect(URL(fileURLWithPath: entry.path, isDirectory: entry.isDirectory)) else {
@@ -138,12 +136,10 @@ enum SFTPMoveVerification {
                 current.localIdentity?.inode == entry.localIdentity?.inode && SMBFileSupport.isSMB(entry.path)
             guard current.localIdentity == entry.localIdentity || sameFolder,
                   current.isDirectory == entry.isDirectory, current.isSymlink == entry.isSymlink,
-                  entry.isDirectory || (current.size == entry.size &&
+                  entry.isDirectory || (current.size == entry.size && current.modified == entry.modified &&
                                         current.moveLinkTarget == entry.moveLinkTarget) else {
                 throw MutyError("The move source changed: " + entry.path)
             }
-            try validateCopy(entry, current)
-            try checkCancellation()
             // rmdir refuses newly added files instead of recursively deleting them.
             let result = entry.isDirectory ? Darwin.rmdir(entry.path) : Darwin.unlink(entry.path)
             if result != 0 {

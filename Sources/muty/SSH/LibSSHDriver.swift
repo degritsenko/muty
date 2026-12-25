@@ -267,7 +267,7 @@ final class LibSSHDriver: @unchecked Sendable {
         return secret
     }
 
-    private static func negotiationError(_ detail: String) -> String? {
+    private func negotiationError(_ detail: String) -> String? {
         let prefix = "kex error : no match for method "
         guard detail.hasPrefix(prefix), let server = detail.range(of: ": server [") else { return nil }
         let method = detail[..<server.lowerBound].dropFirst(prefix.count)
@@ -290,7 +290,7 @@ final class LibSSHDriver: @unchecked Sendable {
 
     private func failure(_ stage: String) -> MutyError {
         let detail = String(cString: ssh_get_error(UnsafeMutableRawPointer(session)))
-        if stage == "SSH connect", let message = Self.negotiationError(detail) { return MutyError(message) }
+        if stage == "SSH connect", let message = negotiationError(detail) { return MutyError(message) }
         return MutyError(detail.isEmpty ? stage : stage + ": " + detail)
     }
 
@@ -522,6 +522,10 @@ final class LibSSHDriver: @unchecked Sendable {
                   ssh_options_set(session, SSH_OPTIONS_KEY_EXCHANGE, "+diffie-hellman-group14-sha1") == SSH_OK
             else { throw failure("Legacy SSH configuration failed") }
         }
+        let ciphers = "+aes256-cbc,aes192-cbc,aes128-cbc"
+        guard ssh_options_set(session, SSH_OPTIONS_CIPHERS_C_S, ciphers) == SSH_OK,
+              ssh_options_set(session, SSH_OPTIONS_CIPHERS_S_C, ciphers) == SSH_OK
+        else { throw failure("Legacy AES-CBC configuration failed") }
         if let upstream {
             var fd = upstream.fileDescriptor
             guard ssh_options_set(session, SSH_OPTIONS_FD, &fd) == SSH_OK else { throw failure("Cannot attach jump host") }

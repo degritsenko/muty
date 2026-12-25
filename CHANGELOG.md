@@ -8,6 +8,7 @@
 - Encrypted backups now include global settings, Syntax Highlighting rules and SFTP bookmarks. You can also include SSH private keys, which are excluded by default.
 - Restore selected sessions, passwords, SSH keys, bookmarks, Button Bars, global settings and Syntax Highlighting independently.
 - Enable **Auto reconnect** to reconnect dropped SSH sessions automatically.
+- Connect to older SSH devices with legacy SHA-1 and AES-CBC compatibility enabled by default, while preferring modern algorithms. Connection details mark negotiated legacy algorithms in orange.
 - Use Tab to complete paths in SFTP.
 - Enable **Copy on select** and **Paste on right-click** independently in terminal settings.
 - Search with **Match Case**, **Whole Words** or **Regular Expression**.

@@ -9,7 +9,8 @@ struct TreeDragRow: NSViewRepresentable {
     let parent: String?
     let folder: String?
     let model: AppModel
-    var monitorOnly = false
+    var selection: Binding<Set<SessionRowID>>? = nil
+    private var monitorOnly: Bool { selection != nil }
 
     enum Position { case before, inside, after }
 
@@ -19,11 +20,12 @@ struct TreeDragRow: NSViewRepresentable {
         return fraction < 0.5 ? .before : .after
     }
 
-    @MainActor func move(_ source: String, to position: Position) {
+    @MainActor func move(_ sources: Set<String>, to position: Position) {
         if position == .inside {
-            _ = model.dropSessions([source], into: folder)
+            if sources.count > 1 { model.moveSessionGroup(sources, into: folder) }
+            else { model.dropSessions(Array(sources), into: folder) }
         } else if let key {
-            model.reorderTreeItem(source, relativeTo: key, after: position == .after, in: parent)
+            model.reorderTreeItems(sources, relativeTo: key, after: position == .after, in: parent)
         }
     }
 
@@ -144,67 +146,8 @@ struct TreeDragRow: NSViewRepresentable {
             let start = down.locationInWindow
             let indicator = NSView()
             indicator.wantsLayer = true
-            let preview = Preview()
-            let table = rowView.enclosingScrollView?.documentView as? NSTableView
-            let origin = table?.convert(start, from: nil) ?? start
-            let from = table?.row(at: origin) ?? -1
-            // Show the selection before drag tracking waits for mouse-up.
-            if let table, from >= 0 {
-                window.makeFirstResponder(table)
-                if table.selectedRow != from || table.numberOfSelectedRows != 1 {
-                    table.selectRowIndexes(IndexSet(integer: from), byExtendingSelection: false)
-                }
-            }
-            defer { preview.reset(); indicator.removeFromSuperview() }
-            var dragging = false
-            let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp, .keyDown]
-            while window.isVisible {
-                guard let event = window.nextEvent(matching: mask, until: Date(timeIntervalSinceNow: 0.1),
-                                                   inMode: .eventTracking, dequeue: false) else {
-                    if NSEvent.pressedMouseButtons & 1 == 0 || !NSApp.isActive { break }
-                    continue
-                }
-                if event.type == .keyDown || event.window !== window { return dragging }
-                let point = event.locationInWindow
-                if !dragging {
-                    if event.type == .leftMouseUp { return false }
-                    dragging = hypot(point.x - start.x, point.y - start.y) >= 4
-                }
-                _ = window.nextEvent(matching: mask, until: nil, inMode: .eventTracking, dequeue: true)
-                guard dragging else { continue }
-                preview.reset()
-                indicator.removeFromSuperview()
-                let done = event.type == .leftMouseUp
-                if !done { row(at: event)?.enclosingScrollView?.documentView?.autoscroll(with: event) }
-                guard let row = row(at: event), let target = row.item else {
-                    if done { break }
-                    continue
-                }
-                if source.folder == nil, target.folder == nil, target.key != nil,
-                   source.parent == target.parent, let table {
-                    let location = table.convert(point, from: nil)
-                    if let position = preview.update(table: table, from: from, over: table.row(at: location),
-                                                     delta: location.y - origin.y) {
-                        if !done { continue }
-                        preview.reset()
-                        if target.key != key { target.move(key, to: position) }
-                        break
-                    }
-                }
-                guard target.key != key else {
-                    if done { break }
-                    continue
-                }
-                let position = target.placement(y: row.convert(point, from: nil).y, height: row.bounds.height)
+            func highlight(_ row: Row, at position: Position) {
                 let inside = position == .inside
-                if !inside && source.parent != target.parent {
-                    if done { break }
-                    continue
-                }
-                if done {
-                    target.move(key, to: position)
-                    break
-                }
                 var rect = row.bounds
                 if !inside {
                     rect.origin.y = position == .after ? rect.maxY - 2 : 0
@@ -214,7 +157,127 @@ struct TreeDragRow: NSViewRepresentable {
                 indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(inside ? 0.25 : 1).cgColor
                 row.addSubview(indicator)
             }
-            return dragging
+            let preview = Preview()
+            let table = rowView.enclosingScrollView?.documentView as? NSTableView
+            let origin = table?.convert(start, from: nil) ?? start
+            let from = table?.row(at: origin) ?? -1
+            // Read the list binding so selected rows outside the viewport travel too.
+            var keys: Set<String> = [key]
+            if source.folder == nil, let selection = item?.selection?.wrappedValue, selection.count > 1 {
+                let location: SessionRowID.Location = source.parent == AppModel.favoritesGroup ? .favorites : .sessions
+                let selected = Set(selection.compactMap { row in
+                    row.location == location ? row.profileID.map { "muty-session:" + $0.uuidString } : nil
+                })
+                if selected.contains(key) { keys = selected }
+            }
+            let group = keys.count > 1
+            if let table, from >= 0 {
+                window.makeFirstResponder(table)
+                if !group && (table.selectedRow != from || table.numberOfSelectedRows != 1) {
+                    table.selectRowIndexes(IndexSet(integer: from), byExtendingSelection: false)
+                }
+            }
+            var badge: NSView?
+            defer { preview.reset(); indicator.removeFromSuperview(); badge?.removeFromSuperview() }
+            var dragging = false
+            let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp, .keyDown]
+            // AppKit may wait indefinitely for mouseUp if we forward mouseDown
+            // after tracking was interrupted. Only pass through a complete click.
+            while window.isVisible && NSApp.isActive && rowView.window === window {
+                guard let event = window.nextEvent(matching: mask, until: Date(timeIntervalSinceNow: 0.1),
+                                                   inMode: .eventTracking, dequeue: false) else {
+                    if NSEvent.pressedMouseButtons & 1 == 0 || !NSApp.isActive { break }
+                    continue
+                }
+                if event.type == .keyDown || event.window !== window { return true }
+                let point = event.locationInWindow
+                if !dragging {
+                    if event.type == .leftMouseUp {
+                        if group, let table, from >= 0, from < table.numberOfRows {
+                            table.selectRowIndexes(IndexSet(integer: from), byExtendingSelection: false)
+                        }
+                        return false
+                    }
+                    dragging = hypot(point.x - start.x, point.y - start.y) >= 4
+                }
+                guard window.nextEvent(matching: mask, until: .distantPast, inMode: .eventTracking, dequeue: true) != nil else { break }
+                guard dragging else { continue }
+                preview.reset()
+                indicator.removeFromSuperview()
+                let done = event.type == .leftMouseUp
+                if group, !done, let content = window.contentView {
+                    if badge == nil {
+                        let label = NSHostingView(rootView: Text("\(keys.count) sessions")
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Color.blue, in: Capsule()).fixedSize().allowsHitTesting(false))
+                        label.setFrameSize(label.fittingSize)
+                        content.addSubview(label, positioned: .above, relativeTo: nil)
+                        badge = label
+                    }
+                    if let badge {
+                        let cursor = content.convert(point, from: nil)
+                        let x = min(cursor.x + 14, content.bounds.maxX - badge.frame.width)
+                        let y = content.isFlipped ? cursor.y + 14 : cursor.y - 14 - badge.frame.height
+                        badge.setFrameOrigin(NSPoint(x: max(content.bounds.minX, x),
+                            y: max(content.bounds.minY, min(y, content.bounds.maxY - badge.frame.height))))
+                    }
+                }
+                if !done { row(at: event)?.enclosingScrollView?.documentView?.autoscroll(with: event) }
+                guard let row = row(at: event), let target = row.item else {
+                    if done { break }
+                    continue
+                }
+                if source.parent != target.parent, target.parent == AppModel.favoritesGroup {
+                    if group {
+                        if done { source.model.moveSessionGroup(keys, into: AppModel.favoritesGroup); break }
+                        highlight(row, at: .inside)
+                        continue
+                    }
+                    guard source.folder == nil,
+                          let profile = source.model.profiles.first(where: { AppModel.TreeItem.session($0).id == key }),
+                          !profile.favorite else {
+                        if done { break }
+                        continue
+                    }
+                    if done {
+                        source.model.toggleFavorite(profile)
+                        break
+                    }
+                    highlight(row, at: .inside)
+                    continue
+                }
+                if source.parent == AppModel.favoritesGroup, target.parent != source.parent || target.key == nil {
+                    if done { break }
+                    continue
+                }
+                if !group, source.folder == nil, target.folder == nil, target.key != nil,
+                   source.parent == target.parent, let table {
+                    let location = table.convert(point, from: nil)
+                    if let position = preview.update(table: table, from: from, over: table.row(at: location),
+                                                     delta: location.y - origin.y) {
+                        if !done { continue }
+                        preview.reset()
+                        if target.key != key { target.move(keys, to: position) }
+                        break
+                    }
+                }
+                guard !keys.contains(target.key ?? "") else {
+                    if done { break }
+                    continue
+                }
+                let position = target.placement(y: row.convert(point, from: nil).y, height: row.bounds.height)
+                if position != .inside && source.parent != target.parent {
+                    if done { break }
+                    continue
+                }
+                if done {
+                    target.move(keys, to: position)
+                    break
+                }
+                highlight(row, at: position)
+            }
+            return true
         }
     }
 }

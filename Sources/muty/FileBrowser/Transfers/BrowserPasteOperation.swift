@@ -39,6 +39,8 @@ struct BrowserPasteOperation {
             sink.update(name: count + "Removing… " + path, bytes: 1, total: nil)
         }
         var moveChoices: [MoveConflictKind: MoveConflictChoice] = [:]
+        let localSMBMove = clipboard.cut && !localOnly && !clipboard.remote && !remote &&
+            (SMBFileSupport.isSMB(destination) || SMBFileSupport.isSMB(clipboard.sourceDirectory.canonicalPath))
         for file in clipboard.files {
             try client.checkCancellation()
             try directory.checkRoute(using: client)
@@ -54,7 +56,10 @@ struct BrowserPasteOperation {
                 return try SFTPClient.localAttributes(path) != nil
             }
             if clipboard.cut && (localOnly || clipboard.remote == remote) && target == file.path { continue }
-            if localOnly && clipboard.cut {
+            if localSMBMove, try exists(target) {
+                target = try self.availableCopyDestination(target, exists: exists)
+            }
+            if (localOnly && clipboard.cut) || localSMBMove {
                 if try self.moveLocalItem(file.path, to: target, client: client, report: report, choices: &moveChoices) {
                     DispatchQueue.main.async { completeMove(file) }
                 }
@@ -222,25 +227,21 @@ struct BrowserPasteOperation {
         let finalTarget = target
         let expectedTarget = replacementID
         let replacing = expectedTarget != nil
-        @MainActor func validateMove() throws {
+        return try DispatchQueue.main.sync {
             try validateEditors(replacing ? [source, finalTarget] : [source], "moving or replacing")
             guard try MoveIdentity.read(source) == sourceID else { throw MutyError("The source changed.") }
             if let expectedTarget, try MoveIdentity.read(finalTarget) != expectedTarget { throw MutyError("The destination changed.") }
-        }
-        let failure: Int32 = try DispatchQueue.main.sync {
-            try validateMove()
             let result = replacing ? Darwin.rename(source, finalTarget) : renamex_np(source, finalTarget, UInt32(RENAME_EXCL))
-            guard result == 0 else { return errno }
+            guard result == 0 else {
+                let failure = errno
+                if failure == EXDEV { throw MutyError("Move across volumes is not supported. Copy the items first, then move the originals to Trash.") }
+                if !replacing && (failure == ENOTSUP || failure == EOPNOTSUPP) {
+                    throw MutyError("This volume can’t safely move “\((source as NSString).lastPathComponent)” without risking an overwrite. Copy it first, then verify the copy before removing the original.")
+                }
+                throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+            }
             recordMove()
-            return 0
+            return true
         }
-        guard failure != 0 else { return true }
-        if failure == EXDEV { throw MutyError("Move across volumes is not supported. Copy the items first, then move the originals to Trash.") }
-        guard !replacing else { throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO) }
-        try SMBFileSupport.fallback(source, finalTarget, failure: failure, check: client.checkCancellation) {
-            try DispatchQueue.main.sync { try validateMove() }
-        }
-        DispatchQueue.main.sync { recordMove() }
-        return true
     }
 }

@@ -1023,6 +1023,7 @@ final class RegressionTests {
         let loaded = try store.load()
         assert(loaded.count == 1 && loaded[0].authentication == .keyAndPassword && loaded[0].keyID == nil)
         assert(!profile.x11Forwarding)
+        assert(profile.allowLegacySHA1 && SessionProfile().allowLegacySHA1)
         var enabled = profile
         enabled.x11Forwarding = true
         let stored = try JSONDecoder().decode(SessionProfile.self, from: JSONEncoder().encode(enabled))
@@ -1032,8 +1033,13 @@ final class RegressionTests {
         assert(restored.x11Forwarding)
         var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(portable)) as! [String: Any]
         legacy.removeValue(forKey: "x11Forwarding")
+        legacy["allowLegacyAESCBC"] = false
         let oldBackup = try JSONDecoder().decode(PortableSession.self, from: JSONSerialization.data(withJSONObject: legacy)).profile(keyID: nil)
         assert(!oldBackup.x11Forwarding)
+        var oldProfile = try JSONSerialization.jsonObject(with: JSONEncoder().encode(profile)) as! [String: Any]
+        oldProfile["allowLegacyAESCBC"] = false
+        let migrated = try JSONDecoder().decode(SessionProfile.self, from: JSONSerialization.data(withJSONObject: oldProfile))
+        assert(migrated.authentication == .password)
     }
     func testFavoriteRowIdentityIsDistinct() {
         let id = UUID()
@@ -1953,9 +1959,9 @@ final class RegressionTests {
         try store.save([profile])
         let model = AppModel(store: store, keychain: LockedCredentials())
         let connection = SSHConnection(profile: profile, manual: true, credentials: LockedCredentials(), deferredStart: true)
-        model.move(profile, to: nil)
+        model.moveSessions([profile.id], to: nil)
         assert(model.currentFolder(for: connection) == nil)
-        model.move(profile, to: "Archive/Prod")
+        model.moveSessions([profile.id], to: "Archive/Prod")
         assert(model.currentFolder(for: connection) == "Archive/Prod")
         let permissions = try FileManager.default.attributesOfItem(atPath: store.file.path)[.posixPermissions] as? Int
         assert(permissions == 0o600)

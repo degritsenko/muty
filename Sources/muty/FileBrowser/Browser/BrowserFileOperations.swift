@@ -20,7 +20,7 @@ enum BrowserFileOperations {
                     guard close(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 }
             case .rename(let source):
-                try SMBFileSupport.renameExclusive(source, target, check: Task.checkCancellation)
+                try SMBFileSupport.renameExclusive(source, target)
             }
         }
 

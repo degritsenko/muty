@@ -426,6 +426,7 @@ final class AppModel {
     }
 
     func sessionsForBulkEdit(_ rows: Set<SessionRowID>) -> [SessionProfile] {
+        guard !rows.isEmpty else { return [] }
         let ids = Set(rows.compactMap(\.profileID))
         let folders = rows.filter { $0.location == .folder }
         return profiles.filter { profile in
@@ -888,7 +889,7 @@ final class AppModel {
         if options.restoreSessions {
             totals.append("\(plan.profiles.count) sessions added")
             messages += plan.profiles.map { "Added session: " + $0.name }
-            messages += backup.sessions.filter { selected.contains($0.id) && plan.existingIDs.contains($0.id) }
+            messages += scope.sessions.filter { plan.existingIDs.contains($0.id) }
                 .map { "Kept existing session: " + $0.name }
             messages.append("Added \(addedFolderCount) folders.")
         }
@@ -989,21 +990,6 @@ final class AppModel {
                              options: RestoreOptions = .init()) throws -> String {
         let plan = try prepareRestore(backup, selected: selected, keyBindings: keyBindings, options: options)
         return try applyRestore(plan)
-    }
-
-    func importSessions(_ imported: [SessionProfile], folders: [String]) throws {
-        guard !readOnly else { throw MutyError("Profiles are read-only.") }
-        var updated = profiles
-        for profile in imported {
-            guard !updated.contains(where: { $0.name == profile.name && $0.folder == profile.folder }) else { continue }
-            updated.append(try profile.validated())
-        }
-        let updatedFolders = Array(Set(emptyFolders + folders)).sorted()
-        try saveCatalog(updated, folders: updatedFolders)
-        let added = updated.count - profiles.count
-        profiles = updated; emptyFolders = updatedFolders
-        showOperationStatus("Import complete: \(added) sessions added, \(imported.count - added) duplicates skipped.",
-                            kind: added < imported.count ? .warning : .success)
     }
 
     private func validateJumpHost(_ p: SessionProfile) throws {
@@ -1109,6 +1095,9 @@ final class AppModel {
         }
     }
 
+    // A canonical folder path cannot start with a slash.
+    nonisolated static let favoritesGroup = "/favorites"
+
     private static func treeGroups(_ profiles: [SessionProfile], _ folders: [String]) -> [String: [TreeItem]] {
         var groups = [String: [TreeItem]]()
         for path in folderPaths(profiles, folders) {
@@ -1116,6 +1105,7 @@ final class AppModel {
             groups[parent, default: []].append(.folder(path))
         }
         for profile in profiles.sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+            if profile.favorite { groups[favoritesGroup, default: []].append(.session(profile)) }
             groups[SessionProfile.canonicalFolder(profile.folder) ?? "", default: []].append(.session(profile))
         }
         return groups
@@ -1166,21 +1156,57 @@ final class AppModel {
         return result
     }
 
-    func reorderTreeItem(_ source: String, relativeTo target: String, after: Bool, in parent: String?) {
-        guard !readOnly, source != target else { return }
+    func reorderTreeItems(_ sources: Set<String>, relativeTo target: String, after: Bool, in parent: String?) {
+        guard !readOnly, !sources.isEmpty, !sources.contains(target) else { return }
         let manual = UserDefaults.standard.bool(forKey: Self.manualOrderKey)
         let visible = sessionTree(manual: manual)[parent ?? "", default: []].map(\.id)
-        var keys = visible
-        guard let from = keys.firstIndex(of: source) else { return }
-        keys.remove(at: from)
+        let moving = visible.filter(sources.contains)
+        guard moving.count == sources.count else { return }
+        var keys = visible.filter { !sources.contains($0) }
         guard let index = keys.firstIndex(of: target) else { return }
-        keys.insert(source, at: index + (after ? 1 : 0))
+        keys.insert(contentsOf: moving, at: index + (after ? 1 : 0))
         guard keys != visible else { return }
         var updated = manualOrder
         updated[parent ?? ""] = keys
         do {
             try saveCatalog(profiles, folders: emptyFolders, order: updated)
             if !manual { UserDefaults.standard.set(true, forKey: Self.manualOrderKey) }
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func moveSessionGroup(_ sources: Set<String>, into folder: String?) {
+        guard !readOnly, !sources.isEmpty else { return }
+        let favorites = folder == Self.favoritesGroup
+        let manual = UserDefaults.standard.bool(forKey: Self.manualOrderKey)
+        let tree = sessionTree(manual: manual)
+        let destination = folder ?? ""
+        guard favorites || folder == nil || folders.contains(destination) else { return }
+        var updated = profiles
+        var moved = Set<String>()
+        for index in profiles.indices {
+            let key = TreeItem.session(profiles[index]).id
+            guard sources.contains(key) else { continue }
+            if favorites { updated[index].favorite = true }
+            else { updated[index].folder = folder }
+            moved.insert(key)
+        }
+        guard moved == sources else { return }
+        var order = manualOrder
+        if manual {
+            // The selection is unordered. Traverse the source tree in display order.
+            var keys = tree[destination, default: []].map(\.id).filter { !sources.contains($0) }
+            func appendSelected(_ parent: String) {
+                for item in tree[parent, default: []] {
+                    if case .folder(let path) = item { appendSelected(path) }
+                    else if sources.contains(item.id) { keys.append(item.id) }
+                }
+            }
+            appendSelected("")
+            order[destination] = keys
+        }
+        do {
+            try saveCatalog(updated, folders: emptyFolders, order: order)
+            profiles = updated
         } catch { errorMessage = error.localizedDescription }
     }
 
@@ -1313,28 +1339,15 @@ final class AppModel {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    func deleteFolder(_ folder: String) {
-        guard !readOnly, confirm("Delete Folder?", text: "All sessions in this folder and its subfolders will be moved to Unfiled. No sessions or passwords will be deleted.") else { return }
+    @discardableResult
+    func moveSessions(_ ids: Set<UUID>, to folder: String?) -> Bool {
+        guard !readOnly, !ids.isEmpty else { return false }
+        let indices = profiles.indices.filter { ids.contains(profiles[$0].id) }
+        guard indices.count == ids.count else { return false }
+        let destination = SessionProfile.canonicalFolder(folder)
         var updated = profiles
-        for index in updated.indices where updated[index].folder == folder || updated[index].folder?.hasPrefix(folder + "/") == true {
-            updated[index].folder = nil
-        }
-        do {
-            let names = folders.filter { $0 != folder && !$0.hasPrefix(folder + "/") }
-            let colors = folderColors.filter { $0.key != folder && !$0.key.hasPrefix(folder + "/") }
-            let icons = folderIcons.filter { $0.key != folder && !$0.key.hasPrefix(folder + "/") }
-            try saveCatalog(updated, folders: names, folderColors: colors, folderIcons: icons)
-            folderColors = colors
-            folderIcons = icons
-            profiles = updated; emptyFolders = names; selectedFolder = nil
-        } catch { errorMessage = error.localizedDescription }
-    }
-
-    func move(_ profile: SessionProfile, to folder: String?) {
-        guard !readOnly, let index = profiles.firstIndex(where: { $0.id == profile.id }) else { return }
-        var updated = profiles
-        updated[index].folder = SessionProfile.canonicalFolder(folder)
-        persist(updated)
+        for index in indices { updated[index].folder = destination }
+        return persist(updated)
     }
 
     @discardableResult
@@ -1352,12 +1365,7 @@ final class AppModel {
         if !draggedFolders.isEmpty {
             return moveDraggedFolders(Set(draggedFolders), sessions: Set(ids), into: folder)
         }
-        guard !ids.isEmpty, ids.allSatisfy({ id in profiles.contains { $0.id == id } }) else { return false }
-        var updated = profiles
-        for index in updated.indices where ids.contains(updated[index].id) {
-            updated[index].folder = SessionProfile.canonicalFolder(folder)
-        }
-        return persist(updated)
+        return moveSessions(Set(ids), to: folder)
     }
 
     private func moveDraggedFolders(_ paths: Set<String>, sessions: Set<UUID>, into destination: String?) -> Bool {

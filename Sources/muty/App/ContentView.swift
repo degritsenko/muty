@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
 import struct SwiftTerm.SearchOptions
 
 struct ContentView: View {
@@ -20,7 +19,6 @@ struct ContentView: View {
     @FocusState private var managerListFocused: Bool
     @ViewState private var favoritesExpanded = true
     @ViewState private var sessionsExpanded = true
-    @ViewState private var rootDropTarget = false
     @ViewState private var folderName = ""
     @ViewState private var renameFolder: String?
     @ViewState private var renameValue = ""
@@ -35,17 +33,6 @@ struct ContentView: View {
     @AppStorage("optionAsMetaKey") private var optionAsMetaKey = true
     @AppStorage("terminalTheme") private var theme = TerminalColorScheme.mutyDark.rawValue
     @AppStorage("terminalFontName") private var fontName = ""
-
-    private var filtered: [SessionProfile] {
-        model.profiles.filter { profile in
-            let matchesFolder: Bool
-            if model.selectedFolder == "__favorites" { matchesFolder = profile.favorite }
-            else { matchesFolder = profile.folder == model.selectedFolder }
-            return matchesFolder && (search.isEmpty ||
-                "\(profile.name) \(profile.endpoint)".localizedCaseInsensitiveContains(search))
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
 
     var body: some View {
         HStack(spacing: 0) {
@@ -255,8 +242,8 @@ struct ContentView: View {
     }
 
     private var managerToolbar: some View {
-        let bulkCount = model.sessionsForBulkEdit(selectedRows).count
-        let profile = selectedRows.count == 1 ? model.profiles.first { $0.id == selectedRows.first?.profileID } : nil
+        let affected = model.sessionsForBulkEdit(selectedRows)
+        let profile = selectedRows.count == 1 && selectedRows.first?.profileID != nil ? affected.first : nil
         return ManagerActionBar(height: 30) {
             Button("New Session", systemImage: "plus") {
                 var profile = SessionProfile()
@@ -271,9 +258,12 @@ struct ContentView: View {
                 if let profile { model.editing = ProfileDraft(profile) }
                 else { model.editSelectedSessions(selectedRows) }
             }
-            .disabled(bulkCount == 0 || model.readOnly)
-            .help(profile == nil ? "Bulk Edit \(bulkCount) Sessions" : "Edit Session")
-            Rectangle().fill(.primary.opacity(0.25)).frame(width: 2, height: 18)
+            .disabled(affected.isEmpty || model.readOnly)
+            .help(profile == nil ? "Bulk Edit \(affected.count) Sessions" : "Edit Session")
+            Capsule()
+                .fill(.primary.opacity(0.5))
+                .frame(width: 2, height: 18)
+                .padding(.horizontal, 7)
             Menu {
                 treeOrderPicker
             } label: {
@@ -338,20 +328,28 @@ struct ContentView: View {
                         }
                         .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
                     } else {
+                        let tree = model.sessionTree(manual: manualOrder)
+                        let favorites = tree[AppModel.favoritesGroup] ?? []
                         DisclosureGroup(isExpanded: $favoritesExpanded) {
-                            ForEach(model.profiles.filter(\.favorite)) { profile in
-                                SessionRow(profile: profile, model: model, textFont: managerTextFont)
-                                    .tag(SessionRowID(profileID: profile.id, location: .favorites))
+                            ForEach(favorites) { item in
+                                if case .session(let profile) = item {
+                                    SessionRow(profile: profile, model: model, textFont: managerTextFont)
+                                        .background(TreeDragRow(key: item.id, parent: AppModel.favoritesGroup, folder: nil, model: model))
+                                        .tag(SessionRowID(profileID: profile.id, location: .favorites))
+                                }
                             }
-                            if !model.profiles.contains(where: \.favorite) {
+                            if favorites.isEmpty {
                                 Text("Mark sessions with a star to add them here.")
                                     .font(.caption).foregroundStyle(.secondary)
+                                    .background(favoritesTarget)
                             }
                         } label: {
                             Label("Favorites", systemImage: "star.fill").font(managerTextFont).foregroundStyle(.yellow).padding(.vertical, 2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(favoritesTarget)
                         }.listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
                         DisclosureGroup(isExpanded: $sessionsExpanded) {
-                            FolderBranch(parent: nil, tree: model.sessionTree(manual: manualOrder), model: model, textFont: managerTextFont, manual: manualOrder, expandedFolders: $expandedFolders)
+                            FolderBranch(parent: nil, tree: tree, model: model, textFont: managerTextFont, expandedFolders: $expandedFolders)
                         } label: {
                             Label { Text("Sessions").font(managerTextFont) } icon: { Image(systemName: "folder.fill").foregroundStyle(.blue) }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -362,11 +360,6 @@ struct ContentView: View {
                                         TreeDragRow(key: nil, parent: nil, folder: nil, model: model)
                                     }
                                 }
-                                .background(rootDropTarget ? Color.accentColor.opacity(0.25) : Color.clear)
-                                .dropDestination(for: String.self) { items, _ in
-                                    model.dropSessions(items, into: nil)
-                                } isTargeted: { rootDropTarget = $0 }
-
                         }.tag(SessionRowID.folder(nil))
                         .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
 
@@ -375,7 +368,7 @@ struct ContentView: View {
                 .id(search)
                 .background {
                     if search.isEmpty && !model.readOnly {
-                        TreeDragRow(key: nil, parent: nil, folder: nil, model: model, monitorOnly: true)
+                        TreeDragRow(key: nil, parent: nil, folder: nil, model: model, selection: $selectedRows)
                     }
                 }
                 .focused($managerListFocused)
@@ -409,14 +402,7 @@ struct ContentView: View {
                             Button("Connect Selected Sessions") {
                                 connectFromManager(model.profiles.filter { selected.contains($0.id) })
                             }
-                        }
-                        if !selected.isEmpty {
-                            Menu("Move to Folder") {
-                                Button("Sessions (Root)") { model.dropSessions(selected.map { "muty-session:" + $0.uuidString }, into: nil) }
-                                ForEach(model.folders, id: \.self) { folder in
-                                    Button(folder) { model.dropSessions(selected.map { "muty-session:" + $0.uuidString }, into: folder) }
-                                }
-                            }.disabled(model.readOnly)
+                            MoveSessionsMenu(model: model, ids: selected)
                         }
                         Button("Bulk Edit Selected Sessions…") { model.editSelectedSessions(ids) }
                             .disabled(model.readOnly || model.sessionsForBulkEdit(ids).isEmpty)
@@ -497,6 +483,10 @@ struct ContentView: View {
                 pasteNotice = nil
                 return .handled
             }
+    }
+
+    private var favoritesTarget: some View {
+        TreeDragRow(key: nil, parent: AppModel.favoritesGroup, folder: nil, model: model)
     }
 
     private func copyFromManager(_ rows: Set<SessionRowID>, cut: Bool) {
@@ -986,6 +976,20 @@ private struct SessionPane: View {
     }
 }
 
+private struct MoveSessionsMenu: View {
+    let model: AppModel
+    let ids: Set<UUID>
+
+    var body: some View {
+        Menu("Move to Folder") {
+            Button("Sessions (Root)") { model.moveSessions(ids, to: nil) }
+            ForEach(model.folders, id: \.self) { folder in
+                Button(folder) { model.moveSessions(ids, to: folder) }
+            }
+        }.disabled(model.readOnly)
+    }
+}
+
 private struct SessionActions: View {
     let profile: SessionProfile
     let model: AppModel
@@ -996,12 +1000,7 @@ private struct SessionActions: View {
         Button(profile.favorite ? "Remove from Favorites" : "Add to Favorites") {
             model.toggleFavorite(profile)
         }.disabled(model.readOnly)
-        Menu("Move to Folder") {
-            Button("Sessions (Root)") { model.move(profile, to: nil) }
-            ForEach(model.folders, id: \.self) { folder in
-                Button(folder) { model.move(profile, to: folder) }
-            }
-        }.disabled(model.readOnly)
+        MoveSessionsMenu(model: model, ids: [profile.id])
         Button("Duplicate Session") { model.duplicate(profile) }.disabled(model.readOnly)
         SessionPasswordAction(profile: profile, model: model)
     }
@@ -1039,10 +1038,6 @@ private struct SessionRow: View {
         }.padding(.vertical, 2).frame(maxWidth: .infinity, alignment: .leading)
             .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
             .contentShape(Rectangle())
-            .draggable("muty-session:" + profile.id.uuidString) {
-                Label { Text(profile.name) } icon: { SessionProfileIcon(profile: profile) }
-                    .padding(8).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-            }
     }
 }
 
@@ -1114,7 +1109,6 @@ private struct FolderBranch: View {
     let tree: [String: [AppModel.TreeItem]]
     let model: AppModel
     let textFont: Font
-    let manual: Bool
     @Binding var expandedFolders: Set<String>
 
     var body: some View {
@@ -1122,7 +1116,7 @@ private struct FolderBranch: View {
             switch item {
             case .session(let profile):
                 SessionRow(profile: profile, model: model, textFont: textFont)
-                    .modifier(TreeDropTarget(row: TreeDragRow(key: item.id, parent: parent, folder: nil, model: model), manual: manual))
+                    .background(TreeDragRow(key: item.id, parent: parent, folder: nil, model: model))
                     .tag(SessionRowID(profileID: profile.id, location: .sessions))
             case .folder(let path):
                 folder(path, key: item.id)
@@ -1134,7 +1128,7 @@ private struct FolderBranch: View {
         DisclosureGroup(isExpanded: Binding(get: { expandedFolders.contains(path) }, set: { expanded in
             if expanded { expandedFolders.insert(path) } else { expandedFolders.remove(path) }
         })) {
-            AnyView(FolderBranch(parent: path, tree: tree, model: model, textFont: textFont, manual: manual, expandedFolders: $expandedFolders))
+            AnyView(FolderBranch(parent: path, tree: tree, model: model, textFont: textFont, expandedFolders: $expandedFolders))
         } label: {
             Label { Text(String(path.split(separator: "/").last ?? "")).font(textFont).lineLimit(1) } icon: {
                 FolderIconView(icon: model.folderIcon(path), color: model.folderColor(path).map(sessionColor) ?? .blue)
@@ -1143,71 +1137,9 @@ private struct FolderBranch: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())
-                .draggable(key)
-                .modifier(TreeDropTarget(row: TreeDragRow(key: key, parent: parent, folder: path, model: model), manual: manual))
+                .background(TreeDragRow(key: key, parent: parent, folder: path, model: model))
         }.tag(SessionRowID.folder(path))
         .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
-    }
-}
-
-private struct TreeDropTarget: ViewModifier {
-    let row: TreeDragRow
-    let manual: Bool
-    @ViewState private var height: CGFloat = 0
-    @ViewState private var position: TreeDragRow.Position?
-
-    func body(content: Content) -> some View {
-        target(content).background(row)
-            .background(position == .inside ? Color.accentColor.opacity(0.25) : .clear)
-    }
-
-    @ViewBuilder private func target(_ content: Content) -> some View {
-        if manual && !row.model.readOnly {
-            content
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-                .overlay(alignment: position == .before ? .top : .bottom) {
-                    if position == .before || position == .after {
-                        Color.accentColor.frame(height: 2).allowsHitTesting(false)
-                    }
-                }
-                .onDrop(of: [.plainText], delegate: TreeDrop(row: row, height: height, position: $position))
-        } else if let folder = row.folder {
-            content
-                .dropDestination(for: String.self) { items, _ in
-                    row.model.dropSessions(items, into: folder)
-                } isTargeted: { position = $0 ? .inside : nil }
-        } else {
-            content
-        }
-    }
-}
-
-private struct TreeDrop: DropDelegate {
-    let row: TreeDragRow
-    let height: CGFloat
-    @Binding var position: TreeDragRow.Position?
-
-    private func placement(_ info: DropInfo) -> TreeDragRow.Position {
-        row.placement(y: info.location.y, height: height)
-    }
-
-    func dropEntered(info: DropInfo) { position = placement(info) }
-    func dropExited(info: DropInfo) { position = nil }
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        position = placement(info)
-        return DropProposal(operation: .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        position = nil
-        let providers = info.itemProviders(for: [.plainText])
-        guard providers.count == 1, let provider = providers.first else { return false }
-        let destination = placement(info)
-        _ = provider.loadTransferable(type: String.self) { result in
-            guard case .success(let value) = result else { return }
-            Task { @MainActor in row.move(value, to: destination) }
-        }
-        return true
     }
 }
 

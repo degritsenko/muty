@@ -195,7 +195,7 @@ final class SFTPClient: @unchecked Sendable {
         })
     }
 
-    func perform<T>(_ action: @escaping (SFTPClient) throws -> T) async throws -> T {
+    func perform<T>(existingChannelOnly: Bool = false, _ action: @escaping (SFTPClient) throws -> T) async throws -> T {
         try Task.checkCancellation()
         return try await withCheckedThrowingContinuation { continuation in
             lock.lock(); let submitted = generation; lock.unlock()
@@ -205,7 +205,13 @@ final class SFTPClient: @unchecked Sendable {
                 busy = true
                 lock.unlock()
                 do {
-                    try checkCancellation(); try connect(); try cleanup()
+                    try checkCancellation()
+                    if existingChannelOnly {
+                        guard initiated else { throw CancellationError() }
+                    } else {
+                        try connect()
+                        try cleanup()
+                    }
                     let result = try action(self)
                     lock.lock(); busy = false; lock.unlock()
                     continuation.resume(returning: result)
@@ -690,7 +696,7 @@ final class SFTPClient: @unchecked Sendable {
         return bytes.overflow ? nil : bytes.partialValue
     }
 
-    private func remoteAvailableBytes(_ path: String) throws -> UInt64? {
+    func remoteAvailableBytes(_ path: String) throws -> UInt64? {
         guard supportsStatVFS else { return nil }
         do {
             let (kind, reply) = try request(200) { $0.string("statvfs@openssh.com"); $0.string(path) }
@@ -982,7 +988,7 @@ final class SFTPClient: @unchecked Sendable {
     }
     func rename(_ old: String, _ new: String, replace: Bool = false) throws {
         if localFilesystem {
-            if !replace { return try SMBFileSupport.renameExclusive(old, new, check: checkCancellation) }
+            if !replace { return try SMBFileSupport.renameExclusive(old, new) }
             guard Darwin.rename(old, new) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             return
         }
@@ -1073,6 +1079,7 @@ final class SFTPClient: @unchecked Sendable {
     }
     private func localCopyStep<T>(_ step: String, path: String, work: () throws -> T) throws -> T {
         do { return try work() }
+        catch let error as LocalCopyCleanupError { throw error }
         catch is CancellationError { throw CancellationError() }
         catch {
             let failure = error as NSError
@@ -1204,7 +1211,10 @@ final class SFTPClient: @unchecked Sendable {
             try checkCancellation(); try beforeCommit?()
             if !a.isSymlink { try SFTPTransferAdapter.validateLocalCopy(source, to: target, directory: a.isDirectory) }
             if !directCopy {
-                try localCopyStep("could not put the copy in its final location", path: target) { try rename(temporary, target, replace: replace) }
+                try localCopyStep("could not put the copy in its final location", path: target) {
+                    if replace { try rename(temporary, target, replace: true) }
+                    else { try SMBFileSupport.publishStagedCopy(temporary, to: target, check: checkCancellation) }
+                }
             }
             if a.isRegular { fileCopied(source) }
         } catch {
@@ -1397,7 +1407,8 @@ final class SFTPClient: @unchecked Sendable {
         let exists = existing != nil
         guard !exists || (replace && existing?.isRegular == true && attrs.isRegular) else { throw MutyError("Destination exists. Folder merging is not supported.") }
         let temporary = local.deletingLastPathComponent().appendingPathComponent(".muty-download-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: temporary) }
+        var published = false
+        defer { if !published { try? FileManager.default.removeItem(at: temporary) } }
         if attrs.isSymlink {
             try downloadLink(remote, to: temporary.path)
             fileCopied?()
@@ -1415,8 +1426,9 @@ final class SFTPClient: @unchecked Sendable {
         if replace && exists {
             guard Darwin.rename(temporary.path, local.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         } else {
-            try SMBFileSupport.renameExclusive(temporary.path, local.path, check: checkCancellation)
+            try SMBFileSupport.publishStagedCopy(temporary.path, to: local.path, check: checkCancellation)
         }
+        published = true
     }
     private func downloadDirectory(_ remote: String, to local: URL, root: String, depth: Int, fileCopied: (() -> Void)?, progress: (String, UInt64, UInt64?) -> Void) throws {
         guard depth < 64 else { throw MutyError("Folder nesting exceeds 64 levels.") }
@@ -1486,23 +1498,6 @@ final class SFTPClient: @unchecked Sendable {
             }
         }
     }
-    func setOwnership(_ path: String, owner: UInt32? = nil, group: UInt32? = nil) throws {
-        try validateDirectoryAncestors(path)
-        guard let attributes = try attributes(path), !attributes.isSymlink,
-              let currentOwner = attributes.owner, let currentGroup = attributes.group else {
-            throw MutyError("Ownership is unavailable or the path is a symbolic link.")
-        }
-        let owner = owner ?? currentOwner
-        let group = group ?? currentGroup
-        if localFilesystem {
-            guard Darwin.chown(path, owner, group) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            return
-        }
-        try status(9) { $0.string(path); $0.u32(2); $0.u32(owner); $0.u32(group) }
-    }
-
     func setPermissions(_ path: String, _ mode: UInt32) throws {
         guard !localFilesystem else { throw MutyError("Local permission changes require a verified file identity.") }
         try validateDirectoryAncestors(path)

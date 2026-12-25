@@ -47,10 +47,6 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     }
 
     var endpoint: String { connectionType == .files ? "Files" : connectionType == .localShell ? "Local Shell" : "\(user)@\(host):\(port)" }
-    var iconSymbol: String {
-        if let icon, SessionIcon(rawValue: icon) != nil { return icon }
-        return connectionType.icon
-    }
 
     init() {}
 

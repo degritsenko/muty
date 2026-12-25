@@ -112,6 +112,15 @@ struct SFTPBrowserView: View {
             }
         }
     }
+    static func freeSpace(_ value: UInt64) -> String {
+        guard value >= 1_000_000_000 else { return value == 0 ? "0 B" : bytes(value) }
+        let unit: UnitInformationStorage = value >= 1_000_000_000_000 ? .terabytes : .gigabytes
+        return Measurement(value: Double(value), unit: UnitInformationStorage.bytes)
+            .converted(to: unit)
+            .formatted(.measurement(width: .abbreviated, usage: .asProvided,
+                                    numberFormatStyle: .number.precision(.fractionLength(1))))
+    }
+
     static func bytes(_ value: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(min(value, UInt64(Int64.max))), countStyle: .file)
     }
@@ -133,6 +142,7 @@ private struct ShowTransfersButton: View {
 }
 
 private struct SFTPFilePane: View {
+    @ViewState private var spaceRefreshID = UUID()
     static let dragType = "local.muty.sftp-items"
     @Bindable var browser: SFTPBrowserModel
     @Bindable var pane: BrowserPaneState
@@ -233,7 +243,7 @@ private struct SFTPFilePane: View {
                 .help("Bring the editor window to the front")
             }
             if let available {
-                Text("\(available == 0 ? "0 B" : SFTPBrowserView.bytes(available)) free").fixedSize()
+                Text("\(SFTPBrowserView.freeSpace(available)) free").fixedSize()
             }
         }
         .font(.system(size: 10)).foregroundStyle(.primary).lineLimit(1)
@@ -789,6 +799,15 @@ private struct SFTPFilePane: View {
             let isSMB = await BrowserLocationsMenu.isSMB(current)
             guard !Task.isCancelled, directory == current else { return }
             smbDirectory = isSMB ? current : nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if watchDirectories { spaceRefreshID = UUID() }
+        }
+        .task(id: watchDirectories ? spaceRefreshID : nil) {
+            guard watchDirectories else { return }
+            do { try await Task.sleep(for: .milliseconds(500)) }
+            catch { return }
+            await browser.refreshAvailableBytes(for: pane)
         }
         .task(id: watchedDirectory) {
             let watchedPath = watchedDirectory
