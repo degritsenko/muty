@@ -218,7 +218,7 @@ struct ConfigurationImportView: View {
                     let restorePlan: AppModel.ConfigurationRestorePlan
                     do {
                         restorePlan = try model.prepareRestore(backup, selected: selection, keyBindings: bindings, options: restore)
-                        guard model.confirm("Restore Backup?", text: restorePlan.summary, action: restorePlan.requiresCredentialApproval ? "Allow and Restore" : "Restore") else { return }
+                        guard confirmRestore(restorePlan) else { return }
                     } catch {
                         self.error = error.localizedDescription
                         return
@@ -236,4 +236,23 @@ struct ConfigurationImportView: View {
             }
         }.padding(SettingsStyle.pageInset).frame(width: 680, height: 560)
     }
+}
+
+@MainActor private func confirmRestore(_ plan: AppModel.ConfigurationRestorePlan) -> Bool {
+    let alert = NSAlert()
+    alert.messageText = "Restore Backup?"
+    let screen = NSApp.keyWindow?.screen ?? NSScreen.main
+    let height = min(360, (screen?.visibleFrame.height ?? 720) * 0.45)
+    let details = Text(verbatim: plan.summary)
+        .lineSpacing(3)
+        .textSelection(.enabled)
+        .frame(width: 440, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    let contentHeight = min(height, NSHostingView(rootView: details).fittingSize.height)
+    let content = NSHostingView(rootView: ScrollView { details }.frame(width: 464, height: contentHeight))
+    content.setFrameSize(content.fittingSize)
+    alert.accessoryView = content
+    alert.addButton(withTitle: plan.requiresCredentialApproval ? "Allow and Restore" : "Restore")
+    alert.addButton(withTitle: "Cancel")
+    return alert.runWithoutAnimation() == .alertFirstButtonReturn
 }

@@ -743,7 +743,7 @@ final class AppModel {
         let externalBindings = Set(plan.profiles.compactMap(\.keyID))
             .intersection(keyLibrary.keys.filter { !$0.imported }.map(\.id))
         for id in externalBindings { try keyLibrary.verifyExternalBinding(id) }
-        var credentialLinks: [String] = []
+        var credentialLinkCount = 0
         var updated = profiles + plan.profiles
         var restored = 0
         if scope.hasSecrets {
@@ -755,12 +755,12 @@ final class AppModel {
                         if isNew || (options.linkExistingCredentials && updated[match].authentication.supportsPassword &&
                                      (options.replacePasswords || (updated[match].credentialID == nil && ownPassword == nil))) {
                             let destination = updated[match]
-                            if !options.replacePasswords, let local = before?.credentials.first(where: { $0.id == linked }),
+                            if !options.replacePasswords, before?.credentials.contains(where: { $0.id == linked }) == true,
                                !profiles.contains(where: {
                                    $0.credentialID == linked && $0.host.utf8.elementsEqual(destination.host.utf8) &&
                                    $0.port == destination.port && $0.jumpHostID == destination.jumpHostID
                                }) {
-                                credentialLinks.append("\(local.title) → \(local.username)@\(destination.host):\(destination.port)")
+                                credentialLinkCount += 1
                             }
                             updated[match].credentialID = linked
                             updated[match].savePassword = false
@@ -847,12 +847,13 @@ final class AppModel {
         if !records.isEmpty {
             summaryLines.append("SSH keys: \(records.count) managed copies will be added, including \(records.filter { $0.passphraseID != nil }.count) saved passphrases.")
         }
-        if !credentialLinks.isEmpty {
-            summaryLines.insert("Allow these servers to use saved local credentials?\n" + credentialLinks.joined(separator: "\n"), at: 0)
-        }
         if scope.hasSecrets {
             summaryLines.append("Passwords: \(addedPasswords) will be added; \(replacedPasswords) replaced; \(keptPasswords) kept.")
             summaryLines.append("Password counts include session passwords and shared credentials.")
+        }
+        if credentialLinkCount > 0 {
+            let sessions = credentialLinkCount == 1 ? "1 session" : "\(credentialLinkCount) sessions"
+            summaryLines.append("Shared credentials: allow \(sessions) to use credentials already saved on this Mac?")
         }
         if !changedSharedPasswords.isEmpty {
             let selectedExistingIDs = Set(scope.sessions.compactMap { entry -> UUID? in
@@ -914,7 +915,8 @@ final class AppModel {
             vaultChange = nil
         }
         return ConfigurationRestorePlan(
-            summary: summaryLines.joined(separator: "\n\n"), requiresCredentialApproval: !credentialLinks.isEmpty,
+            summary: summaryLines.joined(separator: "\n"),
+            requiresCredentialApproval: credentialLinkCount > 0,
             settings: settings, highlights: highlights,
             restoredManualMode: restoredMode, source: restoreCatalog,
             catalog: ProfileCatalog(profiles: updated, folders: folders, folderColors: restoredFolderColors,
@@ -1027,7 +1029,7 @@ final class AppModel {
         guard !p.savePassword || !password.isEmpty || old?.savePassword == true else {
             throw MutyError("Enter a password or disable password saving.")
         }
-        if changed && p.savePassword && password.isEmpty && !reuse {
+        if p.savePassword && password.isEmpty && !reuse, let old, !p.sameSSHAccount(as: old) {
             throw MutyError("For a new destination, enter a password or explicitly allow reusing the current password.")
         }
         guard password.utf8.count <= 1023, !password.contains("\n"), !password.contains("\r"), !password.contains("\0") else {

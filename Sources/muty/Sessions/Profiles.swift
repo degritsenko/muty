@@ -153,9 +153,14 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         return path.isEmpty ? nil : path
     }
 
+    func sameSSHAccount(as other: SessionProfile) -> Bool {
+        connectionType.usesSSH && other.connectionType.usesSSH &&
+            host == other.host && port == other.port && user == other.user
+    }
+
     func sameDestination(as other: SessionProfile) -> Bool {
-        if connectionType.usesSSH && other.connectionType.usesSSH {
-            return host == other.host && port == other.port && user == other.user && jumpHostID == other.jumpHostID
+        if connectionType.usesSSH {
+            return sameSSHAccount(as: other) && jumpHostID == other.jumpHostID
         }
         return connectionType == other.connectionType
     }

@@ -205,7 +205,7 @@ struct ProfileEditor: View {
                             Text("")
                             HStack {
                                 ChangeSessionPasswordButton(model: model, profile: original)
-                                    .disabled(!profile.sameDestination(as: original) || Int(port) != original.port)
+                                    .disabled(!profile.sameSSHAccount(as: original) || Int(port) != original.port)
                                 Button("Forget Saved Password…") {
                                     if model.forgetSavedPassword(original) {
                                         profile.savePassword = false
@@ -377,7 +377,7 @@ struct ProfileEditor: View {
                             guard let number = Int(port) else { page = "Connection"; throw MutyError("Enter a valid port.") }
                             updated.port = number
                         }
-                        let changed = draft.original.map { !updated.sameDestination(as: $0) } ?? false
+                        let changed = draft.original.map { !updated.sameSSHAccount(as: $0) } ?? false
                         if !updated.authentication.supportsPassword || changed { updated.savePassword = false }
                         if !updated.authentication.supportsPassword { updated.credentialID = nil }
                         if !updated.authentication.supportsKey { updated.keyID = nil; updated.identityFile = nil }

@@ -104,17 +104,19 @@ struct TreeDragRow: NSViewRepresentable {
                 moved.removeAll(keepingCapacity: true)
             }
 
-            func update(table: NSTableView, from: Int, over: Int, delta: CGFloat) -> Position? {
+            func update(table: NSTableView, from: Int, over: Int, delta: CGFloat,
+                        folderEdge: Position?) -> Position? {
                 guard from >= 0, over >= 0, table.isFlipped,
                       let row = table.rowView(atRow: from, makeIfNecessary: false) else { return nil }
                 let rect = table.rect(ofRow: from)
                 let visible = table.visibleRect
                 let dy = min(max(0, visible.maxY - rect.maxY), max(min(0, visible.minY - rect.minY), delta))
                 let target = table.rect(ofRow: over)
-                let after = rect.maxY + dy > target.midY
-                let before = rect.minY + dy < target.midY
-                let insertion = over > from ? over + (after ? 1 : 0) : over + (before ? 0 : 1)
-                let distance = over == from ? 0 : abs(table.rect(ofRow: from + (over > from ? 1 : -1)).minY - rect.minY)
+                let movingDown = over > from
+                let edge = (movingDown ? rect.maxY : rect.minY) + dy
+                let position = folderEdge ?? (edge > target.midY ? Position.after : .before)
+                let insertion = over + (position == .after ? 1 : 0)
+                let distance = over == from ? 0 : abs(table.rect(ofRow: from + (movingDown ? 1 : -1)).minY - rect.minY)
                 func shift(_ view: NSTableRowView, by offset: CGFloat) {
                     moved.append((view, view.frame.minY))
                     view.setFrameOrigin(NSPoint(x: view.frame.minX, y: view.frame.minY + offset))
@@ -137,8 +139,24 @@ struct TreeDragRow: NSViewRepresentable {
                         shift(neighbor, by: index > from ? -distance : distance)
                     }
                 }
-                return over > from ? (after ? .after : .before) : (before ? .before : .after)
+                return position
             }
+        }
+
+        private func makeBadge(count: Int) -> NSView {
+            let label = NSTextField(labelWithString: "\(count) sessions")
+            label.font = .systemFont(ofSize: 12, weight: .semibold)
+            label.textColor = .white
+            label.sizeToFit()
+            label.setFrameOrigin(NSPoint(x: 9, y: 4))
+            let pill = NSView(frame: NSRect(x: 0, y: 0, width: label.frame.width + 18,
+                                            height: label.frame.height + 8))
+            pill.wantsLayer = true
+            pill.layer?.backgroundColor = NSColor.systemBlue.cgColor
+            pill.layer?.cornerRadius = pill.frame.height / 2
+            pill.layer?.zPosition = 1
+            pill.addSubview(label)
+            return pill
         }
 
         private func track(_ source: TreeDragRow, rowView: Row, in window: NSWindow, from down: NSEvent) -> Bool {
@@ -178,7 +196,11 @@ struct TreeDragRow: NSViewRepresentable {
                 }
             }
             var badge: NSView?
-            defer { preview.reset(); indicator.removeFromSuperview(); badge?.removeFromSuperview() }
+            defer {
+                preview.reset()
+                indicator.removeFromSuperview()
+                badge?.removeFromSuperview()
+            }
             var dragging = false
             let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp, .keyDown]
             // AppKit may wait indefinitely for mouseUp if we forward mouseDown
@@ -205,25 +227,19 @@ struct TreeDragRow: NSViewRepresentable {
                 preview.reset()
                 indicator.removeFromSuperview()
                 let done = event.type == .leftMouseUp
-                if group, !done, let content = window.contentView {
+                if !done { row(at: event)?.enclosingScrollView?.documentView?.autoscroll(with: event) }
+                if group, !done, let table {
+                    let pill = badge ?? makeBadge(count: keys.count)
+                    let cursor = table.convert(point, from: nil)
+                    let area = table.visibleRect
+                    pill.setFrameOrigin(NSPoint(
+                        x: max(area.minX, min(cursor.x + 14, area.maxX - pill.frame.width)),
+                        y: max(area.minY, min(cursor.y + 14, area.maxY - pill.frame.height))))
                     if badge == nil {
-                        let label = NSHostingView(rootView: Text("\(keys.count) sessions")
-                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(.white)
-                            .padding(.horizontal, 9).padding(.vertical, 4)
-                            .background(Color.blue, in: Capsule()).fixedSize().allowsHitTesting(false))
-                        label.setFrameSize(label.fittingSize)
-                        content.addSubview(label, positioned: .above, relativeTo: nil)
-                        badge = label
-                    }
-                    if let badge {
-                        let cursor = content.convert(point, from: nil)
-                        let x = min(cursor.x + 14, content.bounds.maxX - badge.frame.width)
-                        let y = content.isFlipped ? cursor.y + 14 : cursor.y - 14 - badge.frame.height
-                        badge.setFrameOrigin(NSPoint(x: max(content.bounds.minX, x),
-                            y: max(content.bounds.minY, min(y, content.bounds.maxY - badge.frame.height))))
+                        table.addSubview(pill, positioned: .above, relativeTo: nil)
+                        badge = pill
                     }
                 }
-                if !done { row(at: event)?.enclosingScrollView?.documentView?.autoscroll(with: event) }
                 guard let row = row(at: event), let target = row.item else {
                     if done { break }
                     continue
@@ -251,11 +267,14 @@ struct TreeDragRow: NSViewRepresentable {
                     if done { break }
                     continue
                 }
-                if !group, source.folder == nil, target.folder == nil, target.key != nil,
+                let position = target.placement(y: row.convert(point, from: nil).y, height: row.bounds.height)
+                let otherFolder = target.folder != nil && target.key != key
+                if !group, target.key != nil, !otherFolder || position != .inside,
                    source.parent == target.parent, let table {
                     let location = table.convert(point, from: nil)
                     if let position = preview.update(table: table, from: from, over: table.row(at: location),
-                                                     delta: location.y - origin.y) {
+                                                     delta: location.y - origin.y,
+                                                     folderEdge: otherFolder ? position : nil) {
                         if !done { continue }
                         preview.reset()
                         if target.key != key { target.move(keys, to: position) }
@@ -266,7 +285,6 @@ struct TreeDragRow: NSViewRepresentable {
                     if done { break }
                     continue
                 }
-                let position = target.placement(y: row.convert(point, from: nil).y, height: row.bounds.height)
                 if position != .inside && source.parent != target.parent {
                     if done { break }
                     continue

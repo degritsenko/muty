@@ -479,6 +479,10 @@ private struct SFTPFilePane: View {
                                             request: focusRequest,
                                             canFocus: { visible && browser.activePaneRemote == remote },
                                             submit: submitCreation, cancel: cancelCreation)
+                            .background(OutsideClickObserver(active: visible && !creating) { eventNumber in
+                                // Ignore temporary window deactivation while the Rename menu closes.
+                                if eventNumber >= 0 { dismissRename() }
+                            })
                             .accessibilityLabel("Rename item")
                     } else {
                         TruncatedFileName(name: file.name)
@@ -744,10 +748,14 @@ private struct SFTPFilePane: View {
             if !values.isSubset(of: previous) { browser.activePaneRemote = remote }
         }
         .onChange(of: browser.activePaneRemote) { _, active in
-            if active != remote { pendingPreview = nil; returnFocusAfterCreation = false; directoryFocusRequest = nil }
+            if active != remote {
+                dismissRename()
+                pendingPreview = nil; returnFocusAfterCreation = false; directoryFocusRequest = nil
+            }
         }
         .onChange(of: visible) { _, value in
             if !value {
+                dismissRename()
                 returnFocusAfterCreation = false
                 previewURL = nil
                 pendingPreview = nil
@@ -918,14 +926,19 @@ private struct SFTPFilePane: View {
         focusTarget = file.id
         focusRequest = UUID()
     }
-    private func clearCreation() {
+    private func dismissRename() {
+        guard renaming != nil, !creating else { return }
+        clearCreation(keepSelection: true)
+    }
+
+    private func clearCreation(keepSelection: Bool = false) {
         let previous = renaming?.id
         renaming = nil
         newItemRequest = nil; creationName = ""; creationError = nil
         creating = false; returnFocusAfterCreation = false
         focusRequest = nil
         if focusTarget == previous { focusTarget = nil }
-        if let previous { selection.wrappedValue.remove(previous) }
+        if let previous, !keepSelection { selection.wrappedValue.remove(previous) }
     }
     private func cancelCreation() {
         guard !creating else { return }
@@ -967,6 +980,11 @@ private struct SFTPFilePane: View {
             } catch {
                 guard creationID == id, directory == expectedDirectory else { return }
                 creating = false
+                if original != nil && !returnFocusAfterCreation {
+                    dismissRename()
+                    browser.error = error.localizedDescription
+                    return
+                }
                 creationError = error.localizedDescription
                 if original == nil { nameFocused = true }
                 else if visible && browser.activePaneRemote == remote { focusTarget = id; focusRequest = UUID() }
