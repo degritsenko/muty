@@ -8,22 +8,31 @@ enum TextDocumentReadError: LocalizedError {
 }
 
 struct RemoteTextSnapshot: Equatable {
-    static let maximumBytes: UInt64 = 1_048_576
+    static let maximumBytes: UInt64 = 5 * 1024 * 1024
+    static let limitMessage = "The editor supports files up to \(maximumBytes / 1024 / 1024) MiB."
+    let text: String
+    private let lineEnding: String
     let bytes: Data
     let attributes: SFTPAttributes
     init(bytes: Data, attributes: SFTPAttributes) throws {
-        guard bytes.count <= Self.maximumBytes else { throw MutyError("The editor supports files up to 1 MiB.") }
+        guard bytes.count <= Self.maximumBytes else { throw MutyError(RemoteTextSnapshot.limitMessage) }
         guard let text = String(data: bytes, encoding: .utf8),
               !text.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else {
             throw MutyError("Only UTF-8 text files can be opened. Binary files are not supported.")
         }
         self.bytes = bytes; self.attributes = attributes
+        let decoded = bytes.starts(with: [0xef, 0xbb, 0xbf]) ? String(decoding: bytes.dropFirst(3), as: UTF8.self) : text
+        if decoded.utf8.contains(13) {
+            lineEnding = decoded.contains("\r\n") ? "\r\n" : "\r"
+            self.text = decoded.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            lineEnding = "\n"
+            self.text = decoded
+        }
     }
     private var hasBOM: Bool { bytes.starts(with: [0xef, 0xbb, 0xbf]) }
-    private var originalText: String { String(decoding: hasBOM ? bytes.dropFirst(3) : bytes[...], as: UTF8.self) }
-    var text: String { originalText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n") }
     func encode(_ text: String) -> Data {
-        let lineEnding = originalText.contains("\r\n") ? "\r\n" : originalText.contains("\r") ? "\r" : "\n"
+        if !hasBOM && lineEnding == "\n" && !text.utf8.contains(13) { return Data(text.utf8) }
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         var result = hasBOM ? Data([0xef, 0xbb, 0xbf]) : Data()
         result.append(Data(normalized.replacingOccurrences(of: "\n", with: lineEnding).utf8))
@@ -339,6 +348,11 @@ struct RemoteTextConflict: LocalizedError {
     private func save(closeAfter: Bool = false) {
         guard !saving, !disconnected, !readOnly, dirty else { return }
         let data = snapshot.encode(editor.string), expected = snapshot
+        guard data.count <= RemoteTextSnapshot.maximumBytes else {
+            message.stringValue = RemoteTextSnapshot.limitMessage
+            update()
+            return
+        }
         saving = true; message.stringValue = "Saving…"; update()
         Task { [self] in
             do {

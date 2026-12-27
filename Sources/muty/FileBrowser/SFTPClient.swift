@@ -310,7 +310,18 @@ final class SFTPClient: @unchecked Sendable {
         if !value { lock.broadcast() }
         lock.unlock()
     }
+    // A mounted share in the local SFTP pane must never be routed through SSH.
+    private weak var cancellationOwner: SFTPClient?
+
+    func localTransferClient() -> SFTPClient {
+        if localFilesystem { return self }
+        let local = SFTPClient(localFilesystem: true, arguments: [])
+        local.cancellationOwner = self
+        return local
+    }
+
     func checkCancellation() throws {
+        try cancellationOwner?.checkCancellation()
         lock.lock()
         while paused && !cancelled && !closed { lock.wait() }
         let stop = cancelled || closed
@@ -1512,7 +1523,7 @@ final class SFTPClient: @unchecked Sendable {
             throw TextDocumentReadError.nonRegularFile
         }
         guard let size = before.size, size <= RemoteTextSnapshot.maximumBytes else {
-            throw MutyError("The editor supports files up to 1 MiB.")
+            throw MutyError(RemoteTextSnapshot.limitMessage)
         }
         let directory = try Self.documentTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1643,7 +1654,7 @@ final class SFTPClient: @unchecked Sendable {
         defer { if initiated { try? close(remoteHandle) } }
         let expectedSize = opened.size ?? size
         if let maximumBytes, let expectedSize, expectedSize > maximumBytes {
-            throw MutyError("The editor supports files up to 1 MiB.")
+            throw MutyError(RemoteTextSnapshot.limitMessage)
         }
         var offset: UInt64 = 0
         progress((remote as NSString).lastPathComponent, 0, size)
@@ -1663,7 +1674,7 @@ final class SFTPClient: @unchecked Sendable {
                     guard kind == 103 else { throw MutyError("Invalid SFTP data response.") }
                     let data = try response.string()
                     guard !data.isEmpty, data.count <= 32768, offset <= UInt64.max - UInt64(data.count) else { throw MutyError("Invalid SFTP file data.") }
-                    if let maximumBytes, offset + UInt64(data.count) > maximumBytes { throw MutyError("The editor supports files up to 1 MiB.") }
+                    if let maximumBytes, offset + UInt64(data.count) > maximumBytes { throw MutyError(RemoteTextSnapshot.limitMessage) }
                     try file.write(contentsOf: data); offset += UInt64(data.count)
                     progress((remote as NSString).lastPathComponent, offset, size)
                 } catch let error as SFTPStatus where error.code == 1 { break }

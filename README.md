@@ -20,6 +20,10 @@ Native SSH and SFTP client for macOS. Built with SwiftUI and SwiftTerm, powered 
 
 Use **⌘⇧K** to find a saved session and **⌘⌥←** or **⌘⌥→** to switch between split panes. The terminal, SFTP and tunnels share one connection to the destination. The SSH and SFTP status bar shows total traffic and lets you manage tunnels. RTT measures the round trip to the destination over SSH and disappears if no reply is available. With a jump host, RTT covers both hops while traffic counters cover the TCP connection between your Mac and the jump host.
 
+In Session Manager, choose **Arrange Tree → Manual Order** to reorder sessions and folders. Select multiple sessions with ⌘ or Shift, release the modifier and drag a selected row to move the group. Drag sessions to **Favorites** to keep them in their original folders and add shortcuts.
+
+**Auto reconnect** retries an interrupted SSH connection once when the network is available. Changing only the jump host keeps the saved password for the target account.
+
 muty supports passwords, private keys, key plus password and multi-round keyboard-interactive authentication, including PAM password changes and one-time codes. SSH agent authentication is unsupported.
 
 Legacy SHA-1 and AES-CBC compatibility is enabled by default for older SSH devices, with modern algorithms preferred. Right-click the connection status bar to see negotiated algorithms and orange **Legacy** indicators.
@@ -40,15 +44,17 @@ Enable SFTP in an SSH session to open the two-pane SFTP browser. It shares the t
 
 Two-pane local file manager with copy/move, built-in editing, and access to cloud folders and mounted SMB shares. Open with **⌘⇧L** or **New Files Tab**. Local bookmarks are shared with SFTP’s Local pane. Saved Files profiles support starting folders and autostart.
 
+When moving between volumes, including mounted SMB shares, Files copies each item and checks the copy before removing the source. If cleanup stops partway through a folder, check both locations before retrying.
+
 In **View**, choose **Swap Panes** (⇧⌘S) to exchange both panes, including their selection, sorting, filters and history. **Equalize Panes** (⇧⌘E) opens the active folder in the opposite pane. Use Back there to return to the previous folder. Neither command copies files.
 
 If a local save fails because of permissions, Files can offer **Save as Administrator**. Review the destination before approving the macOS prompt.
 
 ## Files and SFTP shortcuts
 
-Press **Space** to preview text, **⌘I** for properties or **⌘R** to refresh. Text previews show up to 256 KiB. Use **View → Filter Names** (⌘F) to filter the current folder and **View → Show Hidden Files** (⇧⌘.) to toggle hidden items.
+Press **Space** to preview text, **⌘I** for properties or **⌘R** to refresh. Text previews show the first 5 MiB. Search covers only the displayed text. The built-in editor opens UTF-8 files up to 5 MiB. Use **View → Filter Names** (⌘F) to filter the current folder and **View → Show Hidden Files** (⇧⌘.) to toggle hidden items.
 
-In both Files and SFTP, click a folder in the path bar to navigate, press **⌘⇧G** to type a path or **F2** to rename an item. Each pane shows the size of selected files and free space when available. Remote free space requires the `statvfs@openssh.com` extension.
+In both Files and SFTP, click a folder in the path bar to navigate, press **⌘⇧G** to type a path, use **Tab** to complete it or press **F2** to rename an item. Press Return to apply a rename or Escape to cancel. Clicking outside the name field also cancels the edit. Each pane shows the size of selected files and free space when available. Remote free space requires the `statvfs@openssh.com` extension.
 
 ## Host keys
 

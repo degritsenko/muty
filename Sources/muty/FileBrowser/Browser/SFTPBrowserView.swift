@@ -17,7 +17,7 @@ struct SFTPBrowserView: View {
                         HSplitView {
                             SFTPFilePane(browser: browser, pane: browser.left, remote: false, title: browser.leftTitle, visible: visible, watchDirectories: watchDirectories ?? visible, previewItem: $previewItem)
                                 .id(ObjectIdentifier(browser.left))
-                                .background(SFTPDividerCursor(enabled: visible, startsCentered: browser.localOnly))
+                                .background(SFTPDividerCursor(enabled: visible))
                             SFTPFilePane(browser: browser, pane: browser.right, remote: true, title: browser.localOnly ? browser.rightTitle : endpoint, visible: visible, watchDirectories: watchDirectories ?? visible, previewItem: $previewItem)
                                 .id(ObjectIdentifier(browser.right))
                         }

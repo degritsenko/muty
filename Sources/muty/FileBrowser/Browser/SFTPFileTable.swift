@@ -224,12 +224,7 @@ struct SFTPTableConfiguration: NSViewRepresentable {
                             let handles = SFTPColumnResizeHandles(frame: header.bounds)
                             handles.autoresizingMask = [.width, .height]
                             handles.table = table
-                            handles.widthsKey = self.autosaveKey + "-widths"
-                            if let widths = UserDefaults.standard.array(forKey: handles.widthsKey) as? [Double], widths.count == table.tableColumns.count {
-                                for (column, width) in zip(table.tableColumns, widths) {
-                                    column.width = min(column.maxWidth, max(column.minWidth, CGFloat(width)))
-                                }
-                            }
+                            handles.restoreWidths(in: table)
                             header.addSubview(handles)
                         }
                         table.sizeToFit()
@@ -281,7 +276,27 @@ struct SFTPTableConfiguration: NSViewRepresentable {
 // Leave header clicks to AppKit while making each column boundary easier to grab.
 private final class SFTPColumnResizeHandles: NSView {
     weak var table: NSTableView?
-    var widthsKey = ""
+    private let widthsKey = "muty-file-columns-widths"
+
+    func restoreWidths(in table: NSTableView) {
+        // Only Name stretches. Prefer explicit user widths over AppKit's per-pane autosave.
+        let columns = table.tableColumns.dropFirst()
+        let defaults = UserDefaults.standard
+        var widths = defaults.array(forKey: widthsKey) as? [Double]
+        if widths == nil {
+            for remote in [false, true] {
+                let key = SFTPFileTableIdentity.name(remote: remote) + "-widths"
+                if let saved = defaults.array(forKey: key) as? [Double], saved.count == table.tableColumns.count {
+                    widths = Array(saved.dropFirst())
+                    break
+                }
+            }
+        }
+        for (column, width) in zip(columns, widths ?? [64, 116]) {
+            column.width = min(column.maxWidth, max(column.minWidth, CGFloat(width)))
+        }
+    }
+
     private let reach: CGFloat = 7
     private var eventMonitor: Any?
     private var dragIndex: Int?
@@ -377,7 +392,7 @@ private final class SFTPColumnResizeHandles: NSView {
     override func mouseUp(with event: NSEvent) {
         guard let table, dragIndex != nil else { return }
         dragIndex = nil
-        UserDefaults.standard.set(table.tableColumns.map { Double($0.width) }, forKey: widthsKey)
+        UserDefaults.standard.set(table.tableColumns.dropFirst().map { Double($0.width) }, forKey: widthsKey)
         updateTrackingAreas()
         window?.invalidateCursorRects(for: self)
     }

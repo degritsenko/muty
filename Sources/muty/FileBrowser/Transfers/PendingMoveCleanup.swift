@@ -42,6 +42,14 @@ struct PendingMoveCleanup {
     // Timestamps and directory sizes are not portable across filesystems.
     mutating func verifyCopy(using client: SFTPClient) throws {
         let copy = try snapshotTarget(using: client)
+        try Self.verifyStructure(sourceSnapshot, from: source, copy: copy, at: target, client: client)
+        try verifyContents(copy, using: client)
+        // Only a verified target may authorize a later cleanup retry.
+        targetSnapshot = copy
+    }
+
+    static func verifyStructure(_ sourceSnapshot: [String: BrowserFile], from source: String,
+                                copy: [String: BrowserFile], at target: String, client: SFTPClient) throws {
         guard !copy.isEmpty else { throw MutyError("The saved copy is missing.") }
         let mismatch = MutyError("The saved copy differs from the source. The source was kept.")
         guard copy.count == sourceSnapshot.count else { throw mismatch }
@@ -56,9 +64,6 @@ struct PendingMoveCleanup {
                 guard let size = entry.size, saved.size == size else { throw mismatch }
             }
         }
-        try verifyContents(copy, using: client)
-        // Only a verified target may authorize a later cleanup retry.
-        targetSnapshot = copy
     }
 
     private func verifyContents(_ copy: [String: BrowserFile], using client: SFTPClient, retry: Bool = false) throws {
@@ -123,10 +128,41 @@ enum SFTPMoveVerification {
                            size: a.size, modified: a.modified, localIdentity: a.localIdentity, moveLinkTarget: target)
     }
 
+    static func sameContents(_ source: String, _ target: String, size: UInt64,
+                             checkCancellation: () throws -> Void) throws -> Bool {
+        func openFile(_ path: String) throws -> FileHandle {
+            let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == size else {
+                throw POSIXError(.EINVAL)
+            }
+            return handle
+        }
+        let input = try openFile(source)
+        defer { try? input.close() }
+        let output = try openFile(target)
+        defer { try? output.close() }
+        var remaining = size
+        while remaining > 0 {
+            try checkCancellation()
+            let count = Int(min(remaining, 262144))
+            let matches = try autoreleasepool {
+                guard let bytes = try input.read(upToCount: count), bytes.count == count else { return false }
+                return try output.read(upToCount: count) == bytes
+            }
+            guard matches else { return false }
+            remaining -= UInt64(count)
+        }
+        return true
+    }
+
     static func remove(_ expected: [BrowserFile], allowMissing: Bool, checkCancellation: () throws -> Void,
-                       progress: (String) -> Void) throws {
+                       verifyDestination: (BrowserFile) throws -> Void = { _ in }, progress: (String) -> Void) throws {
         for entry in expected.sorted(by: { $0.path.count > $1.path.count }) {
             try checkCancellation()
+            try verifyDestination(entry)
             guard let current = try inspect(URL(fileURLWithPath: entry.path, isDirectory: entry.isDirectory)) else {
                 if allowMissing { continue }
                 throw POSIXError(.ENOENT)

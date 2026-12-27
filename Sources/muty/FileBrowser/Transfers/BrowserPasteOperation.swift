@@ -227,14 +227,14 @@ struct BrowserPasteOperation {
         let finalTarget = target
         let expectedTarget = replacementID
         let replacing = expectedTarget != nil
-        return try DispatchQueue.main.sync {
+        let renamed = try DispatchQueue.main.sync {
             try validateEditors(replacing ? [source, finalTarget] : [source], "moving or replacing")
             guard try MoveIdentity.read(source) == sourceID else { throw MutyError("The source changed.") }
             if let expectedTarget, try MoveIdentity.read(finalTarget) != expectedTarget { throw MutyError("The destination changed.") }
             let result = replacing ? Darwin.rename(source, finalTarget) : renamex_np(source, finalTarget, UInt32(RENAME_EXCL))
             guard result == 0 else {
                 let failure = errno
-                if failure == EXDEV { throw MutyError("Move across volumes is not supported. Copy the items first, then move the originals to Trash.") }
+                if failure == EXDEV && !replacing { return false }
                 if !replacing && (failure == ENOTSUP || failure == EOPNOTSUPP) {
                     throw MutyError("This volume can’t safely move “\((source as NSString).lastPathComponent)” without risking an overwrite. Copy it first, then verify the copy before removing the original.")
                 }
@@ -242,6 +242,67 @@ struct BrowserPasteOperation {
             }
             recordMove()
             return true
+        }
+        if !renamed {
+            try moveAcrossVolumes(source, to: finalTarget, expected: sourceID, client: client, report: report)
+            DispatchQueue.main.sync { recordMove() }
+        }
+        return true
+    }
+
+    private func moveAcrossVolumes(_ source: String, to target: String, expected: MoveIdentity,
+                                   client: SFTPClient, report: (String, UInt64, UInt64?) -> Void) throws {
+        let local = client.localTransferClient()
+        let parent = (source as NSString).deletingLastPathComponent
+        guard source != "/", try MoveIdentity.read(parent)?.device == expected.device else {
+            throw MutyError("A mounted volume itself cannot be moved. Select its contents instead.")
+        }
+        let original = try PendingMoveCleanup.snapshot(source, remote: false, client: local)
+        guard try MoveIdentity.read(source) == expected,
+              original.values.allSatisfy({ $0.localIdentity?.device == expected.device }) else {
+            throw MutyError("The source changed or contains another mounted volume.")
+        }
+        try local.upload(URL(fileURLWithPath: source), to: target, replace: false, progress: report)
+
+        var removing = false
+        do {
+            let copy = try PendingMoveCleanup.snapshot(target, remote: false, client: local)
+            try PendingMoveCleanup.verifyStructure(original, from: source, copy: copy, at: target, client: local)
+            let current = try PendingMoveCleanup.snapshot(source, remote: false, client: local)
+            if current != original {
+                let changed = MutyError("The source changed during the copy.")
+                guard SMBFileSupport.isSMB(source), current.count == original.count else { throw changed }
+                // SMB can refresh cached timestamps when a file is opened for reading.
+                for (path, entry) in original where current[path] != entry {
+                    guard let latest = current[path], latest.id == entry.id,
+                          latest.isDirectory == entry.isDirectory, !entry.isSymlink, !latest.isSymlink,
+                          let identity = entry.localIdentity, latest.localIdentity == identity else { throw changed }
+                    if entry.isDirectory { continue }
+                    let saved = target + String(decoding: path.utf8.dropFirst(source.utf8.count), as: UTF8.self)
+                    guard let size = entry.size, latest.size == size,
+                          try SFTPMoveVerification.sameContents(path, saved, size: size,
+                                                               checkCancellation: local.checkCancellation) else { throw changed }
+                }
+            }
+            try DispatchQueue.main.sync { try validateEditors([source, target], "moving") }
+            try self.directory.checkRoute(using: local)
+            try clipboard.sourceDirectory.checkRoute(using: local)
+            try SFTPMoveVerification.remove(Array(current.values), allowMissing: false,
+                checkCancellation: local.checkCancellation, verifyDestination: { entry in
+                    let path = target + String(decoding: entry.path.utf8.dropFirst(source.utf8.count), as: UTF8.self)
+                    guard let saved = copy[path], try SFTPMoveVerification.inspect(URL(fileURLWithPath: path)) == saved else {
+                        throw MutyError("The destination changed during the move.")
+                    }
+                }, progress: { path in
+                    removing = true
+                    report(path, 1, nil)
+                })
+        } catch {
+            let status = removing ? "Source cleanup incomplete." : "Source kept."
+            let message = "Copied to " + target + ". " + status + " " + error.localizedDescription
+            DispatchQueue.main.sync { reportFailure(nil, message) }
+            if error is CancellationError { throw error }
+            throw MutyError(message)
         }
     }
 }

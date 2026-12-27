@@ -71,7 +71,7 @@ enum AdministratorSave {
         die if $> == 0;
         sysopen(my $fh, $ARGV[0], O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or die;
         my @st = stat($fh);
-        die unless -f $fh && $st[4] == $> && $st[3] == 1 && $st[7] <= 1048576;
+        die unless -f $fh && $st[4] == $> && $st[3] == 1 && $st[7] <= \#(RemoteTextSnapshot.maximumBytes);
         my $remaining = $st[7];
         while ($remaining) {
             my $n = sysread($fh, my $chunk, $remaining);

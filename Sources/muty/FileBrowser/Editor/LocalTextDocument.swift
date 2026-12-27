@@ -28,7 +28,7 @@ enum LocalTextDocument {
         guard fstat(fd, &info) == 0 else { throw POSIXError(.EIO) }
         guard info.st_mode & S_IFMT == S_IFREG else { throw TextDocumentReadError.nonRegularFile }
         let limit = preview ? TextPreviewContent.limit : Int(RemoteTextSnapshot.maximumBytes)
-        guard preview || info.st_size <= limit else { throw MutyError("The editor supports files up to 1 MiB.") }
+        guard preview || info.st_size <= limit else { throw MutyError(RemoteTextSnapshot.limitMessage) }
         let bytes = try handle.read(upToCount: preview ? limit : limit + 1) ?? Data()
         let attributes = SFTPAttributes(size: preview ? UInt64(info.st_size) : UInt64(bytes.count), permissions: UInt32(info.st_mode), owner: info.st_uid, group: info.st_gid, modified: Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9))
         return (bytes, attributes)

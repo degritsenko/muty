@@ -4,26 +4,27 @@
 
 ### Added
 
-- Drag sessions and folders into place with **Arrange Tree → Manual Order**. Switch to **Sort by Name** and back without losing your custom order.
-- Encrypted backups now include global settings, Syntax Highlighting rules and SFTP bookmarks. You can also include SSH private keys, which are excluded by default.
-- Restore selected sessions, passwords, SSH keys, bookmarks, Button Bars, global settings and Syntax Highlighting independently.
-- Enable **Auto reconnect** to reconnect dropped SSH sessions automatically.
-- Connect to older SSH devices with legacy SHA-1 and AES-CBC compatibility enabled by default, while preferring modern algorithms. Connection details mark negotiated legacy algorithms in orange.
-- Use Tab to complete paths in SFTP.
-- Enable **Copy on select** and **Paste on right-click** independently in terminal settings.
-- Search with **Match Case**, **Whole Words** or **Regular Expression**.
-- Highlight IPv6 addresses, whole words and regular expression matches in terminal output.
+- Arrange sessions and folders manually, move selected sessions together and drag them to Favorites.
+- Restore sessions, passwords, SSH keys, bookmarks, Button Bars, global settings and Syntax Highlighting independently. Private keys are excluded from backups by default.
+- Move files and folders between volumes, including mounted SMB shares. Files checks the copy before removing the source.
+- Enable **Auto reconnect** to retry interrupted SSH connections.
+- Connect to older SSH devices with SHA-1 and AES-CBC compatibility enabled by default. Connection details flag legacy algorithms.
+- Customize terminal search, IPv6 highlighting, **Copy on select** and **Paste on right-click**.
+- Press Tab to complete paths in SFTP.
 
 ### Fixed
 
-- Closing Local Shell tabs no longer leaves child processes running.
-- Improved scrollback and selection when switching between the shell and full-screen programs such as Vim, less, screen and tmux.
-- Restoring selected sessions preserves unrelated folders.
+- Changing the jump host preserves the target password. Tunnel errors identify the process using a busy port when available.
+- Leaving a rename field no longer blocks Files or SFTP.
+- Long restore summaries scroll to keep buttons visible.
+- Fixed Local Shell cleanup and improved scrollback and selection in Vim, less, screen and tmux.
 
 ### Changed
 
-- Updated SwiftTerm to 1.99.6 and improved Metal rendering, terminal search and output highlighting.
+- Updated SwiftTerm to 1.99.6.
+- Files and SFTP open with equal panes and share saved column widths.
 - Reduced memory use during large SFTP transfers.
+- Edit UTF-8 files up to 5 MiB and preview the first 5 MiB of larger files. Both views support background search.
 - New backups use encrypted format v3 and require a password. External SSH keys are restored as managed copies.
 
 ## 1.2.0

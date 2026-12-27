@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct TextPreviewContent {
-    static let limit = 256 * 1024
+    static let limit = Int(RemoteTextSnapshot.maximumBytes)
     let text: String
     let truncatedSize: UInt64?
 
@@ -78,7 +78,7 @@ struct FileTextPreview: View {
                     .textSelection(.enabled)
                     .help(location)
                 if let size = (localText ?? text)?.truncatedSize {
-                    Text("Showing first 256 KiB of " + SFTPBrowserView.bytes(size))
+                    Text("Showing first \(TextPreviewContent.limit / 1024 / 1024) MiB of " + SFTPBrowserView.bytes(size))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if (localText ?? text)?.text.isEmpty == false {

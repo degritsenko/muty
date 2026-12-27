@@ -757,7 +757,6 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
             }
         }
     }
-    private var didAttemptMetal = false
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -766,19 +765,6 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor); self.scrollMonitor = nil }
         guard window != nil else { return }
-        if !didAttemptMetal {
-            didAttemptMetal = true
-            let benchmark = ProcessInfo.processInfo.environment["MUTY_BENCH_RENDERER"]
-            do {
-                try setUseMetal(benchmark != "coregraphics")
-                if let bar = alternateScroller { addSubview(bar, positioned: .above, relativeTo: nil) }
-            } catch {
-                NSLog("SwiftTerm Metal initialization failed, using Core Graphics: %@", String(describing: error))
-            }
-            if benchmark != nil {
-                NSLog("muty benchmark renderer: %@", isUsingMetalRenderer ? "Metal" : "Core Graphics")
-            }
-        }
         // SwiftTerm does not expose an overridable scrollWheel method.
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self, event.window === self.window,
