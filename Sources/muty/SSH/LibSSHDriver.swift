@@ -116,7 +116,7 @@ final class LibSSHDriver: @unchecked Sendable {
     }
 
     func changeTunnel(_ rule: PortForward, start: Bool) async throws {
-        _ = try rule.arguments()
+        try rule.validate()
         var listener: FileHandle?
         if start && rule.kind != .remote {
             listener = try await Task.detached {

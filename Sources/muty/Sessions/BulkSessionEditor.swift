@@ -108,7 +108,7 @@ struct BulkSessionEditor: View {
                     Toggle("SSH Key", isOn: $changeKey).disabled(!hasSSH)
                         Picker("SSH Key", selection: $key) {
                             Text("Select a key").tag("")
-                            ForEach(model.keyLibrary.keys.filter { $0.pendingDeletion != true }) { item in
+                            ForEach(model.keyLibrary.keys.filter { $0.available }) { item in
                                 Text(item.name).tag(item.id.uuidString)
                             }
                         }.labelsHidden().disabled(!hasSSH || !changeKey)

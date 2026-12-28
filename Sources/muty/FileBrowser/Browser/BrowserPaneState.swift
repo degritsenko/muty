@@ -4,6 +4,7 @@ import Observation
 @MainActor
 @Observable
 final class BrowserPaneState {
+    let watcher = DirectoryWatcher()
     private(set) var directory: BrowserDirectory
     private(set) var history = DirectoryHistory()
     private(set) var files: [BrowserFile] = []

@@ -102,10 +102,7 @@ extension NSAlert {
     private var tabStops: [NSView] = []
 
     func setTabOrder(_ views: [NSView]) {
-        tabStops = views.flatMap { view -> [NSView] in
-            if let field = view as? PasswordInput { return [field, field.revealButton] }
-            return [view]
-        }
+        tabStops = views
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -255,7 +252,7 @@ extension NSAlert {
         save.target = self; save.action = #selector(submit(_:)); save.keyEquivalent = "\r"
         save.frame = NSRect(x: 340, y: 16, width: 90, height: 28)
         contentView?.addSubview(save)
-        setTabOrder([protected, password, visiblePassword, reveal, confirmation, visibleConfirmation, cancel, save])
+        setTabOrder([protected, password, visiblePassword, confirmation, visibleConfirmation, save, cancel, reveal])
         initialFirstResponder = password
         refresh(nil)
     }
@@ -329,7 +326,8 @@ extension NSAlert {
     private let remember: NSButton
     private let canSave: Bool
     private(set) var result: (String, Bool)?
-    init(endpoint: String, prompt: String, canSave: Bool, replaceSaved: Bool, passwordRejected: Bool = false, passphrase: Bool = false) {
+    init(endpoint: String, prompt: String, canSave: Bool, replaceSaved: Bool, passwordRejected: Bool = false,
+         passphrase: Bool = false, submitTitle: String? = nil) {
         self.canSave = canSave
         remember = ModalButton(checkboxWithTitle: passphrase ? "Save passphrase in vault" : "Save password in muty", target: nil, action: nil)
         let offset: CGFloat = passwordRejected ? 30 : 0
@@ -347,11 +345,11 @@ extension NSAlert {
         remember.isHidden = !canSave; remember.state = canSave && replaceSaved ? .on : .off
         contentView?.addSubview(remember)
         let cancel = cancelButton(x: 170)
-        let connect = ModalButton(title: passphrase ? "Verify" : "Connect", target: self, action: #selector(submit(_:)))
+        let connect = ModalButton(title: submitTitle ?? (passphrase ? "Verify" : "Connect"), target: self, action: #selector(submit(_:)))
         connect.bezelStyle = .rounded; connect.keyEquivalent = "\r"
         connect.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
         contentView?.addSubview(connect)
-        setTabOrder([password, remember, cancel, connect])
+        setTabOrder([password, connect, cancel, password.revealButton, remember])
         initialFirstResponder = password
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -406,7 +404,7 @@ extension NSAlert {
         submit.keyEquivalent = "\r"
         submit.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
         contentView?.addSubview(submit)
-        setTabOrder([password, confirmation, cancel, submit])
+        setTabOrder([password, confirmation, submit, cancel, password.revealButton, confirmation.revealButton])
         initialFirstResponder = password
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -458,12 +456,12 @@ extension NSAlert {
         heading.font = .systemFont(ofSize: 13, weight: .semibold)
         heading.maximumNumberOfLines = 1
         heading.lineBreakMode = .byTruncatingMiddle
-        let location = label(key.imported ? "Changes only the copy in muty" : "Modifies original: " + path,
+        let location = label("Changes only the copy in muty",
                              y: top + (remove ? 30 : 10), width: 340)
         location.maximumNumberOfLines = 1
         location.lineBreakMode = .byTruncatingMiddle
         location.font = .systemFont(ofSize: 11)
-        location.textColor = key.imported ? .secondaryLabelColor : .systemOrange
+        location.textColor = .secondaryLabelColor
         location.toolTip = path
         if remove {
             let notice = label("The key will be stored without encryption.", y: top + 10, width: 340)
@@ -488,7 +486,9 @@ extension NSAlert {
         submit.keyEquivalent = "\r"
         submit.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
         contentView?.addSubview(submit)
-        setTabOrder(fields + [help, cancel, submit] as [NSView])
+        let reveals = fields.map(\.revealButton)
+        let actions = [submit, cancel] + reveals + [help]
+        setTabOrder(fields + (actions as [NSView]))
         initialFirstResponder = fields.first
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -579,7 +579,7 @@ extension NSAlert {
         submit.keyEquivalent = "\r"
         submit.frame = NSRect(x: 370, y: 16, width: 90, height: 28)
         contentView?.addSubview(submit)
-        setTabOrder(fields + [cancel, submit])
+        setTabOrder(fields + [submit, cancel])
         initialFirstResponder = fields.first
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }

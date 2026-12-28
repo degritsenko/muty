@@ -3,6 +3,30 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
+#include <openssl/pem.h>
+
+// libssh's PEM export converts traditional RSA/EC keys to PKCS#8.
+static inline BIO *muty_rewrap_pem(const char *text, const char *current, const char *next, int traditional) {
+    BIO *input = BIO_new_mem_buf(text, -1);
+    if (!input) return NULL;
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(input, NULL, NULL, (void *)current);
+    BIO_free(input);
+    if (!key) return NULL;
+
+    BIO *output = BIO_new(BIO_s_mem());
+    const EVP_CIPHER *cipher = next ? EVP_aes_256_cbc() : NULL;
+    int length = next ? (int)strlen(next) : 0;
+    int ok = output && (!next || cipher) &&
+        (traditional ? PEM_write_bio_PrivateKey_traditional : PEM_write_bio_PrivateKey)
+            (output, key, cipher, (const unsigned char *)next, length, NULL, NULL);
+    EVP_PKEY_free(key);
+    if (!ok) {
+        BIO_free(output);
+        return NULL;
+    }
+    return output;
+}
+
 static inline int muty_tcp_info(ssh_session session, struct tcp_connection_info *info) {
     socklen_t length = sizeof(*info);
     return getsockopt(ssh_get_fd(session), IPPROTO_TCP, TCP_CONNECTION_INFO, info, &length);

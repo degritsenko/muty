@@ -36,17 +36,15 @@ struct PortForward: Codable, Identifiable, Equatable {
         case .socks: return "Apps → This Mac \(listener) (SOCKS5) → \(server) → requested destination"
         }
     }
-    func arguments() throws -> [String] {
-        guard enabled != false else { return [] }
+    func validate() throws {
+        guard enabled != false else { return }
         guard Self.validHost(bindAddress), (1...65535).contains(listenPort) else {
             throw MutyError("Enter a valid bind address and listening port (1–65535).")
         }
-        let listener = "\(Self.address(bindAddress)):\(listenPort)"
-        if kind == .socks { return ["-D", listener] }
+        guard kind != .socks else { return }
         guard Self.validHost(destinationHost), (1...65535).contains(destinationPort) else {
             throw MutyError("Enter a destination hostname/IP and port (1–65535).")
         }
-        return [kind == .local ? "-L" : "-R", "\(listener):\(Self.address(destinationHost)):\(destinationPort)"]
     }
 }
 

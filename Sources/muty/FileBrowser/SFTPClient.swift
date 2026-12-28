@@ -822,9 +822,8 @@ final class SFTPClient: @unchecked Sendable {
             // Recheck immediately before each mutation window.
             try validateDirectoryAncestors(batch[0])
             if let expected {
-                for path in batch {
+                for (path, current) in zip(batch, try moveAttributes(batch)) {
                     guard let original = expected[path], original.path.utf8.elementsEqual(path.utf8),
-                          let current = try attributes(path),
                           try matchesMoveSource(original, current) else {
                         throw MutyError("The move source changed: " + path)
                     }
@@ -855,7 +854,8 @@ final class SFTPClient: @unchecked Sendable {
         try checkCancellation()
         guard path.hasPrefix("/"), path != "/", depth <= 128 else { throw MutyError("Invalid path or excessive directory depth: " + path) }
         do {
-            progress(path)
+            // Move reports files only after successful removal. Regular Delete also shows the current path.
+            if expected == nil { progress(path) }
             try validateDirectoryAncestors(path)
             guard let attrs = try attributes(path), attrs.permissions != nil else { throw MutyError("Cannot determine file type") }
             if let confirmed {
@@ -896,6 +896,7 @@ final class SFTPClient: @unchecked Sendable {
                 try remove(path, directory: true)
             } else {
                 try remove(path, directory: false)
+                if expected != nil { progress(path) }
             }
         } catch is CancellationError { throw CancellationError() }
         catch { throw MutyError("Could not remove " + path + ": " + error.localizedDescription) }
@@ -977,24 +978,58 @@ final class SFTPClient: @unchecked Sendable {
         return true
     }
 
-    func moveSourceSnapshot(_ path: String, depth: Int = 0) throws -> [String: BrowserFile] {
-        try checkCancellation()
-        guard depth < 128 else { throw MutyError("Folder nesting exceeds 128 levels.") }
-        try validateDirectoryAncestors(path)
-        guard let attrs = try attributes(path) else { return [:] }
-        guard attrs.isSymlink || attrs.isDirectory || attrs.isRegular else { throw MutyError("The move source changed: " + path) }
-        let entry = BrowserFile(name: (path as NSString).lastPathComponent, path: path,
-                                isDirectory: attrs.isDirectory, isSymlink: attrs.isSymlink,
-                                size: attrs.size, modified: attrs.modified,
-                                moveLinkTarget: attrs.isSymlink ? Data(try linkDestination(path).utf8) : nil)
-        var entries = [path: entry]
-        if attrs.isDirectory {
-            for child in try list(path) {
-                try entries.merge(moveSourceSnapshot(child.path, depth: depth + 1)) { _, _ in
-                    throw MutyError("Cannot safely verify filenames that differ only in Unicode normalization.")
+    // Batch sibling LSTATs without trusting metadata from READDIR.
+    private func moveAttributes(_ paths: [String]) throws -> [SFTPAttributes] {
+        if localFilesystem {
+            return try paths.map { path in
+                guard let attrs = try attributes(path) else { throw MutyError("Missing move item: " + path) }
+                return attrs
+            }
+        }
+        let requests: [(UInt8, SFTPPacket)] = paths.map { path in
+            var packet = SFTPPacket()
+            packet.string(path)
+            return (7, packet)
+        }
+        var result = Array(repeating: SFTPAttributes(), count: paths.count)
+        try pipeline(requests) { index, kind, reply in
+            guard kind == 105 else { throw MutyError("Invalid SFTP attributes response.") }
+            result[index] = try reply.attributes()
+        }
+        return result
+    }
+
+    func moveSourceSnapshot(_ path: String, progress: (String) -> Void = { _ in }) throws -> [String: BrowserFile] {
+        var entries: [String: BrowserFile] = [:]
+        func visit(_ path: String, _ attrs: SFTPAttributes, depth: Int) throws {
+            try checkCancellation()
+            guard depth < 128 else { throw MutyError("Folder nesting exceeds 128 levels.") }
+            guard attrs.isSymlink || attrs.isDirectory || attrs.isRegular else { throw MutyError("The move source changed: " + path) }
+            let entry = BrowserFile(name: (path as NSString).lastPathComponent, path: path,
+                                    isDirectory: attrs.isDirectory, isSymlink: attrs.isSymlink,
+                                    size: attrs.size, modified: attrs.modified,
+                                    moveLinkTarget: attrs.isSymlink ? Data(try linkDestination(path).utf8) : nil)
+            guard entries.updateValue(entry, forKey: path) == nil else {
+                throw MutyError("Cannot safely verify filenames that differ only in Unicode normalization.")
+            }
+            guard attrs.isDirectory else { progress(path); return }
+            let children = try list(path)
+            for start in stride(from: 0, to: children.count, by: 32) {
+                let paths = children[start..<min(start + 32, children.count)].map(\.path)
+                try validateDirectoryAncestors(paths[0])
+                for (child, attributes) in zip(paths, try moveAttributes(paths)) {
+                    // A previous sibling may have required a long recursive walk.
+                    if attributes.isDirectory || attributes.isSymlink {
+                        try validateDirectoryAncestors(child)
+                        guard try self.attributes(child) == attributes else { throw MutyError("Move item changed: " + child) }
+                    }
+                    try visit(child, attributes, depth: depth + 1)
                 }
             }
         }
+        try checkCancellation()
+        try validateDirectoryAncestors(path)
+        if let attrs = try attributes(path) { try visit(path, attrs, depth: 0) }
         return entries
     }
     func rename(_ old: String, _ new: String, replace: Bool = false) throws {
@@ -1044,7 +1079,7 @@ final class SFTPClient: @unchecked Sendable {
         pendingCleanup = remaining.reversed()
     }
     private func forgetTemporary(_ path: String) { pendingCleanup.removeAll { $0.0 == path || $0.0.hasPrefix(path + "/") } }
-    func upload(_ local: URL, to remote: String, replace: Bool, preserveOwnership: Bool = false, beforeCommit: (() throws -> Void)? = nil, localFileCopied: ((String, UInt64) -> Void)? = nil, fileCopied: (() -> Void)? = nil, progress: (String, UInt64, UInt64?) -> Void) throws {
+    func upload(_ local: URL, to remote: String, replace: Bool, preserveOwnership: Bool = false, beforeCommit: (() throws -> Void)? = nil, localFileCopied: ((String, UInt64) -> Void)? = nil, fileStage: ((String, SFTPTransfer.State) -> Void)? = nil, progress: (String, UInt64, UInt64?) -> Void) throws {
         if localFilesystem {
             omittedMetadata = false
             var copied: UInt64 = 0
@@ -1074,11 +1109,12 @@ final class SFTPClient: @unchecked Sendable {
         do {
             if isLink {
                 try stageLink(FileManager.default.destinationOfSymbolicLink(atPath: local.path), at: temporary)
-                fileCopied?()
-            } else if values.isDirectory == true { try uploadDirectory(local, to: temporary, depth: 0, fileCopied: fileCopied, progress: progress) }
+                fileStage?(local.path, .copied)
+            } else if values.isDirectory == true { try uploadDirectory(local, to: temporary, depth: 0, fileStage: fileStage, progress: progress) }
             else {
+                fileStage?(local.path, .copying)
                 try uploadFile(local, to: temporary, permissions: existing?.permissions, ownership: preserveOwnership ? existing : nil, progress: progress)
-                fileCopied?()
+                fileStage?(local.path, .copied)
             }
             try checkCancellation()
             try beforeCommit?()
@@ -1262,7 +1298,7 @@ final class SFTPClient: @unchecked Sendable {
         try FileManager.default.removeItem(atPath: path)
     }
 
-    private func uploadDirectory(_ local: URL, to remote: String, depth: Int, fileCopied: (() -> Void)?, progress: (String, UInt64, UInt64?) -> Void) throws {
+    private func uploadDirectory(_ local: URL, to remote: String, depth: Int, fileStage: ((String, SFTPTransfer.State) -> Void)?, progress: (String, UInt64, UInt64?) -> Void) throws {
         guard depth < 64 else { throw MutyError("Folder nesting exceeds 64 levels.") }
         try trackStagedCreation(remote, directory: true) { try mkdir(remote) }
         for local in try FileManager.default.contentsOfDirectory(at: local, includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey]) {
@@ -1271,11 +1307,12 @@ final class SFTPClient: @unchecked Sendable {
             let path = try BrowserFile.join(remote, local.lastPathComponent)
             if attrs.isSymbolicLink == true {
                 try stageLink(FileManager.default.destinationOfSymbolicLink(atPath: local.path), at: path)
-                fileCopied?()
-            } else if attrs.isDirectory == true { try uploadDirectory(local, to: path, depth: depth + 1, fileCopied: fileCopied, progress: progress) }
+                fileStage?(local.path, .copied)
+            } else if attrs.isDirectory == true { try uploadDirectory(local, to: path, depth: depth + 1, fileStage: fileStage, progress: progress) }
             else if attrs.isRegularFile == true {
+                fileStage?(local.path, .copying)
                 try uploadFile(local, to: path, permissions: nil, progress: progress)
-                fileCopied?()
+                fileStage?(local.path, .copied)
             }
             else { throw MutyError("Unsupported local file: " + local.lastPathComponent) }
         }
@@ -1412,7 +1449,7 @@ final class SFTPClient: @unchecked Sendable {
             writeClosed = true
         }
     }
-    func download(_ remote: String, to local: URL, replace: Bool, beforeCommit: (() throws -> Void)? = nil, fileCopied: (() -> Void)? = nil, progress: (String, UInt64, UInt64?) -> Void) throws {
+    func download(_ remote: String, to local: URL, replace: Bool, beforeCommit: (() throws -> Void)? = nil, fileStage: ((String, SFTPTransfer.State) -> Void)? = nil, progress: (String, UInt64, UInt64?) -> Void) throws {
         guard let attrs = try attributes(remote) else { throw MutyError("File is missing: " + remote) }
         let existing = try Self.localAttributes(local.path)
         let exists = existing != nil
@@ -1422,15 +1459,16 @@ final class SFTPClient: @unchecked Sendable {
         defer { if !published { try? FileManager.default.removeItem(at: temporary) } }
         if attrs.isSymlink {
             try downloadLink(remote, to: temporary.path)
-            fileCopied?()
+            fileStage?(remote, .copied)
         } else if attrs.isDirectory {
             let canonicalSource = try canonical(remote)
             try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            try downloadDirectory(canonicalSource, to: temporary, root: canonicalSource, depth: 0, fileCopied: fileCopied, progress: progress)
+            try downloadDirectory(canonicalSource, to: temporary, root: canonicalSource, depth: 0, fileStage: fileStage, progress: progress)
         } else {
             guard attrs.isRegular else { throw MutyError("Only regular files and folders can be downloaded.") }
+            fileStage?(remote, .copying)
             try downloadFile(canonical(remote), to: temporary, size: attrs.size, progress: progress)
-            fileCopied?()
+            fileStage?(remote, .copied)
         }
         try checkCancellation()
         if replace { try beforeCommit?() }
@@ -1441,7 +1479,7 @@ final class SFTPClient: @unchecked Sendable {
         }
         published = true
     }
-    private func downloadDirectory(_ remote: String, to local: URL, root: String, depth: Int, fileCopied: (() -> Void)?, progress: (String, UInt64, UInt64?) -> Void) throws {
+    private func downloadDirectory(_ remote: String, to local: URL, root: String, depth: Int, fileStage: ((String, SFTPTransfer.State) -> Void)?, progress: (String, UInt64, UInt64?) -> Void) throws {
         guard depth < 64 else { throw MutyError("Folder nesting exceeds 64 levels.") }
         let canonicalPath = try canonical(remote)
         guard canonicalPath == root || canonicalPath.hasPrefix(root == "/" ? "/" : root + "/"),
@@ -1455,16 +1493,17 @@ final class SFTPClient: @unchecked Sendable {
             let destination = local.appendingPathComponent(entry.name, isDirectory: entry.isDirectory)
             if entry.isSymlink {
                 try downloadLink(entry.path, to: destination.path)
-                fileCopied?()
+                fileStage?(entry.path, .copied)
             } else if entry.isDirectory {
                 try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                try downloadDirectory(entry.path, to: destination, root: root, depth: depth + 1, fileCopied: fileCopied, progress: progress)
+                try downloadDirectory(entry.path, to: destination, root: root, depth: depth + 1, fileStage: fileStage, progress: progress)
             } else {
                 guard let attrs = try attributes(entry.path), attrs.isRegular, !attrs.isSymlink else { throw MutyError("Unsupported remote file: " + entry.name) }
                 let resolved = try canonical(entry.path)
                 guard resolved.hasPrefix(root == "/" ? "/" : root + "/") else { throw MutyError("Remote file escaped the selected folder.") }
+                fileStage?(entry.path, .copying)
                 try downloadFile(resolved, to: destination, size: attrs.size, progress: progress)
-                fileCopied?()
+                fileStage?(entry.path, .copied)
             }
         }
     }
@@ -1590,26 +1629,6 @@ final class SFTPClient: @unchecked Sendable {
             bytes.replaceSubrange(start..<(start + data.count), with: data)
         }, progress: { _ in })
         return try TextPreviewContent(bytes: bytes, attributes: attributes)
-    }
-
-    // A move may discard the only original. Compare the remote bytes at their
-    // actual offsets, including out-of-order and short SFTP replies.
-    func verifyMove(local: String, remote: String, size: UInt64) throws {
-        let mismatch = MutyError("The copy could not be verified. The source was kept.")
-        let fd = open(local, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { throw mismatch }
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? file.close() }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == size else { throw mismatch }
-        let (handle, opened) = try openReadFile(remote)
-        defer { if initiated { try? close(handle) } }
-        guard opened.size == size else { throw mismatch }
-        try downloadBlocks(handle, size: size, write: { offset, data in
-            try file.seek(toOffset: offset)
-            guard try file.readTransferChunk(upToCount: data.count) == data else { throw mismatch }
-        }, progress: { _ in })
-        guard try handleAttributes(handle) == opened else { throw mismatch }
     }
 
     private func downloadBlocks(_ handle: Data, size: UInt64, write: (UInt64, Data) throws -> Void,

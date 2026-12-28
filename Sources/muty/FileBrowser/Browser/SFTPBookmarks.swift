@@ -67,17 +67,17 @@ final class SFTPBookmarks {
         let count: Int
     }
 
-    func prepareMerge(_ incoming: [String: [SFTPBookmark]], mapping: [UUID: UUID]) throws -> Restore {
-        if let loadError { throw MutyError(loadError) }
+    func prepareMerge(_ incoming: [String: [SFTPBookmark]], mapping: [UUID: UUID]?) throws -> Restore? {
+        guard !incoming.isEmpty else { return nil }
         var next = byDestination
         var count = 0
         for (scope, bookmarks) in Self.mergingFilesBookmarks(incoming) {
             let destination: String
-            if scope == Self.filesDestination || scope.hasPrefix("quick-connect|") {
+            if scope == Self.filesDestination || (mapping != nil && scope.hasPrefix("quick-connect|")) {
                 destination = scope
             } else {
                 guard let split = scope.firstIndex(of: "|"), let id = UUID(uuidString: String(scope[..<split])),
-                      let mapped = mapping[id] else { continue }
+                      let mapped = mapping?[id] else { continue }
                 destination = mapped.uuidString + scope[split...]
             }
             var ids = Set((next[destination] ?? []).map(\.id))
@@ -89,6 +89,8 @@ final class SFTPBookmarks {
                 count += 1
             }
         }
+        guard count > 0 else { return nil }
+        if let loadError { throw MutyError(loadError) }
         return Restore(before: byDestination, after: next, data: try JSONEncoder().encode(next), count: count)
     }
 

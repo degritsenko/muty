@@ -37,6 +37,7 @@ final class SFTPBrowserModel {
     private(set) var operationID = UUID()
     private(set) var removing = false
     private(set) var progress: SFTPProgress?
+    private(set) var moveProgress: MoveProgress?
     private var foregroundID: UUID?
     private(set) var copyingFiles = false
     @ObservationIgnored private var foreground: Task<Void, Never>?
@@ -412,6 +413,7 @@ final class SFTPBrowserModel {
     private func finishOperation() {
         foreground = nil
         foregroundID = nil
+        moveProgress = nil
         copyingFiles = false
         progress = nil
     }
@@ -748,10 +750,12 @@ final class SFTPBrowserModel {
         catch { self.error = error.localizedDescription; return }
         let operation = UUID()
         let sink = progressSink(for: operation)
-        run("Removing move source…", refreshAfter: true, operation: operation, work: { client in
-            try move.retry(using: client) { path in
-                sink.update(name: "Removing… " + path, bytes: 1, total: nil)
-            }
+        let files = move.sourceSnapshot.values.filter { !$0.isDirectory }.sorted { $0.path < $1.path }
+        let details = MoveProgress(files: files, sourceRemote: move.sourceRemote)
+        details.register(files.map(\.path), source: move.source, target: move.target, directory: false)
+        moveProgress = details
+        run("Checking saved copy…", refreshAfter: true, operation: operation, work: { client in
+            try move.retry(using: client, sink: sink, details: details)
             DispatchQueue.main.sync { [weak self] in
                 self?.fileClipboard.completeMove(move.source, clipboardID: move.clipboardID)
                 self?.pendingMoveCleanup = nil
@@ -790,12 +794,15 @@ final class SFTPBrowserModel {
             processTransfers(request: request)
             return
         }
+        if clipboard.cut && !localOnly && clipboard.remote != remote {
+            moveProgress = MoveProgress(files: clipboard.files, sourceRemote: clipboard.remote)
+        }
         let pasteID = UUID()
         var movedCount = 0
         let operation = BrowserPasteOperation(
             clipboard: clipboard, directory: pane(remote: remote).directory, remote: remote,
             localOnly: localOnly,
-            sink: progressSink(for: pasteID),
+            sink: progressSink(for: pasteID), move: moveProgress,
             validateEditors: { paths, action in
                 try self.requireClosedEditors(for: paths, remote: false, action: action)
             },

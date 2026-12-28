@@ -6,6 +6,35 @@ struct SFTPTransfersView: View {
     @ViewState private var expanded = false
     @ViewState private var selectedTransferID: UUID?
 
+    private var move: MoveProgress? { browser.moveProgress }
+    private var items: [SFTPTransfer] { move?.items ?? queue.items }
+    private var progress: (summary: String, fraction: Double?) {
+        guard let move else {
+            var fraction: Double?
+            if let bytes = queue.totalFileBytes, bytes > 0 {
+                fraction = min(1, queue.copiedFileBytes / bytes)
+            } else if queue.fileCount > 0 {
+                fraction = Double(queue.completedFileCount) / Double(queue.fileCount)
+            }
+            return (summary, fraction)
+        }
+
+        var copied = 0, moved = 0
+        for item in move.items {
+            switch item.state {
+            case .done: moved += 1
+            case .copied, .removing: copied += 1
+            default: break
+            }
+        }
+        copied += moved
+        let total = move.items.count
+        let known = move.pendingFolders == 0 && total > 0
+        let count = known ? "\(moved)/\(total)" : "\(moved)"
+        let fraction = known ? Double(copied + moved) / (2 * Double(total)) : nil
+        return ("\(count) moved · \(copied) copied", fraction)
+    }
+
     private var canDismiss: Bool {
         !browser.busy && !queue.running && !queue.paused && queue.items.allSatisfy(\.isFinished)
     }
@@ -73,42 +102,21 @@ struct SFTPTransfersView: View {
 
     var body: some View {
         let cleaningUp = browser.copyingFiles && !browser.canCancelOperation
-        let showsItems = !queue.items.isEmpty && !browser.transferStatusDismissed
-        if let store = queue.recoveryStore {
-            SFTPQueueRecoveryView(store: store, queue: queue, browser: browser)
-        }
-        if showsItems || cleaningUp || queue.completionNotice != nil || queue.persistenceError != nil {
+        let showsItems = move != nil || (!items.isEmpty && !browser.transferStatusDismissed)
+        if showsItems || cleaningUp || queue.completionNotice != nil {
             VStack(spacing: 4) {
                 if showsItems {
                     HStack {
-                        Text(summary).font(.caption)
-                        if queue.paused { Text("Paused").font(.caption).foregroundStyle(.secondary) }
+                        let display = progress
+                        Text(display.summary).font(.caption).monospacedDigit()
+                        if move == nil && queue.paused { Text("Paused").font(.caption).foregroundStyle(.secondary) }
                         Spacer()
-                        if queue.paused {
-                            Button("Resume") { browser.resumeTransfers() }.disabled(browser.removing || browser.disconnected)
-                        } else if queue.running {
-                            Button("Pause") { browser.pauseTransfers() }.help("Pause transfers")
-                                .disabled(queue.cancelled)
-                        } else if queue.awaitingStart && waiting > 0 {
-                            Button("Start Queue") { browser.startTransfers() }.disabled(actionsDisabled)
+                        if let fraction = display.fraction, move != nil || queue.running {
+                            ProgressView(value: fraction).frame(width: 110)
                         }
-                        if !browser.canCancelOperation {
-                            Text("Cleaning up…").font(.caption).foregroundStyle(.secondary)
-                        } else if queue.running && queue.cancelled {
-                            Text("Cancelling…").font(.caption).foregroundStyle(.secondary)
-                        }
-                        if queue.running {
-                            Button("Cancel") { browser.cancel() }
-                                .disabled(!browser.canCancelOperation || queue.cancelled)
-                        }
-                        if !failures.isEmpty {
-                            Button((queue.awaitingStart ? "Queue " : "Retry ") + retryTarget) { browser.retryTransfers() }
-                                .disabled(actionsDisabled)
-                                .help(queue.awaitingStart ? "Add these transfers to the waiting queue. Use Start Queue to run them." :
-                                      "Retry these transfers now")
-                        }
+                        if move == nil { copyControls }
                         Button(expanded ? "Hide Details" : "Details") { expanded.toggle() }
-                        if canDismiss {
+                        if move == nil && canDismiss {
                             Button {
                                 browser.transferStatusDismissed = true
                                 expanded = false
@@ -117,30 +125,30 @@ struct SFTPTransfersView: View {
                                 .help("Dismiss transfer status")
                                 .accessibilityLabel("Dismiss transfer status")
                         }
-                        if expanded {
+                        if move == nil && expanded {
                             Button("Clear") { queue.clearFinished(includingInterrupted: true) }.disabled(browser.busy || !queue.canClear)
                         }
                     }
-                    if copyingFolder, let progress = browser.progress {
+                    if move == nil, copyingFolder, let progress = browser.progress {
                         Text("Copying: " + (progress.name as NSString).lastPathComponent)
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    if !expanded && (queue.items.contains(where: { $0.state == .failed }) || !interrupted.isEmpty) {
+                    if move == nil && !expanded && (queue.items.contains(where: { $0.state == .failed }) || !interrupted.isEmpty) {
                         let error = queue.items.first(where: { $0.state != .cancelled && $0.error != nil })?.error
                         Text(error?.split(whereSeparator: { $0.isNewline }).first.map(String.init) ?? "Some transfers need attention.")
                             .font(.caption).foregroundStyle(.orange).lineLimit(2)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if expanded {
-                        List(queue.items, selection: $selectedTransferID) { item in
+                        List(items, selection: $selectedTransferID) { item in
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Image(systemName: browser.localOnly ? (item.isUpload ? "arrow.right" : "arrow.left") : (item.isUpload ? "arrow.up" : "arrow.down"))
-                                    Text((item.source as NSString).lastPathComponent).lineLimit(1).help(item.source + " → " + item.destination)
+                                    Text((item.source as NSString).lastPathComponent).lineLimit(1).help(item.destination.isEmpty ? item.source : item.source + " → " + item.destination)
                                     Spacer()
-                                    Text(item.state.rawValue + " · " + (item.privilege?.rawValue ?? "unknown privileges")).font(.caption)
-                                    if item.canRetry {
+                                    Text(status(item)).font(.caption)
+                                    if move == nil && item.canRetry {
                                         Button(item.state == .interrupted ? "Restart" : "Retry") { browser.retryTransfers(id: item.id) }
                                             .disabled(actionsDisabled)
                                             .help("Transfer this item from the beginning")
@@ -156,7 +164,7 @@ struct SFTPTransfersView: View {
                             .simultaneousGesture(TapGesture().onEnded { selectedTransferID = item.id })
                         }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
                             .persistentScrollIndicators()
-                            .frame(height: queue.items.contains(where: { $0.error != nil }) ? 156 : 100)
+                            .frame(height: items.contains(where: { $0.error != nil }) ? 156 : 100)
                     }
                 } else if cleaningUp {
                     Text("Cleaning up…")
@@ -168,36 +176,44 @@ struct SFTPTransfersView: View {
                         .foregroundStyle(notice.kind == .warning ? Color.orange : Color.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if let error = queue.persistenceError {
-                    Label(error, systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
             }.controlSize(.small)
                 .padding(.horizontal, 6).padding(.vertical, expanded ? 6 : 2)
                 .onChange(of: queue.running) { _, running in
                     if running { expanded = false }
                 }
+                .onChange(of: move != nil) { expanded = false; selectedTransferID = nil }
                 .onAppear { expanded = false }
         }
     }
-}
 
-private struct SFTPQueueRecoveryView: View {
-    let store: SFTPTransferQueueStore
-    let queue: SFTPTransferQueue
-    let browser: SFTPBrowserModel
+    private func status(_ item: SFTPTransfer) -> String {
+        if move != nil { return item.state == .done ? "Moved" : item.state.rawValue }
+        return item.state.rawValue + " · " + (item.privilege?.rawValue ?? "unknown privileges")
+    }
 
-    var body: some View {
-        if store.hasRecoverableTransfers && !browser.disconnected {
-            HStack {
-                Text(browser.localOnly ? "Saved file queue available" : "Saved SFTP queue available").font(.caption)
-                Spacer()
-                Button("Restore Queue") { queue.restore(owner: browser.id) }
-                    .disabled(browser.busy)
-            }
-            .controlSize(.small)
-            .padding(.horizontal, 6)
+    @ViewBuilder private var copyControls: some View {
+        if queue.paused {
+            Button("Resume") { browser.resumeTransfers() }.disabled(browser.removing || browser.disconnected)
+        } else if queue.running {
+            Button("Pause") { browser.pauseTransfers() }.help("Pause transfers")
+                .disabled(queue.cancelled)
+        } else if queue.awaitingStart && waiting > 0 {
+            Button("Start Queue") { browser.startTransfers() }.disabled(actionsDisabled)
+        }
+        if !browser.canCancelOperation {
+            Text("Cleaning up…").font(.caption).foregroundStyle(.secondary)
+        } else if queue.running && queue.cancelled {
+            Text("Cancelling…").font(.caption).foregroundStyle(.secondary)
+        }
+        if queue.running {
+            Button("Cancel") { browser.cancel() }
+                .disabled(!browser.canCancelOperation || queue.cancelled)
+        }
+        if !failures.isEmpty {
+            Button((queue.awaitingStart ? "Queue " : "Retry ") + retryTarget) { browser.retryTransfers() }
+                .disabled(actionsDisabled)
+                .help(queue.awaitingStart ? "Add these transfers to the waiting queue. Use Start Queue to run them." :
+                      "Retry these transfers now")
         }
     }
 }

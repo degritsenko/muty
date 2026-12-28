@@ -30,88 +30,136 @@ struct ConfigurationImportView: View {
     @Environment(\.dismiss) private var dismiss
     let model: AppModel
     let backup: ConfigurationBackup
-    @ViewState private var selected: Set<UUID>
-    @ViewState private var bindings: [UUID: UUID]
-    @ViewState private var restore = RestoreOptions(restorePasswords: true, restoreKeys: true, restoreBookmarks: true)
-    @ViewState private var bulkKey: UUID?
+    @ViewState private var restore = RestoreOptions(restorePasswords: true, restoreKeys: true)
+    @ViewState private var showingKeys = false
     @ViewState private var error: String?
     @ViewState private var log = BackupOperationLog()
     private var additions: [BackupKey] { backup.newKeys(in: model.keyLibrary.keys) }
-    private var keys: [SSHKeyRecord] {
-        model.keyLibrary.keys.filter { $0.pendingDeletion != true } + (restore.restoreKeys ? additions.map(\.record) : [])
+    private var bindings: [UUID: UUID] {
+        var matches: [UUID: UUID] = [:]
+        for entry in backup.sessions {
+            if let fingerprint = entry.keyFingerprint, fingerprint.hasPrefix("SHA256:"),
+               let key = model.keyLibrary.keys.first(where: { $0.fingerprint == fingerprint && $0.available }) {
+                matches[entry.id] = key.id
+            }
+        }
+        if restore.restoreKeys {
+            for key in additions {
+                for id in key.sessions { matches[id] = key.id }
+            }
+        }
+        return matches
     }
     private var hasPassphrases: Bool { restore.restoreKeys && additions.contains { $0.passphrase != nil } }
+    private var hasSettings: Bool { backup.restoredSettings != nil || backup.restoredHighlights != nil }
     private var hasSessions: Bool { !backup.sessions.isEmpty || !backup.folders.isEmpty }
     private var hasPasswords: Bool {
         !backup.restoredPasswords.isEmpty || !backup.restoredCredentials.isEmpty || hasPassphrases
     }
-    private func canRestoreExtras(_ scope: RestoreOptions.Selection) -> Bool {
-        (restore.restoreSettings && backup.restoredSettings != nil) ||
-        (restore.restoreHighlights && backup.restoredHighlights != nil) ||
+    private func canRestoreExtras(_ scope: RestoreOptions.Selection, plan: ConfigurationImportPlan) -> Bool {
+        (restore.restoreSettings && hasSettings) ||
         (restore.restoreButtonBar && backup.buttonBar != nil) ||
-        (restore.restoreBookmarks && !backup.restoredBookmarks.isEmpty) ||
-        !scope.keys.isEmpty || scope.hasSecrets
+        !scope.keys.isEmpty || scope.hasSecrets ||
+        (try? SFTPBookmarks.shared.prepareMerge(backup.restoredBookmarks, mapping: restore.restoreSessions ? plan.sessionMapping : nil)) != nil
     }
 
-    private func passwordConflict(_ plan: ConfigurationImportPlan, scope: RestoreOptions.Selection) -> Bool {
-        guard restore.restorePasswords else { return false }
+    private func counts(new: Int, existing: Int) -> String {
+        if new == 0 { return existing == 0 ? "" : "\(existing) existing" }
+        return existing == 0 ? "\(new) new" : "\(new) new · \(existing) existing"
+    }
+
+    private func passwordCounts(_ plan: ConfigurationImportPlan, scope: RestoreOptions.Selection) -> (label: String, existing: Int) {
+        let sessions = plan.sessionMapping.compactMap { id, destination in
+            scope.ids.contains(id) && backup.restoredPasswords[id] != nil ? destination : nil
+        }
+        let total = sessions.count + scope.credentials.count + scope.keys.filter { $0.passphrase != nil }.count
+        guard !model.vault.isLocked else { return ("\(total) · Vault locked", 0) }
         let saved = model.vault.savedSessionIDs
-        if plan.sessionMapping.contains(where: { backup.restoredPasswords[$0.key] != nil && saved.contains($0.value) }) {
-            return true
-        }
         let local = model.vault.credentials
-        return scope.credentials.contains { entry in
+        let existing = sessions.filter(saved.contains).count + scope.credentials.filter { entry in
             local.contains { $0.id == entry.id || $0.title.caseInsensitiveCompare(entry.title) == .orderedSame }
+        }.count
+        return (total == 0 ? "None applicable" : counts(new: total - existing, existing: existing), existing)
+    }
+
+    private var keyOptions: some View {
+        let keys = backup.restoredKeys
+        let newIDs = Set(additions.map(\.id))
+        return HStack {
+            Toggle("SSH Keys", isOn: newIDs.isEmpty ? .constant(false) : $restore.restoreKeys)
+                .disabled(newIDs.isEmpty)
+            Spacer()
+            if keys.count > 1 {
+                Button(counts(new: newIDs.count, existing: keys.count - newIDs.count)) { showingKeys = true }
+                    .buttonStyle(.link)
+                    .popover(isPresented: $showingKeys) {
+                        List(keys) { key in
+                            HStack {
+                                Text(key.name).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(key.name)
+                                Spacer()
+                                Text(newIDs.contains(key.id) ? "New" : "Already exists").foregroundStyle(.secondary)
+                            }
+                        }.frame(width: 320, height: min(240, CGFloat(keys.count) * 32 + 16))
+                    }
+            } else if let key = keys.first {
+                Text(key.name).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(key.name)
+                if newIDs.isEmpty { Text("· Already exists").foregroundStyle(.secondary) }
+            } else {
+                Text("None in backup").foregroundStyle(.secondary)
+            }
         }
     }
 
-    private func categories(conflict: Bool) -> some View {
-        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
-            SettingsSection {
-                if hasSessions {
-                    SettingsSwitch("Sessions", isOn: $restore.restoreSessions,
-                                   hint: "Merge sessions and folders. Keep existing sessions and their order.")
-                }
-                if let bars = backup.buttonBar {
-                    SettingsSwitch("Button Bars", isOn: $restore.restoreButtonBar,
-                                   hint: "Replace all sets, commands and folder assignments (\(bars.sets.count) sets, \(bars.buttons.count) buttons).")
-                }
-                if !backup.restoredBookmarks.isEmpty {
-                    SettingsSwitch("SFTP and Files bookmarks", isOn: $restore.restoreBookmarks,
-                                   hint: "Merge bookmarks for available sessions and Files.")
-                }
-                if backup.restoredSettings != nil {
-                    SettingsSwitch("Global settings", isOn: $restore.restoreSettings,
-                                   hint: "Replace General and Terminal preferences, including startup and paste behavior.")
-                }
-                if let highlights = backup.restoredHighlights {
-                    SettingsSwitch("Syntax Highlighting", isOn: $restore.restoreHighlights,
-                                   hint: "Replace current rules with the \(highlights.rules.count) rules in this backup.")
-                }
-            }
-            if hasPasswords || !additions.isEmpty {
-                Text("Sensitive Data").font(.headline)
-                SettingsSection {
-                    if hasPasswords {
-                        SettingsSwitch(hasPassphrases ? "Saved passwords and key passphrases" : "Saved passwords",
-                                       isOn: $restore.restorePasswords,
-                                       hint: restore.restoreSessions ? "Includes shared credentials used by selected sessions. Select all to include unused credentials." : "Restore shared credentials and passwords for matching local sessions.")
-                        if conflict {
-                            SettingsSwitch("Replace existing passwords", isOn: $restore.replacePasswords)
+    private func categories(plan: ConfigurationImportPlan, skipped: Int, scope: RestoreOptions.Selection) -> some View {
+        let passwords = passwordCounts(plan, scope: scope)
+        let conflict = restore.restorePasswords && passwords.existing > 0
+        return VStack(alignment: .leading, spacing: 12) {
+            if hasSessions {
+                HStack {
+                    Toggle("Sessions", isOn: $restore.restoreSessions)
+                    Spacer()
+                    if restore.restoreSessions && !backup.sessions.isEmpty {
+                        let summary = counts(new: plan.profiles.count, existing: plan.existingIDs.count)
+                        if !summary.isEmpty { Text(summary).foregroundStyle(.secondary) }
+                        if skipped > 0 {
+                            Text((summary.isEmpty ? "" : "· ") + "\(skipped) skipped").foregroundStyle(.orange)
+                                .help("Check for conflicting sessions, missing SSH keys or unavailable jump hosts.")
                         }
                     }
-                    if !additions.isEmpty {
-                        SettingsSwitch("SSH private keys", isOn: $restore.restoreKeys,
-                                       hint: "External keys become managed copies. With Sessions off, all new keys are imported.")
-                    }
                 }
             }
+            if hasPasswords {
+                HStack {
+                    Toggle(hasPassphrases ? "Saved Passwords and Key Passphrases" : "Saved Passwords",
+                           isOn: $restore.restorePasswords)
+                    Spacer()
+                    Text(passwords.label).foregroundStyle(.secondary)
+                }
+                if conflict {
+                    Toggle("Replace existing passwords", isOn: $restore.replacePasswords).padding(.leading, 20)
+                }
+            }
+            keyOptions
+            if let bars = backup.buttonBar {
+                HStack {
+                    Toggle("Button Bars", isOn: $restore.restoreButtonBar)
+                    Spacer()
+                    let sets = bars.sets.count == 1 ? "1 set" : "\(bars.sets.count) sets"
+                    let buttons = bars.buttons.count == 1 ? "1 button" : "\(bars.buttons.count) buttons"
+                    Text("\(sets) · \(buttons)").foregroundStyle(.secondary)
+                }
+                .help("Replace all sets, commands and folder assignments.")
+            }
+            if hasSettings {
+                Toggle("Global Settings", isOn: $restore.restoreSettings)
+                    .help("Restore General, Terminal and Syntax Highlighting settings.")
+            }
         }
+        .toggleStyle(.checkbox)
         .onChange(of: restore.restoreSessions) { _, enabled in
             if !enabled {
                 restore.restorePasswords = false
                 restore.restoreKeys = false
-                restore.restoreBookmarks = false
             }
         }
         .onChange(of: conflict) { _, present in
@@ -119,105 +167,43 @@ struct ConfigurationImportView: View {
         }
     }
 
-    init(model: AppModel, backup: ConfigurationBackup) {
-        self.model = model; self.backup = backup
-        _selected = State(initialValue: Set(backup.sessions.map(\.id)))
-        var matches: [UUID: UUID] = [:]
-        for entry in backup.sessions {
-            if let fingerprint = entry.keyFingerprint, fingerprint.hasPrefix("SHA256:"),
-               let key = model.keyLibrary.keys.first(where: { $0.fingerprint == fingerprint && $0.pendingDeletion != true }) {
-                matches[entry.id] = key.id
-            }
-        }
-        for key in backup.newKeys(in: model.keyLibrary.keys) {
-            for id in key.sessions { matches[id] = key.id }
-        }
-        _bindings = State(initialValue: matches)
-    }
     var body: some View {
         Group {
             if log.started {
                 BackupOperationLogView(log: log) { dismiss() }
             } else {
-                options
+                options.frame(width: 460)
             }
         }.interactiveDismissDisabled(log.running)
     }
 
     private var options: some View {
-        let keys = self.keys
-        let available = Set(keys.map(\.id))
-        let scope = restore.selection(in: backup, requested: selected, existing: model.profiles,
-                                      bindings: bindings, newKeys: additions)
-        let selection = scope.ids
-        let plan = ConfigurationImportPlan(backup: backup, existing: model.profiles, selected: selection,
-                                           keyBindings: bindings, availableKeys: available)
-        let unmapped = scope.sessions.filter {
-            $0.connectionType.usesSSH && $0.authentication.supportsKey &&
-                !plan.existingIDs.contains($0.id) && bindings[$0.id].map(available.contains) != true
+        let ids = Set(backup.sessions.map(\.id))
+        let bindings = self.bindings
+        let plan = ConfigurationImportPlan(backup: backup, existing: model.profiles, selected: ids,
+                                           keyBindings: bindings, availableKeys: Set(bindings.values))
+        var options = restore
+        if restore.restoreSessions {
+            options.skippedSessions = plan.notes.filter { !plan.existingIDs.contains($0.key) }
         }
-        let validKey = Binding<UUID?>(get: { bulkKey.flatMap { available.contains($0) ? $0 : nil } },
-                                      set: { bulkKey = $0 })
-        return VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+        let scope = options.selection(in: backup, requested: ids, existing: model.profiles,
+                                      bindings: bindings, newKeys: additions)
+        let existingFolders = Set(model.folders)
+        let newFolders = backup.folders.compactMap(SessionProfile.canonicalFolder).contains { !existingFolders.contains($0) }
+        let hasChanges = (restore.restoreSessions && (!plan.profiles.isEmpty || newFolders)) ||
+            canRestoreExtras(scope, plan: plan)
+        return VStack(alignment: .leading, spacing: 16) {
             SettingsPageTitle("Restore Backup")
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    categories(conflict: passwordConflict(plan, scope: scope))
-                    if restore.restoreSessions && !backup.sessions.isEmpty {
-                        Text("\(plan.profiles.count) ready · \(plan.existingIDs.count) already exist · \(selection.count - plan.profiles.count - plan.existingIDs.count) need attention")
-                            .font(.headline)
-                        if !unmapped.isEmpty && !keys.isEmpty {
-                            HStack {
-                                Picker("Key for unmapped sessions", selection: validKey) {
-                                    Text("Select a key").tag(nil as UUID?)
-                                    ForEach(keys) { Text($0.name).tag(Optional($0.id)) }
-                                }
-                                Button("Apply") {
-                                    guard let id = validKey.wrappedValue else { return }
-                                    for entry in unmapped { bindings[entry.id] = id }
-                                }.disabled(validKey.wrappedValue == nil)
-                            }
-                        }
-                    }
-                    ForEach(restore.restoreSessions ? backup.sessions : []) { entry in
-                        Divider()
-                        VStack(alignment: .leading, spacing: 4) {
-                            Toggle(isOn: Binding(get: { selected.contains(entry.id) }, set: { if $0 { selected.insert(entry.id) } else { selected.remove(entry.id) } })) {
-                                Text([entry.folder, entry.name].compactMap { $0 }.joined(separator: "/"))
-                            }
-                            if selected.contains(entry.id) {
-                                if entry.connectionType.usesSSH && entry.authentication.supportsKey && !plan.existingIDs.contains(entry.id) {
-                                    Picker(entry.keyName ?? "SSH Key", selection: Binding<UUID?>(get: { bindings[entry.id].flatMap { id in available.contains(id) ? id : nil } }, set: { bindings[entry.id] = $0 })) {
-                                        Text("Select a registered key").tag(nil as UUID?)
-                                        ForEach(keys) { Text($0.name).tag(Optional($0.id)) }
-                                    }
-                                }
-                                if let note = plan.notes[entry.id] { Text(note).font(.caption).foregroundStyle(.secondary) }
-                            }
-                        }.padding(.vertical, 3)
-                    }
-                }.padding(4)
-            }
-            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .persistentScrollIndicators(controlSize: .small)
-            .onChange(of: available) { _, ids in
-                if let id = bulkKey, !ids.contains(id) { bulkKey = nil }
-            }
+            categories(plan: plan, skipped: options.skippedSessions.count, scope: scope)
             Divider()
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {
-                if restore.restoreSessions && !backup.sessions.isEmpty {
-                    Button("Select All") { selected = Set(backup.sessions.map(\.id)) }
-                        .disabled(selected.count == backup.sessions.count)
-                    Button("Deselect All") { selected.removeAll() }.disabled(selected.isEmpty)
-                    Text("\(selected.count) selected").font(.caption).foregroundStyle(.secondary)
-                }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Restore") {
                     let restorePlan: AppModel.ConfigurationRestorePlan
                     do {
-                        restorePlan = try model.prepareRestore(backup, selected: selection, keyBindings: bindings, options: restore)
+                        restorePlan = try model.prepareRestore(backup, selected: ids, keyBindings: bindings, options: options)
                         guard confirmRestore(restorePlan) else { return }
                     } catch {
                         self.error = error.localizedDescription
@@ -231,10 +217,9 @@ struct ConfigurationImportView: View {
                             log.finish("Restore complete.")
                         } catch { log.fail(error) }
                     }
-                }.disabled(model.readOnly || (restore.restoreSessions && selection.count > plan.profiles.count + plan.existingIDs.count) ||
-                    (!canRestoreExtras(scope) && plan.profiles.isEmpty && !(scope.allSessions && !backup.folders.isEmpty)))
+                }.disabled(model.readOnly || !hasChanges)
             }
-        }.padding(SettingsStyle.pageInset).frame(width: 680, height: 560)
+        }.padding(SettingsStyle.pageInset)
     }
 }
 

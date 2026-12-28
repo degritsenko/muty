@@ -199,23 +199,7 @@ enum SFTPQueueTests {
 
   static func recovery() throws {
     try runSFTPTest {
-      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-      defer { try? FileManager.default.removeItem(at: directory) }
-      let store = SFTPTransferQueueStore(directory: directory, scope: "test")
-      store.returnForRecovery([
-        .init(kind: .upload, source: "/source/done", destination: "/destination/done", state: .done),
-        .init(kind: .download, source: "/source/skipped", destination: "/destination/skipped", state: .skipped)
-      ])
-      assert(!store.hasRecoverableTransfers)
-      store.returnForRecovery([
-        .init(kind: .upload, source: "/source/waiting", destination: "/destination/waiting", state: .waiting),
-        .init(kind: .upload, source: "/source/interrupted", destination: "/destination/interrupted", state: .interrupted),
-        .init(kind: .upload, source: "/source/failed", destination: "/destination/failed", state: .failed),
-        .init(kind: .upload, source: "/source/cancelled", destination: "/destination/cancelled", state: .cancelled),
-        .init(kind: .upload, source: "/source/copying", destination: "/destination/copying", state: .copying)
-      ])
-      assert(store.hasRecoverableTransfers)
-      let queue = store.makeQueue()
+      let queue = SFTPTransferQueue()
       let old = MemoryTransferExecutor()
       let owner = UUID()
       queue.attach(owner: owner, executor: old)
@@ -227,45 +211,34 @@ enum SFTPQueueTests {
       while gate == nil { await Task.yield() }
       assert(queue.items.map(\.state) == [.copying, .waiting])
       let savedIDs = queue.items.map(\.id)
-      let nextStore = SFTPTransferQueueStore(directory: directory, scope: "test")
       queue.detach(owner: owner)
       gate?.resume()
       try await task.value
 
-      let firstTab = nextStore.makeQueue()
-      let restored = nextStore.makeQueue()
-      let otherScope = SFTPTransferQueueStore(directory: directory, scope: "other")
-      assert(firstTab.items.isEmpty && restored.items.isEmpty && otherScope.recovered.isEmpty)
-      assert(nextStore.recovered.map(\.id) == savedIDs)
       let current = MemoryTransferExecutor()
-      restored.attach(owner: owner, executor: current)
-      restored.restore(owner: owner)
-      assert(nextStore.recovered.isEmpty)
-      assert(restored.items.map(\.state) == [.interrupted, .waiting])
-      assert(restored.items.map(\.id) == savedIDs)
-      restored.clearFinished()
-      try await restored.run(owner: owner, resolveConflict: replace)
-      assert(current.copied.isEmpty && restored.items.count == 2 && restored.awaitingStart)
+      queue.attach(owner: owner, executor: current)
+      assert(queue.items.map(\.state) == [.interrupted, .waiting])
+      assert(queue.items.map(\.id) == savedIDs)
+      queue.clearFinished()
+      try await queue.run(owner: owner, resolveConflict: replace)
+      assert(current.copied.isEmpty && queue.items.count == 2 && queue.awaitingStart)
       current.files["/destination/a"] = Data("existing".utf8)
       var conflicts = 0
-      restored.retry(owner: owner, id: savedIDs[0])
-      try await restored.run(owner: owner, only: savedIDs[0], resolveConflict: { _ in
+      queue.retry(owner: owner, id: savedIDs[0])
+      try await queue.run(owner: owner, only: savedIDs[0], resolveConflict: { _ in
         conflicts += 1
         return .init(choice: .keepBoth)
       })
-      assert(conflicts == 1 && restored.awaitingStart)
-      assert(restored.items.map(\.state) == [.done, .waiting] && current.copied == ["/source/a"])
+      assert(conflicts == 1 && queue.awaitingStart)
+      assert(queue.items.map(\.state) == [.done, .waiting] && current.copied == ["/source/a"])
       assert(current.files["/destination/a"] == Data("existing".utf8))
-      assert(restored.items.first?.destination == "/destination/a.copy1")
-      restored.detach(owner: owner)
-      assert(restored.items.isEmpty && nextStore.recovered.map(\.id) == savedIDs)
-      firstTab.attach(owner: owner, executor: current)
-      firstTab.restore(owner: owner)
-      firstTab.start(owner: owner)
-      try await firstTab.run(owner: owner, resolveConflict: replace)
+      assert(queue.items.first?.destination == "/destination/a.copy1")
+      queue.detach(owner: owner)
+      queue.attach(owner: owner, executor: current)
+      queue.start(owner: owner)
+      try await queue.run(owner: owner, resolveConflict: replace)
       assert(current.copied == ["/source/a", "/source/b"])
-      assert(firstTab.items.map(\.state) == [.done, .done])
-      assert(firstTab.persistenceError == nil)
+      assert(queue.items.map(\.state) == [.done, .done])
     }
   }
 
@@ -287,18 +260,19 @@ enum SFTPQueueTests {
       }
       while gate == nil { await Task.yield() }
       queue.attach(owner: newOwner, executor: new)
-      assert(old.cancels == 1 && queue.items.map(\.state) == [.cancelled, .waiting])
+      assert(old.cancels == 1 && queue.items.map(\.state) == [.interrupted, .waiting])
       queue.cancel(owner: oldOwner)
       queue.pause(owner: oldOwner)
       queue.detach(owner: oldOwner)
+      queue.start(owner: newOwner)
       try await queue.run(owner: newOwner, resolveConflict: replace)
       gate?.resume()
       try await task.value
       old.lastProgress?(SFTPProgress(name: "stale", bytes: 1, total: 1))
-      assert(oldProgress == 0 && queue.items.map(\.state) == [.cancelled, .done])
+      assert(oldProgress == 0 && queue.items.map(\.state) == [.interrupted, .done])
       assert(new.copied == ["/source/b"])
       // Replacing an owner during the conflict probe must not open a stale dialog.
-      queue.clearFinished()
+      queue.clearFinished(includingInterrupted: true)
       queue.attach(owner: oldOwner, executor: old)
       old.copyHook = nil
       old.existsHook = { queue.attach(owner: newOwner, executor: new) }
@@ -308,7 +282,7 @@ enum SFTPQueueTests {
           assertionFailure("Stale owner displayed conflict prompt")
           return .init(choice: .replace)
         })
-      assert(queue.items.first?.state == .cancelled)
+      assert(queue.items.first?.state == .interrupted)
     }
   }
 }

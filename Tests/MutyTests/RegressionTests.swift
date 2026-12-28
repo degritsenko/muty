@@ -48,8 +48,8 @@ final class RegressionTests {
         let folder = left.appendingPathComponent("demo")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         try bytes.write(to: folder.appendingPathComponent("data"))
-        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), keychain: LockedCredentials())
-        let queue = app.transferQueue(for: UUID(), profileID: nil, endpoint: "Local Files", jump: nil)
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), credentialStore: LockedCredentials())
+        let queue = SFTPTransferQueue()
         queue.localPath = left.path; queue.remotePath = right.path
         let session = UUID()
         let browser = SFTPBrowserModel(localOnly: true, client: SFTPClient(localFilesystem: true, arguments: []), app: app, sessionID: session, transferQueue: queue)
@@ -280,7 +280,7 @@ final class RegressionTests {
     @MainActor func testEditorEscapeAndCompletedTransfers() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let app = AppModel(store: ProfileStore(directory: directory), keychain: LockedCredentials())
+        let app = AppModel(store: ProfileStore(directory: directory), credentialStore: LockedCredentials())
         let queue = SFTPTransferQueue()
         try runSFTPTest {
             let owner = UUID()
@@ -386,8 +386,9 @@ final class RegressionTests {
         assert(store.entries.contains { $0.hosts.hasPrefix("|1|") && $0.matches("host.invalid") })
         let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
         assert(mode?.intValue == 0o600)
-        let backup = try store.remove([store.entries[0].id])
-        assert(FileManager.default.fileExists(atPath: backup.path))
+        try store.remove([store.entries[0].id])
+        let files = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
+        assert(files == ["known_hosts"])
         assert(store.entries.count == 2)
         let afterRemoval = try Data(contentsOf: source)
         assert(afterRemoval == original)
@@ -395,7 +396,7 @@ final class RegressionTests {
         catch let error as MutyError { assert(error.localizedDescription.contains("line 2: Revoked")) }
         let link = directory.appendingPathComponent("symlink")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
-        do { try KnownHostsStore.prepare(file: link); fatalError("Host-key symlinks must be rejected") }
+        do { try SSHHostKeyStore.prepare(file: link); fatalError("Host-key symlinks must be rejected") }
         catch is POSIXError {}
     }
     @MainActor func testSwitchToIdentityDoesNotRequireOldKeychainPassword() throws {
@@ -407,12 +408,12 @@ final class RegressionTests {
         profile.savePassword = true; profile.authentication = .password
         try store.save([profile])
         let credentials = LockedCredentials()
-        let model = AppModel(store: store, keychain: credentials)
+        let model = AppModel(store: store, credentialStore: credentials)
         profile.authentication = .identityFile; profile.identityFile = "/tmp/test-key"
         // Keep the stale flag from the saved password profile.
         try model.save(profile, password: "", reuse: false)
         assert(credentials.accesses == 0)
-        let loaded = try store.load()
+        let loaded = try store.loadCatalog().profiles
         assert(loaded.first?.authentication == .identityFile)
     }
     @MainActor func testDragMoveAndFavoritePersist() throws {
@@ -421,17 +422,17 @@ final class RegressionTests {
         let store = ProfileStore(directory: directory)
         var p = SessionProfile(); p.host = "example.invalid"; p.user = "tester"
         try store.save([p])
-        let model = AppModel(store: store, keychain: LockedCredentials())
+        let model = AppModel(store: store, credentialStore: LockedCredentials())
         assert(model.dropSessions(["muty-session:" + p.id.uuidString], into: "Prod/DB"))
         assert(!model.dropSessions([UUID().uuidString], into: "Bad"))
         model.toggleFavorite(p)
-        let saved = try store.load()
+        let saved = try store.loadCatalog().profiles
         assert(saved[0].folder == "Prod/DB" && saved[0].favorite)
         model.toggleFavorite(saved[0])
-        let removed = try store.load()
+        let removed = try store.loadCatalog().profiles
         assert(!removed[0].favorite)
         assert(model.dropSessions(["muty-session:" + p.id.uuidString], into: nil))
-        let root = try store.load()
+        let root = try store.loadCatalog().profiles
         assert(root[0].folder == nil)
         assert(model.profiles(in: nil).contains { $0.id == p.id })
         model.createFolder("Source/Empty")
@@ -441,10 +442,10 @@ final class RegressionTests {
         assert(model.dropSessions(["muty-folder:Source"], into: "Target"))
         assert(model.folders.contains("Target/Source/Empty"))
         assert(!model.folders.contains("Source"))
-        let moved = try store.load()
+        let catalog = try store.loadCatalog()
+        let moved = catalog.profiles
         assert(moved[0].id == p.id && moved[0].folder == "Target/Source")
-        let savedFolders = try store.loadFolders()
-        assert(savedFolders.contains("Target/Source/Empty"))
+        assert(catalog.folders.contains("Target/Source/Empty"))
     }
     @MainActor func testCorruptProfilesAreNotOverwritten() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -453,7 +454,7 @@ final class RegressionTests {
         let store = ProfileStore(directory: directory)
         let broken = Data("{broken-json".utf8)
         try broken.write(to: store.file)
-        let model = AppModel(store: store, keychain: LockedCredentials())
+        let model = AppModel(store: store, credentialStore: LockedCredentials())
         assert(model.readOnly)
         var p = SessionProfile(); p.host = "example.invalid"; p.user = "tester"
         do { try model.save(p, password: "", reuse: false); fatalError("save must fail") } catch {}
@@ -464,7 +465,7 @@ final class RegressionTests {
     @MainActor func testRepeatedSaveAsNeverOverwritesProfile() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let model = AppModel(store: ProfileStore(directory: directory), keychain: LockedCredentials())
+        let model = AppModel(store: ProfileStore(directory: directory), credentialStore: LockedCredentials())
         var p = SessionProfile(); p.host = "example.invalid"; p.user = "tester"
         let connection = SSHConnection(profile: p, manual: true, temporary: true, credentials: LockedCredentials())
         model.saveTemporaryProfile(connection)
@@ -499,7 +500,7 @@ final class RegressionTests {
             let backup = try BackupArchive.decode(archive, masterPassword: "disposable-archive-password")
             let plan = try destination.prepareRestore(backup, selected: [profile.id], keyBindings: [:], options: .init(restorePasswords: true))
             try destination.applyRestore(plan)
-            let restored = try destinationStore.load()
+            let restored = try destinationStore.loadCatalog().profiles
             guard let session = restored.first, restored.count == 1, session.savePassword,
                   try destination.vault.read(id: session.id) == "disposable-backup-password" else {
                 throw MutyError("The restored session did not retain its saved password.")
@@ -644,7 +645,7 @@ final class RegressionTests {
         for scenario in ["direct", "jump", "changedTarget", "changedJump"] {
             let throughJump = scenario != "direct"
             let file = directory.appendingPathComponent(scenario + "/known_hosts")
-            try KnownHostsStore.prepare(file: file)
+            try SSHHostKeyStore.prepare(file: file)
             let jumpKey = scenario == "changedJump" ? wrongKey : actualKey
             let targetKey = scenario == "changedTarget" ? wrongKey : actualKey
             try Data(("[127.0.0.1]:\(port) \(jumpKey)\n127.0.0.1 \(targetKey)\n").utf8).write(to: file)
@@ -677,7 +678,7 @@ final class RegressionTests {
                     let output = String(decoding: connection.terminal.getBufferAsData(), as: UTF8.self)
                     throw MutyError("Isolated host-key SSH failed: \(scenario); \(connection.error ?? connection.status); \(output.suffix(3000))")
                 }
-                let app = AppModel(store: ProfileStore(directory: directory.appendingPathComponent(scenario + "/profile")), keychain: LockedCredentials())
+                let app = AppModel(store: ProfileStore(directory: directory.appendingPathComponent(scenario + "/profile")), credentialStore: LockedCredentials())
                 connection.openFileBrowser(app: app)
                 let sftpDeadline = Date().addingTimeInterval(10)
                 while connection.fileBrowser?.remotePath.isEmpty == true && connection.fileBrowser?.error == nil && Date() < sftpDeadline {
@@ -963,7 +964,7 @@ final class RegressionTests {
         let original = try Data(contentsOf: source)
         let vault = VaultStore(directory: directory)
         let library = SSHKeyLibrary(directory: directory.appendingPathComponent("library"), vault: vault)
-        let imported = try library.add(file: source, copy: true)
+        let imported = try library.add(file: source)
         let stored = try library.path(for: imported.id)
         let actual = try Data(contentsOf: URL(fileURLWithPath: stored))
         assert(actual == original)
@@ -977,10 +978,35 @@ final class RegressionTests {
         try library.remove(imported)
         assert(!FileManager.default.fileExists(atPath: stored))
         assert(FileManager.default.fileExists(atPath: source.path))
-        let reference = try library.add(file: source, copy: false)
-        try library.remove(reference)
+        var linked = imported
+        linked.imported = false
+        linked.path = source.path
+        try JSONEncoder().encode([linked]).write(to: library.directory.appendingPathComponent("keys.json"))
+        let legacy = SSHKeyLibrary(directory: library.directory, vault: vault)
+        var direct = profile
+        direct.keyID = nil
+        direct.identityFile = source.path
+        // Simulate interruption after copying the key but before updating the catalog.
+        try original.write(to: URL(fileURLWithPath: stored))
+        var sessions = [profile, direct]
+        let failures = legacy.migrateLinkedKeys(in: &sessions)
+        assert(failures.isEmpty && sessions.allSatisfy { $0.keyID == imported.id && $0.identityFile == nil })
+        let migrated = try Data(contentsOf: URL(fileURLWithPath: legacy.path(for: imported.id)))
+        assert(migrated == original && legacy.keys.count == 1)
+        var retry = [direct]
+        let retried = legacy.migrateLinkedKeys(in: &retry)
+        assert(retried.isEmpty && retry[0].keyID == imported.id && legacy.keys.count == 1)
+        try legacy.remove(legacy.keys[0])
+
+        linked.fingerprint = "SHA256:changed"
+        try JSONEncoder().encode([linked]).write(to: library.directory.appendingPathComponent("keys.json"))
+        let changed = SSHKeyLibrary(directory: library.directory, vault: vault)
+        var unchanged = [profile]
+        let rejected = changed.migrateLinkedKeys(in: &unchanged)
+        assert(rejected == [linked.name] && !changed.keys[0].available && unchanged == [profile])
+        assert(!FileManager.default.fileExists(atPath: stored))
         let remaining = try Data(contentsOf: source); assert(remaining == original)
-        do { _ = try library.add(file: source.appendingPathExtension("pub"), copy: true); fatalError("public key accepted") } catch {}
+        do { _ = try library.add(file: source.appendingPathExtension("pub")); fatalError("public key accepted") } catch {}
     }
 
     func testQuickAddressAndPasteSafety() throws {
@@ -1020,7 +1046,7 @@ final class RegressionTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ProfileStore(directory: directory)
         try store.save([legacyCombined])
-        let loaded = try store.load()
+        let loaded = try store.loadCatalog().profiles
         assert(loaded.count == 1 && loaded[0].authentication == .keyAndPassword && loaded[0].keyID == nil)
         assert(!profile.x11Forwarding)
         assert(profile.allowLegacySHA1 && SessionProfile().allowLegacySHA1)
@@ -1122,7 +1148,7 @@ final class RegressionTests {
             try Data("fixture".utf8).write(to: directory.appendingPathComponent("tree/file"))
         }
         defer { try? FileManager.default.removeItem(at: root) }
-        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), keychain: LockedCredentials())
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), credentialStore: LockedCredentials())
         let client = SFTPClient(executable: URL(fileURLWithPath: "/usr/libexec/sftp-server"), arguments: ["-d", remote.path])
         let queue = SFTPTransferQueue()
         queue.localPath = local.path
@@ -1163,7 +1189,7 @@ final class RegressionTests {
         try store.save(original)
         let credentials = BulkForgetCredentials()
         credentials.secrets = [first.id: "first", second.id: "second", shared.id: "old-session", shared.credentialID!: "shared"]
-        let model = AppModel(store: store, keychain: credentials)
+        let model = AppModel(store: store, credentialStore: credentials)
         let connection = SSHConnection(profile: first, manual: true, credentials: credentials, deferredStart: true)
         model.tabs = [connection]
         let request = BulkEditRequest(folder: nil, profiles: [first, second, shared, local])
@@ -1193,7 +1219,7 @@ final class RegressionTests {
         assert(model.profiles.first { $0.id == outside.id } == outside)
         assert(model.profiles.first { $0.id == local.id } == local)
         assert(connection.status == "Settings Changed")
-        let saved = try store.load()
+        let saved = try store.loadCatalog().profiles
         assert(saved.filter { [first.id, second.id, shared.id].contains($0.id) }.allSatisfy { !$0.savePassword && $0.credentialID == nil })
         do {
             try model.forgetBulkSavedPasswords(request)
@@ -1206,7 +1232,7 @@ final class RegressionTests {
         try failedSaveStore.save([first])
         let failedSaveCredentials = BulkForgetCredentials()
         failedSaveCredentials.secrets[first.id] = "original"
-        let failedSaveModel = AppModel(store: failedSaveStore, keychain: failedSaveCredentials)
+        let failedSaveModel = AppModel(store: failedSaveStore, credentialStore: failedSaveCredentials)
         let failedSaveConnection = SSHConnection(profile: first, manual: true, credentials: failedSaveCredentials, deferredStart: true)
         failedSaveModel.tabs = [failedSaveConnection]
         let statusBeforeFailedSave = failedSaveConnection.status
@@ -1440,7 +1466,7 @@ final class RegressionTests {
         var local = root.appendingPathComponent("local")
         let remote = root.appendingPathComponent("remote")
         for path in [local, remote] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
-        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), keychain: DisposableCredentials())
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), credentialStore: DisposableCredentials())
         let client = SFTPClient(executable: URL(fileURLWithPath: "/usr/libexec/sftp-server"), arguments: ["-d", remote.path])
         let queue = SFTPTransferQueue(); queue.localPath = local.path
         let sessionID = UUID()
@@ -1532,7 +1558,7 @@ final class RegressionTests {
                 try Data(name.utf8).write(to: directory.appendingPathComponent(name))
             }
         }
-        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), keychain: DisposableCredentials())
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profiles")), credentialStore: DisposableCredentials())
         let client = SFTPClient(executable: URL(fileURLWithPath: "/usr/libexec/sftp-server"), arguments: ["-d", remote.path])
         let queue = SFTPTransferQueue(); queue.localPath = local.path
         let sessionID = UUID()
@@ -1603,7 +1629,7 @@ final class RegressionTests {
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         try Data("move".utf8).write(to: source.appendingPathComponent("file"))
         try Data("keep".utf8).write(to: destination.appendingPathComponent("file"))
-        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profile")), keychain: DisposableCredentials())
+        let app = AppModel(store: ProfileStore(directory: root.appendingPathComponent("profile")), credentialStore: DisposableCredentials())
         let client = SFTPClient(executable: URL(fileURLWithPath: "/usr/libexec/sftp-server"), arguments: [])
         defer { client.shutdown() }
         let browser = SFTPBrowserModel(client: client, app: app, sessionID: UUID(), transferQueue: SFTPTransferQueue())
@@ -1757,7 +1783,7 @@ final class RegressionTests {
         ssh = try ssh.validated(); local = try local.validated(); other = try other.validated()
         try store.save([ssh, local, other])
         let credentials = LockedCredentials()
-        let model = AppModel(store: store, keychain: credentials)
+        let model = AppModel(store: store, credentialStore: credentials)
         let connection = SSHConnection(profile: ssh, manual: true, credentials: credentials, deferredStart: true)
         let outsideConnection = SSHConnection(profile: other, manual: true, credentials: credentials, deferredStart: true)
         let temporaryConnection = SSHConnection(profile: ssh, manual: true, temporary: true, credentials: credentials, deferredStart: true)
@@ -1777,7 +1803,7 @@ final class RegressionTests {
         assert(model.profiles[0].color == "Blue" && model.profiles[1].terminalTheme == "nord")
         assert(model.profiles.prefix(2).allSatisfy { $0.icon == SessionIcon.kubernetes.rawValue })
         assert(model.profiles[2] == other)
-        let saved = try store.load()
+        let saved = try store.loadCatalog().profiles
         assert(Set(saved.map(\.id)) == Set(model.profiles.map(\.id)))
         for item in saved { assert(model.profiles.first { $0.id == item.id } == item) }
         model.editFolderSessions("Group")
@@ -1805,7 +1831,7 @@ final class RegressionTests {
         profile.host = "icons.invalid"; profile.user = "tester"; profile.folder = "Group/Sub"
         profile.icon = SessionIcon.router.rawValue
         try store.save([profile])
-        let model = AppModel(store: store, keychain: LockedCredentials())
+        let model = AppModel(store: store, credentialStore: LockedCredentials())
         model.setFolderIcon(SessionIcon.kubernetes.rawValue, for: "Group")
         model.setFolderIcon(SessionIcon.database.rawValue, for: "Group/Sub")
         model.copySessionItems([.folder("Group")], cut: false)
@@ -1815,7 +1841,7 @@ final class RegressionTests {
         assert(model.folderIcon("Group Copy") == SessionIcon.kubernetes.rawValue)
         assert(model.folderIcon("Group Copy/Sub") == SessionIcon.database.rawValue)
         assert(model.profiles.first { $0.folder == "Group Copy/Sub" }?.icon == SessionIcon.router.rawValue)
-        let reloaded = AppModel(store: store, keychain: LockedCredentials())
+        let reloaded = AppModel(store: store, credentialStore: LockedCredentials())
         assert(reloaded.folderIcon("Group Copy/Sub") == SessionIcon.database.rawValue)
         reloaded.setFolderColor("Red", for: "Group Copy")
         reloaded.setFolderIcon(nil, for: "Group Copy")
@@ -1825,7 +1851,7 @@ final class RegressionTests {
     @MainActor func testTemporaryTabSettings() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let model = AppModel(store: ProfileStore(directory: directory), keychain: LockedCredentials())
+        let model = AppModel(store: ProfileStore(directory: directory), credentialStore: LockedCredentials())
         func waitForReplacement(_ connection: SSHConnection) throws {
             try runSFTPTest {
                 while model.tabs.contains(where: { $0 === connection }) {
@@ -1957,7 +1983,7 @@ final class RegressionTests {
         var profile = SessionProfile()
         profile.host = "example.invalid"; profile.user = "tester"; profile.folder = "Prod"
         try store.save([profile])
-        let model = AppModel(store: store, keychain: LockedCredentials())
+        let model = AppModel(store: store, credentialStore: LockedCredentials())
         let connection = SSHConnection(profile: profile, manual: true, credentials: LockedCredentials(), deferredStart: true)
         model.moveSessions([profile.id], to: nil)
         assert(model.currentFolder(for: connection) == nil)
@@ -1989,7 +2015,7 @@ final class RegressionTests {
         var profile = SessionProfile()
         profile.host = "example.invalid"; profile.user = "tester"; profile.folder = "Prod"
         try store.save([profile], folders: ["Prod", "Prod/DB"])
-        let model = AppModel(store: store, keychain: LockedCredentials())
+        let model = AppModel(store: store, credentialStore: LockedCredentials())
         model.setFolderColor("Green", for: "Prod")
         assert(model.folderColor("Prod/DB") == "Green")
         model.setFolderColor("Purple", for: "Prod/DB")
@@ -2002,16 +2028,16 @@ final class RegressionTests {
         var edited = model.profiles[0]
         edited.name = "Edited"
         try model.save(edited, password: "", reuse: false)
-        let colorsAfterSave = try store.loadFolderColors()
+        let colorsAfterSave = try store.loadCatalog().folderColors
         assert(colorsAfterSave["Archive"] == "Green")
         model.toggleFavorite(edited)
         try model.applyBulkEdit(
             BulkEditRequest(folder: "Archive", profiles: model.profiles), user: nil, keyID: nil,
             changeJump: false, jumpID: nil, changeTheme: true, terminalTheme: "nord"
         )
-        let colors = try store.loadFolderColors()
+        let colors = try store.loadCatalog().folderColors
         assert(colors["Archive"] == "Green")
-        let reopened = AppModel(store: store, keychain: LockedCredentials())
+        let reopened = AppModel(store: store, credentialStore: LockedCredentials())
         assert(reopened.folderColor("Archive/DB") == "Green")
     }
     func testFolderCanonicalization() {
@@ -2056,7 +2082,7 @@ final class RegressionTests {
         local.name = "Local"; local.host = "local.invalid"; local.user = "tester"; local.folder = "Local"
         let store = ProfileStore(directory: directory)
         try store.save([local])
-        let model = AppModel(store: store, keychain: LockedCredentials())
+        let model = AppModel(store: store, credentialStore: LockedCredentials())
         model.setFolderColor("Blue", for: "Local")
 
         var incoming = SessionProfile()
@@ -2091,7 +2117,7 @@ final class RegressionTests {
         assert(model.folderIcon("Local") == "kubernetes")
         assert(model.folderIcon("Imported/Only") == FolderIcon.database.rawValue)
         assert(model.profiles.first(where: { $0.id == incoming.id })?.icon == SessionIcon.database.rawValue)
-        let persisted = try store.loadFolderColors()
+        let persisted = try store.loadCatalog().folderColors
         assert(persisted["Local"] == "Blue" && persisted["Imported/Only"] == "Green")
         let persistedCatalog = try store.loadCatalog()
         assert(persistedCatalog.folderIcons["Imported/Only"] == FolderIcon.database.rawValue)
@@ -2099,7 +2125,7 @@ final class RegressionTests {
     @MainActor func testWorkspaceSplitTabs() {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let model = AppModel(store: ProfileStore(directory: directory), keychain: LockedCredentials())
+        let model = AppModel(store: ProfileStore(directory: directory), credentialStore: LockedCredentials())
         let first = SSHConnection(profile: SessionProfile(), manual: false, credentials: LockedCredentials(), deferredStart: true)
         let second = SSHConnection(profile: SessionProfile(), manual: false, credentials: LockedCredentials(), deferredStart: true)
         model.tabs = [first, second]
@@ -2448,7 +2474,7 @@ final class RegressionTests {
             var backup = try BackupArchive.decode(data, masterPassword: "fixture")
             backup.folders = ["Other"]
             highlights.rules = []
-            let restore = RestoreOptions(restoreSessions: false, restoreHighlights: true)
+            let restore = RestoreOptions(restoreSessions: false, restoreSettings: true)
             try model.applyRestore(model.prepareRestore(backup, selected: [], keyBindings: [:], options: restore))
             assert(model.folders.isEmpty && highlights.rules.map(\.id) == rules.map(\.id))
 

@@ -41,12 +41,20 @@ struct SSHKeyReplacement {
         if openSSH {
             encoded = try OpenSSHKeyContainer(text).rewrap(current: current, new: new)
         } else {
-            var output: UnsafeMutablePointer<CChar>?
-            defer { if let output { ssh_string_free_char(output) } }
-            guard ssh_pki_export_privkey_base64_format(key, new, nil, nil, &output, SSH_FILE_FORMAT_PEM) == SSH_OK, let output else {
+            let header = text.prefix { !$0.isNewline }
+            let pkcs8 = header == "-----BEGIN PRIVATE KEY-----" || header == "-----BEGIN ENCRYPTED PRIVATE KEY-----"
+            let expectedHeader = pkcs8 ? (new == nil ? "-----BEGIN PRIVATE KEY-----" : "-----BEGIN ENCRYPTED PRIVATE KEY-----") : String(header)
+            guard let output = muty_rewrap_pem(text, current ?? "", new, pkcs8 ? 0 : 1) else {
                 throw MutyError("Cannot write this key format. The original file is unchanged.")
             }
-            encoded = String(cString: output)
+            defer { BIO_free(output) }
+            let count = BIO_ctrl_pending(output)
+            var data = Data(count: count)
+            guard data.withUnsafeMutableBytes({ BIO_read(output, $0.baseAddress, Int32(count)) }) == count,
+                  let pem = String(data: data, encoding: .utf8), pem.prefix(while: { !$0.isNewline }) == expectedHeader else {
+                throw MutyError("Cannot preserve the private key format. The original file is unchanged.")
+            }
+            encoded = pem
         }
         let verified = try SSHKeyLibrary.details(encoded, secret: openSSH ? nil : new)
         var check: ssh_key?

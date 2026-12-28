@@ -41,6 +41,7 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
         cachedViewportRow = nil
         closeReview()
         shellRows = nil
+        initialPadding = nil
         changeScrollback(lines)
         historyLimit = lines
     }
@@ -101,6 +102,7 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
         cachedViewportRow = nil
         closeReview()
+        initialPadding = nil
         driver?.resize(cols: newCols, rows: newRows)
         if let shell {
             var size = ptySize
@@ -113,7 +115,11 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
         cachedViewportRow = nil
         // SwiftTerm schedules a frame after scrolling. Refresh the thumb in viewWillDraw.
     }
-    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {
+        guard isReview, notifyUpdateChanges else { return }
+        notifyUpdateChanges = false
+        alphaValue = 1
+    }
     func clipboardCopy(source: TerminalView, content: Data) {
         // Ignore OSC 52 writes. Explicit Copy and Copy on Select use copyToClipboard.
     }
@@ -129,6 +135,24 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
     func feedOutput(_ bytes: ArraySlice<UInt8>) {
         cachedViewportRow = nil
         feed(byteArray: bytes)
+    }
+
+    // SwiftTerm queues terminal replies separately from keyboard and clipboard input.
+    // Vim treats focus reports inside bracketed paste as literal document text.
+    nonisolated override func send(source: Terminal, data: ArraySlice<UInt8>) {
+        guard data.last == 0x49 || data.last == 0x4f,
+              data.dropLast().elementsEqual([0x1b, 0x5b]) || data.dropLast().elementsEqual([0x9b]) else {
+            super.send(source: source, data: data)
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.bracketTarget != nil {
+                self.deferredFocus = data
+            } else {
+                self.send(source: self, data: data)
+            }
+        }
     }
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) {
@@ -181,6 +205,7 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
             self.cachedViewportRow = nil
             self.closeReview()
             self.shellRows = nil
+            self.initialPadding = nil
             self.alternateScrollRemainder = 0
             self.dragAnchor = nil
             guard let info = self.terminalContentSnapshot(region: .rows(0..<0)) else { return }
@@ -215,19 +240,35 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
     }
 
     private func scrollHistory(lines: Int, info: TerminalContentSnapshot, forceHistory: Bool) {
-        // Prefer screen's native scrollback. Vim often has no local history,
-        // so scrolling its empty buffer would consume the gesture without moving.
-        let hasHistory = info.liveTopRow > info.capturedRange.lowerBound
-        if let reviewRow {
-            showRow(reviewRow - lines, in: info)
-        } else if forceHistory || !hasHistory {
-            let row = retainedShellRows().count + viewportRow(info)
-            showRow(row - lines, in: info)
+        let layout = historyLayout(info)
+        if reviewRow != nil || forceHistory || layout.padding > 0 || info.liveTopRow == info.capturedRange.lowerBound {
+            showRow(layout.row - lines, in: info)
         } else if lines > 0 {
             scrollUp(lines: lines)
         } else {
             scrollDown(lines: -lines)
         }
+    }
+
+    private var initialPadding: Int?
+
+    private func historyLayout(_ info: TerminalContentSnapshot) -> (padding: Int, history: Int, row: Int) {
+        let shell = retainedShellRows().count
+        let live = info.liveTopRow - info.capturedRange.lowerBound
+        let rows = info.dimensions.rows
+        // Some pagers start writing on the last row of a fresh alternate screen.
+        // Overlap only untouched cells with shell history, never edit the live buffer.
+        let canOverlap = shell > 0 && live > 0 && rows > 1 && info.capturedRange.lowerBound == 0 &&
+            info.inputState.mouseMode == .off
+        if canOverlap, initialPadding == nil,
+           let page = terminalContentSnapshot(region: .rows(0..<rows), buffer: .alt)?.rows {
+            let emptyTop = page.dropLast().allSatisfy { $0.cells.allSatisfy(\.isBlank) }
+            initialPadding = emptyTop && page.last?.cells.contains(where: { !$0.isBlank }) == true ? rows - 1 : 0
+        }
+        let padding = canOverlap ? initialPadding ?? 0 : 0
+        // Even a short shell and file need one step back to the live screen.
+        let history = padding > 0 ? max(1, shell + live - padding) : shell + live
+        return (padding, history, reviewRow ?? max(0, history - live + viewportRow(info)))
     }
 
     private var shellRows: Range<Int>?
@@ -259,11 +300,12 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
 
     private func showRow(_ requested: Int, in info: TerminalContentSnapshot) {
         let normal = retainedShellRows()
-        let first = info.capturedRange.lowerBound
-        let target = min(max(0, requested), normal.count + info.liveTopRow - first)
-        guard target < normal.count else {
+        let layout = historyLayout(info)
+        let first = info.capturedRange.lowerBound + layout.padding
+        let target = min(max(0, requested), layout.history)
+        guard target < normal.count, target < layout.history else {
             closeReview()
-            scrollTo(row: target - normal.count)
+            scrollTo(row: target - normal.count + layout.padding)
             return
         }
         let start = normal.lowerBound + target
@@ -293,8 +335,9 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
             page.onFindRequested = onFindRequested
             page.linkReporting = .explicit
             page.highlightsAllSearchMatches = true
-            addSubview(page, positioned: .below, relativeTo: alternateScroller)
-            review = page
+            // SwiftTerm prepares the first drawing snapshot after feed returns.
+            page.alphaValue = 0
+            page.notifyUpdateChanges = true
         }
         // SwiftTerm defers resizing the hidden normal buffer until Vim exits.
         let cols = info.dimensions.cols
@@ -306,6 +349,10 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
                                                liveTopRow: 0, rows: rows)
         page.selectNone()
         page.feed(text: "\u{1b}[?25l\u{1b}[0m\u{1b}[2J\u{1b}[H" + snapshot.ansiRepresentation())
+        if review == nil {
+            addSubview(page, positioned: .below, relativeTo: alternateScroller)
+            review = page
+        }
         reviewRow = target
         needsDisplay = true
     }
@@ -317,12 +364,11 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
             if !bar.isHidden { bar.isHidden = true }
             return
         }
-        let prefix = retainedShellRows().count
-        let history = prefix + info.liveTopRow - info.capturedRange.lowerBound
+        let (_, history, row) = historyLayout(info)
         guard history > 0 else { bar.isHidden = true; return }
         let rows = info.dimensions.rows
         let proportion = CGFloat(rows) / CGFloat(rows + history)
-        let position = Double(reviewRow ?? (prefix + viewportRow(info))) / Double(history)
+        let position = Double(row) / Double(history)
         if bar.knobProportion != proportion { bar.knobProportion = proportion }
         if bar.doubleValue != position { bar.doubleValue = position }
         if bar.isHidden { bar.isHidden = false }
@@ -335,9 +381,7 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
 
     @objc private func alternateScrollerActivated(_ bar: NSScroller) {
         guard let info = terminalContentSnapshot(region: .rows(0..<0)), info.inputState.isAlternateBuffer else { return }
-        let prefix = retainedShellRows().count
-        let history = prefix + info.liveTopRow - info.capturedRange.lowerBound
-        let row = reviewRow ?? (prefix + viewportRow(info))
+        let (_, history, row) = historyLayout(info)
         switch bar.hitPart {
         case .knob, .knobSlot: showRow(Int((bar.doubleValue * Double(history)).rounded()), in: info)
         case .decrementPage: showRow(row - info.dimensions.rows, in: info)
@@ -623,12 +667,15 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
     private var pasteTask: Task<Void, Never>?
     private var pasteGeneration = UUID()
     private var bracketTarget: InputTarget?
+    private var deferredFocus: ArraySlice<UInt8>?
 
     func cancelPendingPaste() {
         pasteTask?.cancel(); pasteTask = nil; pasteGeneration = UUID()
         if let target = bracketTarget, inputTarget != nil, inputTarget == target {
             send(txt: "\u{1b}[201~")
+            if let deferredFocus { send(source: self, data: deferredFocus) }
         }
+        deferredFocus = nil
         bracketTarget = nil
     }
     override func paste(_ sender: Any) {

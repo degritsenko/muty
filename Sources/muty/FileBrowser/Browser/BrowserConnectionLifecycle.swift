@@ -13,7 +13,7 @@ final class BrowserConnectionLifecycle {
     @ObservationIgnored private(set) var sudoPasswordInMemory: String?
     @ObservationIgnored private(set) var removalClient: SFTPClient?
     @ObservationIgnored private var cleanupPassword: String?
-    @ObservationIgnored private var sudoPrompt: NSAlert?
+    @ObservationIgnored private var sudoPrompt: NativeSSHPasswordPanel?
     @ObservationIgnored private var switchingClient: SFTPClient?
     private var channelCleanup: Task<[String], Never>?
     private var previousChannelCleanup: Task<[String], Never>?
@@ -43,22 +43,14 @@ final class BrowserConnectionLifecycle {
                 guard let self, !self.disconnected else { return nil }
                 if rejected { self.sudoPasswordInMemory = nil }
                 if let password = self.sudoPasswordInMemory { return password }
-                let alert = NSAlert()
-                alert.messageText = "SFTP sudo authentication"
-                alert.informativeText = "Enter your remote user's sudo password. If prompted again, the previous password was not accepted."
-                let submit = alert.addButton(withTitle: "Continue")
-                let cancel = alert.addButton(withTitle: "Cancel")
-                self.sudoPrompt = alert
-                defer { self.sudoPrompt = nil }
-                let field = PasswordInput(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-                field.placeholderString = "Sudo password"
-                alert.accessoryView = field
-                field.revealButton.nextKeyView = cancel
-                cancel.nextKeyView = submit
-                submit.nextKeyView = field
-                alert.window.initialFirstResponder = field
-                guard alert.runWithoutAnimation() == .alertFirstButtonReturn, !self.disconnected else { return nil }
-                self.sudoPasswordInMemory = field.stringValue
+                let panel = NativeSSHPasswordPanel(endpoint: "SFTP sudo authentication",
+                    prompt: "Enter the remote user’s sudo password.", canSave: false, replaceSaved: false,
+                    passwordRejected: rejected, submitTitle: "Continue")
+                panel.title = "SFTP sudo"
+                self.sudoPrompt = panel
+                defer { panel.clearSecrets(); self.sudoPrompt = nil }
+                guard panel.run() == .OK, !self.disconnected else { return nil }
+                self.sudoPasswordInMemory = panel.result?.0
                 return self.sudoPasswordInMemory
             }
         }) : normalClient.independentChannel()
@@ -130,7 +122,7 @@ final class BrowserConnectionLifecycle {
         linkLookup.cancel()
         listings.disconnect()
         sudoPasswordInMemory = nil
-        if let sudoPrompt { ModalPresentation.stop(sudoPrompt.window, with: .abort) }
+        sudoPrompt?.finish(.abort)
         switchingClient?.shutdown()
         stopOperations()
         if let removalClient { finishRemoval(removalClient) }

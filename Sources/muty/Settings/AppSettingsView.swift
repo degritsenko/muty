@@ -4,19 +4,18 @@ import AppKit
 struct KeySelectionView: View {
     let library: SSHKeyLibrary
     @Binding var keyID: UUID?
-    @Binding var legacyPath: String?
     @ViewState private var error: String?
     var presentingWindow: (() -> NSWindow?)? = nil
     private var title: String {
         if let keyID { return library.keys.first(where: { $0.id == keyID })?.name ?? "Missing key" }
-        return legacyPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Select a key"
+        return "Select a key"
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             KeySelectionPopup(
-                keys: library.keys.filter { $0.pendingDeletion != true },
+                keys: library.keys.filter { $0.available },
                 selectedKey: keyID, title: title,
-                select: { keyID = $0; legacyPath = nil; error = nil },
+                select: { keyID = $0; error = nil },
                 chooseFile: { chooseFile(from: $0) }
             )
             if let message = error ?? library.loadError {
@@ -28,14 +27,18 @@ struct KeySelectionView: View {
         guard let ownerWindow = presentingWindow?() ?? window else { error = "Could not find the key selection window."; return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false; panel.allowsMultipleSelection = false; panel.showsHiddenFiles = true
-        panel.message = "Choose a private SSH key. It will not be added to the key library."
+        panel.message = "Import a private key into muty’s SSH key library."
         panel.animationBehavior = .none
         panel.beginSheetModal(for: ownerWindow) { response in
             guard response == .OK, let file = panel.url else { return }
-            do {
-                try SSHKeyLibrary.validateConnectionKey(file)
-                legacyPath = file.path; keyID = nil; error = nil
-            } catch { self.error = error.localizedDescription }
+            Task { @MainActor in
+                do {
+                    let key = try await library.addAsync(file: file)
+                    keyID = key.id
+                    error = nil
+                } catch is CancellationError {
+                } catch { self.error = error.localizedDescription }
+            }
         }
     }
 }
@@ -74,7 +77,7 @@ private struct KeySelectionPopup: NSViewRepresentable {
             menu?.addItem(item)
         }
         menu?.addItem(.separator())
-        menu?.addItem(NSMenuItem(title: "Choose File…", action: nil, keyEquivalent: ""))
+        menu?.addItem(NSMenuItem(title: "Import Key…", action: nil, keyEquivalent: ""))
         context.coordinator.restoreSelection(in: button)
     }
 
@@ -611,8 +614,7 @@ private struct KeyLibraryView: View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             HStack {
                 SettingsPageTitle("SSH Keys"); Spacer()
-                Button("Link Key File…") { ModalPresentation.schedule { add(copy: false) } }.help("Use the existing file at its current location.")
-                Button("Import Key Copy…") { ModalPresentation.schedule { add(copy: true) } }.help("Copy the key into muty’s private storage.")
+                Button("Import Key…") { ModalPresentation.schedule { add() } }
             }.disabled(library.busy)
             if library.busy {
                 HStack {
@@ -627,9 +629,6 @@ private struct KeyLibraryView: View {
                 TableColumn("Type") { row in
                     Text(row.info?.type ?? "—")
                 }.width(94)
-                TableColumn("Storage") { row in
-                    Text(row.key.imported ? "Imported" : "Linked")
-                }.width(78)
                 TableColumn("Passphrase") { row in
                     status(row)
                 }.width(118)
@@ -648,7 +647,7 @@ private struct KeyLibraryView: View {
                 let records = library.keys
                 details = details.filter { id, _ in records.contains { $0.id == id } }
                 failedInspections.removeAll()
-                for record in records where record.pendingDeletion != true {
+                for record in records where record.available {
                     let file = library.fileURL(for: record)
                     let info = await Task.detached(priority: .utility) { try? SSHKeyLibrary.inspect(file) }.value
                     guard !Task.isCancelled else { return }
@@ -659,7 +658,7 @@ private struct KeyLibraryView: View {
             if let key = library.keys.first(where: { $0.id == selected }) {
                 keyDetails(key)
             }
-            Text("Imported keys are independent copies. Removing a linked key leaves the original file in place.")
+            Text("Passphrase changes and removal apply only to the copy in muty.")
                 .font(.caption).foregroundStyle(.secondary)
             if let error = error ?? library.loadError { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
         }
@@ -693,6 +692,7 @@ private struct KeyLibraryView: View {
 
     @ViewBuilder private func status(_ row: KeyRow) -> some View {
         if row.key.pendingDeletion == true { Text("Retry removal").foregroundStyle(.orange) }
+        else if !row.key.imported { Text("Unavailable").foregroundStyle(.orange) }
         else if let info = row.info {
             if row.key.passphraseID != nil { Label("Saved", systemImage: "lock.fill") }
             else if info.protected { Label("Protected", systemImage: "lock") }
@@ -702,7 +702,7 @@ private struct KeyLibraryView: View {
 
     private func keyDetails(_ key: SSHKeyRecord) -> some View {
         let info = details[key.id]
-        let path = library.fileURL(for: key).path
+        let path = key.imported ? library.fileURL(for: key).path : key.path
         let sessions = model.profiles.filter { $0.authentication.supportsKey && $0.keyID == key.id }
             .map(\.name).sorted().joined(separator: ", ")
         return VStack(alignment: .leading, spacing: 10) {
@@ -713,7 +713,7 @@ private struct KeyLibraryView: View {
                         Text(fingerprint).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(fingerprint).textSelection(.enabled)
                     } else if info?.protected == true {
                         Button("Unlock to View…") { unlock(key, save: false) }.disabled(library.busy)
-                    } else { Text(failedInspections.contains(key.id) || key.pendingDeletion == true ? "Unavailable" : "Checking…") }
+                    } else { Text(failedInspections.contains(key.id) || !key.available ? "Unavailable" : "Checking…") }
                     keyIcon("Copy Fingerprint", "doc.on.doc") { copyValue(key, publicKey: false) }
                         .disabled(info == nil || library.busy || key.pendingDeletion == true)
                 }
@@ -721,7 +721,7 @@ private struct KeyLibraryView: View {
                     Text("Location").foregroundStyle(.secondary)
                     Text(path).lineLimit(1).truncationMode(.middle).help(path).textSelection(.enabled)
                     keyIcon("Show in Finder", "folder") { showInFinder(key) }
-                        .disabled(key.pendingDeletion == true)
+                        .disabled(!key.available)
                 }
                 GridRow {
                     Text("Used by").foregroundStyle(.secondary)
@@ -733,9 +733,10 @@ private struct KeyLibraryView: View {
             HStack(spacing: 6) {
                 if key.pendingDeletion != true {
                     Button("Copy Public Key") { copyValue(key, publicKey: true) }.disabled(info == nil)
+                    Button("Export…") { exportKey(key) }.disabled(info == nil)
                     if let info, !info.protected, key.passphraseID == nil {
                         Button("Set Passphrase…") { editProtection(key, info: info, remove: false) }
-                    } else if info != nil || key.passphraseID != nil {
+                    } else if key.available && (info != nil || key.passphraseID != nil) {
                         Menu("Passphrase") { protectionActions(key) }.fixedSize()
                     }
                     Spacer()
@@ -792,9 +793,10 @@ private struct KeyLibraryView: View {
         if key.pendingDeletion != true {
             Button("Copy Public Key") { copyValue(key, publicKey: true) }.disabled(details[key.id] == nil || library.busy)
             Button("Copy Fingerprint") { copyValue(key, publicKey: false) }.disabled(details[key.id] == nil || library.busy)
-            Button("Show in Finder") { showInFinder(key) }
+            Button("Export Key Pair…") { exportKey(key) }.disabled(details[key.id] == nil || library.busy)
+            Button("Show in Finder") { showInFinder(key) }.disabled(!key.available)
             Divider()
-            if details[key.id] != nil || key.passphraseID != nil {
+            if key.available && (details[key.id] != nil || key.passphraseID != nil) {
                 protectionActions(key)
                 Divider()
             }
@@ -822,10 +824,7 @@ private struct KeyLibraryView: View {
         importJob = Task {
             do {
                 let result = try await library.changeProtection(of: key, expected: info, current: oldSecret, new: newSecret)
-                let file = library.fileURL(for: key).resolvingSymlinksInPath()
-                for item in library.keys where library.fileURL(for: item).resolvingSymlinksInPath() == file {
-                    details[item.id] = result
-                }
+                details[key.id] = result
                 error = nil
             } catch is CancellationError {
             } catch { self.error = error.localizedDescription }
@@ -859,7 +858,33 @@ private struct KeyLibraryView: View {
     private func perform(_ body: () throws -> Void) {
         do { try body(); error = nil } catch { self.error = error.localizedDescription }
     }
-    private func add(copy: Bool) {
+    private func exportKey(_ key: SSHKeyRecord) {
+        ModalPresentation.schedule {
+            guard let settings = NSApp.modalWindow as? ModalSettingsWindow,
+                  settings.attachedSheet == nil, !library.busy, library.keys.contains(key) else { return }
+            let panel = NSSavePanel()
+            panel.title = "Export SSH Key Pair"
+            panel.nameFieldStringValue = (key.name as NSString).lastPathComponent
+            panel.message = "Choose a name for the private key. The public key will be saved alongside it with .pub appended."
+            panel.animationBehavior = .none
+            panel.beginSheetModal(for: settings) { response in
+                guard response == .OK, let url = panel.url else { return }
+                error = nil
+                importJob = Task {
+                    do {
+                        try await library.exportPair(key, to: url) { file in
+                            model.confirm("Replace “\(file.lastPathComponent)”?",
+                                          text: "A public key already exists at \(file.path).",
+                                          action: "Replace")
+                        }
+                    } catch is CancellationError {
+                    } catch { self.error = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    private func add() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
         panel.animationBehavior = .none
@@ -867,7 +892,7 @@ private struct KeyLibraryView: View {
         guard response == .OK, let file = panel.url else { return }
         importJob = Task {
             do {
-                selected = try await library.addAsync(file: file, copy: copy).id
+                selected = try await library.addAsync(file: file).id
                 error = nil
             } catch is CancellationError {
             } catch { self.error = error.localizedDescription }

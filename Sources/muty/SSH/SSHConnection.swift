@@ -11,7 +11,7 @@ import os
 final class SSHConnection: NSObject, Identifiable {
     nonisolated static let cleanup = DispatchGroup()
     let id = UUID()
-    let transferQueueID: UUID
+    @ObservationIgnored private(set) var transferQueue: SFTPTransferQueue?
     var profile: SessionProfile
     private(set) var connectedJumpProfile: SessionProfile?
     @ObservationIgnored var resolveJumpProfile: ((UUID) throws -> SessionProfile)?
@@ -88,10 +88,10 @@ final class SSHConnection: NSObject, Identifiable {
     private let knownHostsFile: URL
 
     init(profile: SessionProfile, manual: Bool, temporary: Bool = false,
-         credentials: any CredentialStore, knownHostsFile: URL = SSHNetworking.knownHostsFile, deferredStart: Bool = false, ignoreSavedPassword: Bool = false, transferQueueID: UUID = UUID(),
+         credentials: any CredentialStore, knownHostsFile: URL = SSHNetworking.knownHostsFile, deferredStart: Bool = false, ignoreSavedPassword: Bool = false, transferQueue: SFTPTransferQueue? = nil,
          shellDirectory: String? = nil) {
         self.shellDirectory = shellDirectory
-        self.transferQueueID = transferQueueID
+        self.transferQueue = transferQueue
         self.credentials = credentials
         self.knownHostsFile = knownHostsFile
         self.profile = profile; self.manual = manual; self.temporary = temporary
@@ -141,11 +141,14 @@ final class SSHConnection: NSObject, Identifiable {
                 try startLocalShell()
                 return
             }
+            if p.authentication.supportsKey, p.keyID == nil, keyLibrary != nil {
+                throw MutyError("Select or import an SSH key in Session Settings.")
+            }
             if p.authentication.supportsKey, let keyID = p.keyID {
                 guard let keyLibrary else { throw MutyError("SSH key library unavailable.") }
                 p.identityFile = try keyLibrary.path(for: keyID)
             }
-            try KnownHostsStore.prepare(file: knownHostsFile)
+            try SSHHostKeyStore.prepare(file: knownHostsFile)
             var resolvedJump: SessionProfile?
             if let jumpID = p.jumpHostID {
                 guard let resolveJumpProfile else { throw MutyError("Jump host is unavailable.") }
@@ -154,6 +157,9 @@ final class SSHConnection: NSObject, Identifiable {
                     throw MutyError("Select one SSH jump host without another jump host.")
                 }
                 connectedJumpProfile = jump
+                if jump.authentication.supportsKey, jump.keyID == nil, keyLibrary != nil {
+                    throw MutyError("Select or import an SSH key for the jump host.")
+                }
                 if jump.authentication.supportsKey, let keyID = jump.keyID {
                     guard let keyLibrary else { throw MutyError("SSH key library unavailable.") }
                     jump.identityFile = try keyLibrary.path(for: keyID)
@@ -289,14 +295,21 @@ final class SSHConnection: NSObject, Identifiable {
         driver.start(cols: screen.cols, rows: screen.rows)
     }
 
+    private func browserQueue() -> SFTPTransferQueue {
+        // The jump profile can change between scheduling a reconnect and connecting.
+        let jump = connectedJumpProfile?.endpoint
+        if let transferQueue, transferQueue.jumpEndpoint == jump { return transferQueue }
+        let queue = SFTPTransferQueue(jumpEndpoint: jump)
+        transferQueue = queue
+        return queue
+    }
+
     func openFileBrowser(app: AppModel, initialDirectories: (left: String, right: String)? = nil, present: Bool = true) {
         guard profile.connectionType != .localShell else { return }
         if profile.connectionType == .files {
             if fileBrowser == nil {
-                let stateID = temporary ? profile.id : transferQueueID
-                // Keep pane paths and running transfers tab-local, but recover by saved profile.
-                let queue = app.transferQueue(for: transferQueueID, profileID: temporary ? nil : profile.id,
-                                              endpoint: "Local Files", jump: nil)
+                let queue = browserQueue()
+                let stateID = temporary ? profile.id : queue.id
                 func initialPath(_ path: String?) -> String? {
                     guard let path else { return nil }
                     let expanded = (path.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
@@ -339,8 +352,7 @@ final class SSHConnection: NSObject, Identifiable {
 
     func makeSFTPBrowser(app: AppModel) -> SFTPBrowserModel? {
         guard canOpenSFTP, running, transportReady else { return nil }
-        let stateID = transferQueueID
-        let queue = app.transferQueue(for: stateID, profileID: temporary ? nil : profile.id, endpoint: profile.endpoint, jump: connectedJumpProfile)
+        let queue = browserQueue()
         queue.remotePath = "."
         let sudoReadyMarker = "MUTY_SFTP_READY_" + UUID().uuidString
         func sudoScript(pty: Bool) -> String {

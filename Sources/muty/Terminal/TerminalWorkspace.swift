@@ -605,7 +605,7 @@ private struct PaneSessionFolder<Row: View>: View {
             AnyView(PaneSessionBranch(parent: folder, profiles: profiles, searching: searching, model: model, row: row))
         } label: {
             Label { Text(String(folder.split(separator: "/").last ?? "")).foregroundStyle(.primary).lineLimit(1) } icon: {
-                FolderIconView(icon: model.folderIcon(folder), color: model.folderColor(folder).map(sessionColor) ?? .blue)
+                FolderIconView(color: model.folderColor(folder).map(sessionColor) ?? .blue)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 2)

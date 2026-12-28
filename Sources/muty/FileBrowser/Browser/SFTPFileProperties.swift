@@ -99,7 +99,8 @@ struct SFTPFileProperties: View {
                 if file.isSymlink {
                     Button("Close") { dismiss() }.keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                     Button("Apply") {
                         browser.changePermissions(file, mode: permissions, remote: remote, directory: directory)
                         dismiss()

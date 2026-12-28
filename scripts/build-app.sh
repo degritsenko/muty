@@ -12,18 +12,23 @@ fi
 bash scripts/build-ssh-deps.sh
 swift build --build-system native -c "$configuration"
 bin="$(swift build --build-system native -c "$configuration" --show-bin-path)"
-app="$PWD/dist/muty.app"
+mkdir -p "$PWD/dist"
+stage="$(mktemp -d "$PWD/dist/.muty.XXXXXXXX")"
+app="$stage/muty.app"
+target="$PWD/dist/muty.app"
+cleanup() {
+    if [[ ! -e "$target" && ( -e "$stage/previous.app" || -L "$stage/previous.app" ) ]]; then
+        mv "$stage/previous.app" "$target" || return 1
+    fi
+    rm -rf "$stage"
+}
+trap cleanup EXIT
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-rm -f "$app/Contents/MacOS/muty-sftp" "$app/Contents/MacOS/muty-askpass" "$app/Contents/MacOS/muty-ssh-proxy" "$app/Contents/Resources/OpenSSH-LICENSE"
 install -m 755 "$bin/muty" "$app/Contents/MacOS/muty"
 install -m 644 "$PWD/Sources/SecureCRTSupport/LICENSE" "$app/Contents/Resources/SecureCRTSupport-LICENSE"
 install -m 644 "$PWD/.build/checkouts/SwiftTerm/LICENSE" "$app/Contents/Resources/SwiftTerm-LICENSE"
 install -m 644 "$PWD/Assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
-install -m 644 "$PWD/Sources/muty/Resources/Kubernetes.png" "$app/Contents/Resources/Kubernetes.png"
-for bundle in "$bin"/*.bundle; do
-    [[ -d "$bundle" ]] || continue
-    ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"
-done
+ditto "$bin/SwiftTerm_SwiftTerm.bundle" "$app/Contents/Resources/SwiftTerm_SwiftTerm.bundle"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -64,14 +69,15 @@ install -m 755 "$crypto_dylib" "$frameworks/$crypto_name"
 install_name_tool -id "@rpath/$ssh_name" "$frameworks/$ssh_name"
 install_name_tool -id "@rpath/$crypto_name" "$frameworks/$crypto_name"
 install_name_tool -change "$crypto_dylib" "@loader_path/$crypto_name" "$frameworks/$ssh_name"
-install_name_tool -change "$ssh_dylib" "@loader_path/../Frameworks/$ssh_name" "$app/Contents/MacOS/muty"
+install_name_tool -change "$ssh_dylib" "@loader_path/../Frameworks/$ssh_name" \
+    -change "$crypto_dylib" "@loader_path/../Frameworks/$crypto_name" "$app/Contents/MacOS/muty"
 
 minimum=14.0
 for binary in "$app/Contents/MacOS/muty" "$frameworks/$ssh_name" "$frameworks/$crypto_name"; do
     while IFS= read -r dependency; do
         case "$dependency" in
             /usr/lib/*|/System/Library/*) ;;
-            "@loader_path/../Frameworks/$ssh_name"|"@loader_path/$crypto_name"|"@rpath/$ssh_name"|"@rpath/$crypto_name") ;;
+            "@loader_path/../Frameworks/$ssh_name"|"@loader_path/../Frameworks/$crypto_name"|"@loader_path/$crypto_name"|"@rpath/$ssh_name"|"@rpath/$crypto_name") ;;
             *) printf 'Unbundled dependency in %s: %s\n' "$binary" "$dependency" >&2; exit 1 ;;
         esac
     done < <(dependencies "$binary")
@@ -90,7 +96,12 @@ codesign --force --sign "$identity" "$frameworks/$crypto_name"
 codesign --force --sign "$identity" "$frameworks/$ssh_name"
 codesign --force --sign "$identity" --identifier local.muty.app "$app"
 codesign --verify --deep --strict "$app"
+# Replace the whole bundle so removed resources cannot survive a rebuild.
+if [[ -e "$target" || -L "$target" ]]; then
+    mv "$target" "$stage/previous.app"
+fi
+mv "$app" "$target"
 if [[ -n "${MUTY_RELEASE_VERSION:-}" ]]; then
     printf '%s %s\n' "$version" "$build" > VERSION
 fi
-printf '\nmuty %s (%s)\n%s\n' "$version" "$build" "$app"
+printf '\nmuty %s (%s)\n%s\n' "$version" "$build" "$target"

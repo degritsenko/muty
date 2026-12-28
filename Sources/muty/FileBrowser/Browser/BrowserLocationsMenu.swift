@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 struct BrowserLocationsMenu: View {
     let directory: String
@@ -10,6 +11,9 @@ struct BrowserLocationsMenu: View {
     @ViewState private var cloudPlaces: [(name: String, url: URL)] = []
     @ViewState private var diskPlaces: [(name: String, url: URL)] = []
     @ViewState private var locationsRefresh = UUID()
+
+    private static let disksTitle = "Disks"
+    private static let cloudTitle = "Cloud Storage"
 
     private var currentLocation: (name: String, icon: String) {
         func match(_ places: [Location]) -> Location? {
@@ -28,14 +32,14 @@ struct BrowserLocationsMenu: View {
         let location = currentLocation
         return Menu {
             if !cloudPlaces.isEmpty {
-                Section("Cloud Storage") {
+                Section(Self.cloudTitle) {
                     ForEach(cloudPlaces, id: \.url) { location in
                         Button(location.name) { navigate(location.url.path) }
                     }
                 }
             }
             if !diskPlaces.isEmpty {
-                Section("Disks") {
+                Section(Self.disksTitle) {
                     ForEach(diskPlaces, id: \.url) { location in
                         Button(location.name) { navigate(location.url.path) }
                     }
@@ -52,30 +56,31 @@ struct BrowserLocationsMenu: View {
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
         .frame(minWidth: 96, alignment: .leading)
         .help(location.name).accessibilityLabel("Locations, " + location.name)
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
+        .onReceive(Self.volumeChanges) { _ in
             Self.locationsGeneration = UUID()
             locationsRefresh = UUID()
         }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
-            Self.locationsGeneration = UUID()
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if visible { locationsRefresh = UUID() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { note in
+            guard visible, let menu = note.object as? NSMenu,
+                  menu.items.contains(where: { $0.title == Self.disksTitle || $0.title == Self.cloudTitle }) else { return }
             locationsRefresh = UUID()
         }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didRenameVolumeNotification)) { _ in
-            Self.locationsGeneration = UUID()
-            locationsRefresh = UUID()
-        }
-        .task(id: "\(visible)-\(locationsRefresh)") {
+        .task(id: visible ? locationsRefresh : nil) {
             guard visible else { return }
-            repeat {
-                let places = await Self.loadLocations()
-                guard !Task.isCancelled else { return }
-                cloudPlaces = places.0
-                diskPlaces = places.1
-                do { try await Task.sleep(for: .seconds(15)) }
-                catch { return }
-            } while !Task.isCancelled
+            let places = await Self.loadLocations()
+            guard !Task.isCancelled else { return }
+            cloudPlaces = places.cloud
+            diskPlaces = places.disks
         }
     }
+
+    private static let volumeChanges = Publishers.MergeMany(
+        [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification]
+            .map { NSWorkspace.shared.notificationCenter.publisher(for: $0) }
+    )
 
     private typealias Location = (name: String, url: URL)
     private typealias Locations = (cloud: [Location], disks: [Location])

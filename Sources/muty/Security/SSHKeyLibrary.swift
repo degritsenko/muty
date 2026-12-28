@@ -12,6 +12,7 @@ struct SSHKeyRecord: Codable, Identifiable, Equatable, Sendable {
     var fingerprint: String
     var passphraseID: UUID?
     var pendingDeletion: Bool?
+    var available: Bool { imported && pendingDeletion != true }
 }
 
 @MainActor
@@ -37,7 +38,7 @@ final class SSHKeyLibrary {
     }
 
     func fileURL(for key: SSHKeyRecord) -> URL {
-        key.imported ? directory.appendingPathComponent(key.id.uuidString) : URL(fileURLWithPath: key.path)
+        directory.appendingPathComponent(key.id.uuidString)
     }
 
     func expectedFingerprint(for id: UUID?) -> String? {
@@ -46,24 +47,48 @@ final class SSHKeyLibrary {
         return key.fingerprint
     }
 
-    func verifyExternalBinding(_ id: UUID) throws {
-        let file = URL(fileURLWithPath: try path(for: id))
-        guard let expected = expectedFingerprint(for: id) else {
-            throw MutyError("Cannot verify this external SSH key. Import a managed copy or select another key.")
+    // Older catalogs linked library entries or individual sessions to files outside muty.
+    func migrateLinkedKeys(in profiles: inout [SessionProfile]) -> [String] {
+        var migrated: [String: UUID] = [:]
+        var failures: [String] = []
+        for (index, old) in keys.enumerated() where !old.imported && old.pendingDeletion != true {
+            do {
+                let source = URL(fileURLWithPath: old.path)
+                try Self.validateConnectionKey(source)
+                let copy = try Self.prepareKey(file: source, directory: directory, replacing: old)
+                var updated = keys
+                updated[index] = copy
+                do { try save(updated) }
+                catch {
+                    try? FileManager.default.removeItem(at: fileURL(for: copy))
+                    throw error
+                }
+                migrated[source.path] = copy.id
+            } catch { failures.append(old.name) }
         }
-        var fingerprint = try Self.inspect(file).fingerprint
-        if fingerprint == nil, let slot = keys.first(where: { $0.id == id })?.passphraseID,
-           let secret = try vault.read(id: slot) {
-            fingerprint = try Self.inspect(file, secret: secret).fingerprint
+        for i in profiles.indices where profiles[i].authentication.supportsKey && profiles[i].keyID == nil {
+            guard let path = profiles[i].identityFile, !path.isEmpty else { continue }
+            let source = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+            do {
+                if migrated[source.path] == nil {
+                    try Self.validateConnectionKey(source)
+                    // A previous launch may have saved the library but not the session catalog.
+                    let existing = keys.first { key in
+                        key.available && FileManager.default.contentsEqual(atPath: source.path, andPath: fileURL(for: key).path)
+                    }
+                    migrated[source.path] = try existing?.id ?? add(file: source).id
+                }
+                profiles[i].keyID = migrated[source.path]
+                profiles[i].identityFile = nil
+            } catch { failures.append(profiles[i].name) }
         }
-        guard fingerprint == expected else {
-            throw MutyError("External SSH key changed or cannot be verified: " + file.lastPathComponent)
-        }
+        return failures
     }
 
     func path(for id: UUID) throws -> String {
         guard let key = keys.first(where: { $0.id == id }) else { throw MutyError("SSH key was removed. Select another key in Session Settings.") }
         guard key.pendingDeletion != true else { throw MutyError("Key deletion is pending. Retry Remove in Settings.") }
+        guard key.imported else { throw MutyError("Import the missing key and select it in Session Settings.") }
         let path = fileURL(for: key).path
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue,
@@ -87,25 +112,25 @@ final class SSHKeyLibrary {
     }
 
     @discardableResult
-    func add(file: URL, copy: Bool) throws -> SSHKeyRecord {
+    func add(file: URL) throws -> SSHKeyRecord {
         guard loadError == nil else { throw MutyError(loadError!) }
         guard !busy else { throw MutyError("Key import is in progress.") }
-        return try register(Self.prepareKey(file: file, copy: copy, directory: directory))
+        return try register(Self.prepareKey(file: file, directory: directory))
     }
 
-    func addAsync(file: URL, copy: Bool) async throws -> SSHKeyRecord {
+    func addAsync(file: URL) async throws -> SSHKeyRecord {
         guard loadError == nil else { throw MutyError(loadError!) }
         guard !busy else { throw MutyError("Key import is in progress.") }
         busy = true
         defer { busy = false }
         let directory = self.directory
         var key = try await Task.detached(priority: .userInitiated) {
-            try Self.prepareKey(file: file, copy: copy, directory: directory)
+            try Self.prepareKey(file: file, directory: directory)
         }.value
         let prepared = key
         var registered = false
         defer {
-            if !registered, prepared.imported {
+            if !registered {
                 try? FileManager.default.removeItem(at: directory.appendingPathComponent(prepared.id.uuidString))
             }
         }
@@ -161,14 +186,13 @@ final class SSHKeyLibrary {
     private func register(_ key: SSHKeyRecord) throws -> SSHKeyRecord {
         do { try save(keys + [key]) }
         catch {
-            if key.imported { try? FileManager.default.removeItem(at: directory.appendingPathComponent(key.id.uuidString)) }
+            try? FileManager.default.removeItem(at: fileURL(for: key))
             throw error
         }
         return key
     }
 
-    nonisolated private static func prepareKey(file: URL, copy: Bool, directory: URL) throws -> SSHKeyRecord {
-        if !copy { try validateConnectionKey(file) }
+    nonisolated private static func prepareKey(file: URL, directory: URL, replacing old: SSHKeyRecord? = nil) throws -> SSHKeyRecord {
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
         guard let size = attributes[.size] as? NSNumber, size.intValue <= 1_048_576,
               attributes[.type] as? FileAttributeType == .typeRegular else {
@@ -184,16 +208,32 @@ final class SSHKeyLibrary {
               text.hasPrefix("-----BEGIN ENCRYPTED PRIVATE KEY-----") else {
             throw MutyError("Select an OpenSSH/PEM private key, not a .pub or PuTTY .ppk file. Convert .ppk with PuTTYgen first.")
         }
-        let fingerprint = try Self.details(text).fingerprint ?? "Fingerprint unavailable for encrypted PEM"
+        let fingerprint = try Self.details(text).fingerprint
+        let expected = old?.fingerprint
+        if let expected, expected.hasPrefix("SHA256:"), let fingerprint, expected != fingerprint {
+            throw MutyError("SSH key changed.")
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        let key = SSHKeyRecord(id: UUID(), name: file.lastPathComponent, path: copy ? "" : file.path,
-                               imported: copy, fingerprint: fingerprint)
+        let key = SSHKeyRecord(id: old?.id ?? UUID(), name: old?.name ?? file.lastPathComponent,
+                               path: "", imported: true,
+                               fingerprint: fingerprint ?? expected ?? "Fingerprint unavailable for encrypted PEM",
+                               passphraseID: old?.passphraseID)
         let destination = directory.appendingPathComponent(key.id.uuidString)
-        if copy {
-            // Copy unchanged bytes, retaining the original key's passphrase protection.
-            try data.write(to: destination, options: [.atomic])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        // Resume an interrupted migration only if the existing copy matches byte for byte.
+        if old != nil, FileManager.default.fileExists(atPath: destination.path) {
+            let attrs = try FileManager.default.attributesOfItem(atPath: destination.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  attrs[.referenceCount] as? Int == 1, try Data(contentsOf: destination) == data else {
+                throw MutyError("Conflicting private key in the SSH key library.")
+            }
+        } else {
+            try data.write(to: destination, options: .withoutOverwriting)
+        }
+        do { try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path) }
+        catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
         }
         return key
     }
@@ -260,8 +300,70 @@ final class SSHKeyLibrary {
         return info
     }
 
+    func exportPair(_ record: SSHKeyRecord, to destination: URL,
+                    confirmReplacement: (URL) -> Bool) async throws {
+        guard !busy, keys.contains(record) else { throw MutyError("Key unavailable.") }
+        guard destination.pathExtension.lowercased() != "pub" else {
+            throw MutyError("Choose a private key name without the .pub extension.")
+        }
+        let folder = directory.resolvingSymlinksInPath().path
+        let publicFile = destination.appendingPathExtension("pub")
+        for file in [destination, publicFile] {
+            guard !file.resolvingSymlinksInPath().path.hasPrefix(folder + "/") else {
+                throw MutyError("Choose a destination outside the SSH key library.")
+            }
+        }
+        let source = URL(fileURLWithPath: try path(for: record.id))
+        let bytes = try Data(contentsOf: source)
+        guard bytes.count <= 1_048_576, let text = String(data: bytes, encoding: .utf8) else {
+            throw MutyError("Invalid SSH key.")
+        }
+        var info = try Self.details(text)
+        if info.publicKey == nil {
+            // Encrypted PEM files require the passphrase to derive the public key.
+            info = try await unlockDetails(for: record, saveSecret: false)
+            guard try Data(contentsOf: source) == bytes else { throw MutyError("SSH key changed during export.") }
+        }
+        guard let publicKey = info.publicKey,
+              expectedFingerprint(for: record.id).map({ $0 == info.fingerprint }) ?? true else {
+            throw MutyError("Cannot verify the public key for this private key.")
+        }
+        let manager = FileManager.default
+        let replacing = manager.fileExists(atPath: publicFile.path)
+        if replacing {
+            let attributes = try manager.attributesOfItem(atPath: publicFile.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                throw MutyError("Choose a different name. The .pub path is not a regular file.")
+            }
+            guard confirmReplacement(publicFile) else { throw CancellationError() }
+        }
+        try Task.checkCancellation()
+        // Keep the previous public key until the atomic private-key write succeeds.
+        let staged = destination.deletingLastPathComponent().appendingPathComponent(".muty-public-" + UUID().uuidString)
+        try ProtectedStorage.write(Data((publicKey + "\n").utf8), to: staged)
+        let flags = UInt32(replacing ? RENAME_SWAP : RENAME_EXCL)
+        guard renamex_np(staged.path, publicFile.path, flags) == 0 else {
+            let failure = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            try? manager.removeItem(at: staged)
+            throw failure
+        }
+        do {
+            try ProtectedStorage.write(bytes, to: destination)
+        } catch {
+            if replacing {
+                guard Darwin.rename(staged.path, publicFile.path) == 0 else {
+                    throw MutyError("Export failed. The previous public key is at " + staged.path)
+                }
+            } else {
+                try manager.removeItem(at: publicFile)
+            }
+            throw error
+        }
+        if replacing { try manager.removeItem(at: staged) }
+    }
+
     func changeProtection(of record: SSHKeyRecord, expected: Details, current: String?, new: String?) async throws -> Details {
-        guard !busy, keys.contains(record), record.pendingDeletion != true else { throw MutyError("Key unavailable.") }
+        guard !busy, keys.contains(record), record.available else { throw MutyError("Key unavailable.") }
         busy = true
         defer { busy = false }
         let url = fileURL(for: record)
@@ -269,20 +371,16 @@ final class SSHKeyLibrary {
             try SSHKeyReplacement(source: url, expected: expected, current: current, new: new)
         }.value
         try Task.checkCancellation()
-        let path = url.resolvingSymlinksInPath()
-        let affected = keys.indices.filter { fileURL(for: keys[$0]).resolvingSymlinksInPath() == path }
-        let ids = affected.compactMap { keys[$0].passphraseID }
+        guard let index = keys.firstIndex(of: record) else { throw MutyError("Key unavailable.") }
         var updated = keys
-        for index in affected {
-            if new == nil { updated[index].passphraseID = nil }
-            if let fingerprint = replacement.details.fingerprint { updated[index].fingerprint = fingerprint }
-        }
-        if !ids.isEmpty { try vault.ensureAvailable() }
+        if new == nil { updated[index].passphraseID = nil }
+        if let fingerprint = replacement.details.fingerprint { updated[index].fingerprint = fingerprint }
+        if record.passphraseID != nil { try vault.ensureAvailable() }
         try Task.checkCancellation()
         try replacement.commit {
-            let previous = ids.isEmpty ? nil : try vault.snapshot()
-            if var document = previous {
-                for id in ids { document.sessionPasswords[id.uuidString] = new }
+            let previous = record.passphraseID == nil ? nil : try vault.snapshot()
+            if var document = previous, let id = record.passphraseID {
+                document.sessionPasswords[id.uuidString] = new
                 try vault.replace(document)
             }
             do { if updated != keys { try save(updated) } }
@@ -349,8 +447,7 @@ final class SSHKeyLibrary {
     private func save(_ updated: [SSHKeyRecord]) throws {
         guard loadError == nil else { throw MutyError(loadError!) }
         try prepareDirectory()
-        try JSONEncoder().encode(updated).write(to: catalog, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: catalog.path)
+        try ProtectedStorage.write(JSONEncoder().encode(updated), to: catalog)
         keys = updated
     }
 
@@ -462,20 +559,22 @@ extension SSHKeyLibrary {
         guard !busy, loadError == nil else { throw MutyError("SSH key library unavailable.") }
         var result: [BackupKey] = []
         var indices: [UUID: Int] = [:]
-        var paths: [URL: Int] = [:]
-        func capture(_ url: URL, name: String, record: SSHKeyRecord? = nil) throws -> Int {
+        func capture(_ record: SSHKeyRecord) throws -> Int {
+            guard record.imported else { throw MutyError("Cannot back up missing SSH key: " + record.name) }
+            let url = fileURL(for: record)
+            let name = record.name
             try Self.validateConnectionKey(url)
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
             guard let data = try handle.read(upToCount: 1_048_577), data.count <= 1_048_576,
                   let text = String(data: data, encoding: .utf8) else { throw MutyError("Invalid or oversized key: " + name) }
             var secret: String?
-            if includePasswords, let id = record?.passphraseID {
+            if includePasswords, let id = record.passphraseID {
                 guard let value = try vault.read(id: id) else { throw MutyError("Missing passphrase for " + name) }
                 secret = value
             }
             let fingerprint = try Self.details(text, secret: secret).fingerprint
-            if let expected = record?.fingerprint, expected.hasPrefix("SHA256:"), expected != fingerprint {
+            if record.fingerprint.hasPrefix("SHA256:"), record.fingerprint != fingerprint {
                 throw MutyError("SSH key changed: " + name)
             }
             if let index = result.firstIndex(where: { $0.bytes == data || (fingerprint != nil && $0.fingerprint == fingerprint) }) {
@@ -486,20 +585,10 @@ extension SSHKeyLibrary {
             return result.count - 1
         }
         for key in keys where key.pendingDeletion != true {
-            let url = fileURL(for: key)
-            let index = try capture(url, name: key.name, record: key)
-            indices[key.id] = index
-            paths[url] = index
+            indices[key.id] = try capture(key)
         }
         for (i, profile) in profiles.enumerated() where profile.connectionType.usesSSH && profile.authentication.supportsKey {
-            let index: Int
-            if let id = profile.keyID, let found = indices[id] {
-                index = found
-            } else if profile.keyID == nil, let path = profile.identityFile, !path.isEmpty {
-                let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-                index = try paths[url] ?? capture(url, name: url.lastPathComponent)
-                paths[url] = index
-            } else { throw MutyError("Missing SSH key for " + profile.name) }
+            guard let id = profile.keyID, let index = indices[id] else { throw MutyError("Missing SSH key for " + profile.name) }
             result[index].sessions.append(profile.id)
             configuration.sessions[i].keyName = result[index].name
             configuration.sessions[i].keyFingerprint = result[index].fingerprint

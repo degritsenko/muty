@@ -1,5 +1,6 @@
 module CLibSSH [system] {
     header "Bridge.h"
     link "ssh"
+    link "crypto"
     export *
 }

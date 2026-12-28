@@ -207,6 +207,8 @@ final class BrowserListingCoordinator {
             if queue.paused { continue }
             let path = pane.directory.canonicalPath
             guard !path.isEmpty, !(remote ? loadingCopyDirectory : loadingLocal) else { continue }
+            // Keep polling SFTP, SMB and panes without a working filesystem observer.
+            if pane.watcher.activePath == path { continue }
             let request = remote ? copyDirectoryRequest : localListingRequest
             let previous = stamp?.request == request ? stamp : nil
             do {

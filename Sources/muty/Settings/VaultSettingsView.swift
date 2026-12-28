@@ -189,6 +189,9 @@ private struct CredentialEditor: View {
     @ViewState private var value: SavedCredential
     @ViewState private var confirmation: String
     @ViewState private var error: String?
+    @FocusState private var focus: PasswordFocus?
+    private var ready: Bool { !value.password.isEmpty && value.password.utf8.elementsEqual(confirmation.utf8) }
+
     init(model: AppModel, credential: SavedCredential) {
         self.model = model; _value = State(initialValue: credential); _confirmation = State(initialValue: credential.password)
     }
@@ -196,20 +199,21 @@ private struct CredentialEditor: View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             SettingsPageTitle("Shared Credential")
             SettingsSection {
-                TextField("Name", text: $value.title)
-                TextField("Username", text: $value.username)
-                RevealablePasswordField("Password", text: $value.password)
-                RevealablePasswordField("Confirm password", text: $confirmation)
+                TextField("Name", text: $value.title).focused($focus, equals: .name)
+                TextField("Username", text: $value.username).focused($focus, equals: .username)
+                RevealablePasswordField("Password", text: $value.password, focus: $focus, confirmation: $confirmation)
             }
             Text("Changes apply to all linked sessions on their next connection.").font(.caption).foregroundStyle(.secondary)
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
-                Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).focused($focus, equals: .cancel)
                 Button("Save") {
                     do { try model.saveSharedCredential(value); dismiss() } catch { self.error = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction).disabled(value.password.isEmpty || !value.password.utf8.elementsEqual(confirmation.utf8))
+                }.keyboardShortcut(.defaultAction).disabled(!ready).focused($focus, equals: .save)
             }
         }.padding(SettingsStyle.pageInset).frame(width: 440)
+        .passwordTabOrder($focus, after: [.name, .username], canSave: ready)
         .onDisappear { value.password = ""; confirmation = "" }
     }
 }

@@ -85,7 +85,6 @@ struct SessionProfileLabel: View {
 }
 
 struct FolderIconView: View {
-    let icon: String?
     let color: Color
     var body: some View { Image(systemName: "folder.fill").foregroundStyle(color).frame(width: 16, height: 16) }
 }

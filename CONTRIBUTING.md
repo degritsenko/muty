@@ -1,22 +1,25 @@
 # Contributing
 
+Report vulnerabilities privately as described in the [security policy](SECURITY.md#reporting-a-vulnerability).
+
 ## Development
 
-Requires Apple silicon, macOS 14 or later, Swift 6.0 or later, Xcode command-line tools, and CMake on PATH.
+Use an Apple silicon Mac running macOS 14 or later with Xcode command-line tools, Swift 6.2 or later and CMake on your `PATH`.
+
+From the repository root, build the SSH dependencies and the Swift package.
 
 ```sh
 bash scripts/build-ssh-deps.sh
 swift build --build-system native
-bash scripts/test.sh
 ```
 
-Docker is required only for the SSH/SFTP integration gate:
+The dependency script downloads pinned libssh and OpenSSL source archives, verifies their SHA-256 checksums and builds both libraries for macOS 14. No Homebrew libraries are required.
 
-```sh
-MUTY_TEST_PTY=1 bash scripts/test-integration.sh
-```
+## Testing
 
-Before submitting a pull request:
+Use disposable credentials, profiles, Keychain items and servers. Never use production data or systems. Add or extend tests only for changed behavior, concrete bug fixes or critical security and data-loss risks.
+
+Run these checks before submitting a pull request.
 
 ```sh
 for script in scripts/*.sh; do bash -n "$script"; done
@@ -24,25 +27,22 @@ git diff --check
 bash scripts/test.sh
 ```
 
-Run the full release gate with `bash scripts/check-release.sh`. It requires
-Docker and verifies the built application's signature.
-
-## Packaging
-
-`bash scripts/build-app.sh` builds an ad-hoc-signed app using the checked-in
-version and build number. To advance the build number and record a release
-version after a successful build and signature verification:
+For SSH or SFTP changes, start Docker and run the integration checks **after** `scripts/test.sh` builds the test executable.
 
 ```sh
-MUTY_RELEASE_VERSION=0.7.1 bash scripts/build-app.sh
+MUTY_TEST_PTY=1 bash scripts/test-integration.sh
 ```
-
-Set `SIGN_IDENTITY` to a Developer ID Application identity for distribution.
-
-Keep changes focused. Add or extend tests only for changed behavior, concrete bug fixes, or critical security/data-loss risks. Do not use production credentials, profiles, Keychain records or remote systems in tests.
 
 ## Pull requests
 
-Describe the user-visible behavior, security implications, verification performed and manual checks skipped. Do not commit generated builds, profiles, XML exports, credentials, private keys, logs or machine-specific paths.
+- Keep changes focused. Describe what changes for users and any security or data-loss risks.
+- List the checks you ran, their results and any manual checks you skipped.
+- Exclude generated builds, profiles, XML exports, credentials, private keys, logs and machine-specific paths.
 
-Security vulnerabilities must follow `SECURITY.md` instead of public issues.
+## Packaging and releases
+
+Run `bash scripts/build-app.sh` to build an ad-hoc-signed app at `dist/muty.app` using the current version and build number. For distribution, set `SIGN_IDENTITY` to a Developer ID Application identity.
+
+Set `MUTY_RELEASE_VERSION` to the new version before running the build script. After a successful build and signature check, the script records the version and increments the build number.
+
+Before publishing, run `bash scripts/check-release.sh`. This requires Docker, runs the test and integration checks, builds the app and verifies its signature.

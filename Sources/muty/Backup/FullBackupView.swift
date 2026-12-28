@@ -13,6 +13,7 @@ struct FullBackupExportView: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var includePasswords = true
     @ViewState private var includeKeys = false
+    @FocusState private var focus: PasswordFocus?
     @ViewState private var password = ""
     @ViewState private var confirmation = ""
     @ViewState private var busy = false
@@ -31,51 +32,27 @@ struct FullBackupExportView: View {
         }.interactiveDismissDisabled(log.running)
     }
 
-    private var externalKeySessions: [SessionProfile] {
-        model.profiles.filter {
-            $0.connectionType.usesSSH && $0.authentication.supportsKey &&
-                $0.keyID == nil && $0.identityFile?.isEmpty == false
-        }
-    }
-
     private var options: some View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             SettingsPageTitle("Back Up")
-            SettingsSection {
-                SettingsSwitch("Include passwords", isOn: $includePasswords)
-                Text("Sessions, folders, bookmarks, Button Bar, global settings and Syntax Highlighting are always included. Passwords include shared credentials and saved passphrases for exported keys.")
-                    .font(.caption).foregroundStyle(.secondary)
-                SettingsSwitch("Include SSH private keys", isOn: $includeKeys)
-                Text("Includes all library keys and external session keys. External files are restored as managed copies.")
-                    .font(.caption).foregroundStyle(.secondary)
-                if !includeKeys && !externalKeySessions.isEmpty {
-                    Text("Select a key from the SSH key library for these sessions when restoring.")
-                        .font(.callout)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(externalKeySessions) { profile in
-                                Text([profile.folder, profile.name].compactMap { $0 }.joined(separator: "/"))
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                    .persistentScrollIndicators()
-                    .frame(height: min(CGFloat(externalKeySessions.count) * 22, 100))
-                    .font(.caption)
-                }
+            Text("Sessions, folders, bookmarks, Button Bars, global settings and Syntax Highlighting are always included.")
+                .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("Include saved passwords", isOn: $includePasswords)
+                    .focused($focus, equals: .includePasswords)
+                    .help("Includes shared credentials and saved passphrases for exported keys.")
+                Toggle("Include all SSH private keys", isOn: $includeKeys)
+                    .focused($focus, equals: .includeKeys)
             }
-            SettingsSection {
+            .toggleStyle(.checkbox)
+            Divider()
+            VStack(alignment: .leading, spacing: SettingsStyle.rowSpacing) {
                 Text("Backups are encrypted. The backup password can differ from your master password.")
                     .fixedSize(horizontal: false, vertical: true)
                     .font(.callout).foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Backup password").font(.callout)
-                    RevealablePasswordField("Backup password", text: $password).labelsHidden()
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Confirm backup password").font(.callout)
-                    RevealablePasswordField("Confirm backup password", text: $confirmation).labelsHidden()
-                }
+                RevealablePasswordField("Backup password", text: $password, focus: $focus, confirmation: $confirmation,
+                                        confirmationTitle: "Confirm backup password", showTitles: true)
+                    .labelsHidden()
                 if password.utf8.count > 1024 {
                     Text("Backup password exceeds 1024 UTF-8 bytes.").font(.caption).foregroundStyle(.red)
                 } else if !confirmation.isEmpty && !password.utf8.elementsEqual(confirmation.utf8) {
@@ -89,9 +66,12 @@ struct FullBackupExportView: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
+                    .focused($focus, equals: .cancel)
                 Button("Save Backup…", action: export).keyboardShortcut(.defaultAction).disabled(busy || !ready)
+                    .focused($focus, equals: .save)
             }
         }.padding(SettingsStyle.pageInset).frame(width: 470)
+        .passwordTabOrder($focus, after: [.includePasswords, .includeKeys], canSave: ready)
         .disabled(busy).interactiveDismissDisabled(busy)
         .onDisappear { password = ""; confirmation = "" }
     }
@@ -132,19 +112,23 @@ struct BackupUnlockView: View {
     let model: AppModel
     let backup: LockedBackup
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var focus: PasswordFocus?
     @ViewState private var password = ""
     @ViewState private var busy = false
     @ViewState private var error: String?
+    private var ready: Bool { !busy && !password.isEmpty && password.utf8.count <= 1024 }
+
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             SettingsPageTitle("Unlock Backup")
-            RevealablePasswordField("Backup password", text: $password)
+            RevealablePasswordField("Backup password", text: $password, focus: $focus)
                 .settingsGroup()
             if busy { ProgressView("Decrypting…") }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
+                    .focused($focus, equals: .cancel)
                 Button("Unlock") {
                     busy = true; error = nil
                     let secret = password; let data = backup.data
@@ -156,9 +140,11 @@ struct BackupUnlockView: View {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { model.configurationImport = document }
                         } catch { self.error = error.localizedDescription; busy = false }
                     }
-                }.keyboardShortcut(.defaultAction).disabled(busy || password.isEmpty || password.utf8.count > 1024)
+                }.keyboardShortcut(.defaultAction).disabled(!ready)
+                    .focused($focus, equals: .save)
             }
         }.padding(SettingsStyle.pageInset).frame(width: 400)
+        .passwordTabOrder($focus, canSave: ready, hasConfirmation: false)
         .disabled(busy).interactiveDismissDisabled(busy)
         .onDisappear { password = "" }
     }

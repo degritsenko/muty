@@ -260,7 +260,9 @@ private struct SFTPFilePane: View {
     private var currentDirectory: BrowserDirectory { pane.directory }
     private var directory: String { currentDirectory.logicalPath }
     private var watchedDirectory: String {
-        watchDirectories && isLocalPane ? currentDirectory.canonicalPath : ""
+        guard watchDirectories, isLocalPane else { return "" }
+        if browser.copyingFiles && (isSMBVolume || browser.transferQueue.paused) { return "" }
+        return currentDirectory.canonicalPath
     }
     private var unavailable: Bool { browser.busy || (!remote && browser.loadingLocal) || (remote && (browser.disconnected || browser.remotePath.isEmpty)) }
     private var navigationUnavailable: Bool { !browser.canBrowse || (!remote && browser.loadingLocal) || (remote && (browser.disconnected || browser.remotePath.isEmpty)) }
@@ -387,7 +389,7 @@ private struct SFTPFilePane: View {
             Button(remote && !browser.localOnly ? "Remove…" : "Move to Trash…", role: .destructive) {
                 selection.wrappedValue = ids; browser.removeSelection(remote: remote)
             }
-            .keyboardShortcut(KeyboardShortcut(.delete, modifiers: isLocalPane ? .command : []))
+            .keyboardShortcut(.delete, modifiers: .command)
             .disabled(unavailable || browser.removing)
         }
         if isLocalPane {
@@ -820,10 +822,10 @@ private struct SFTPFilePane: View {
         .task(id: watchedDirectory) {
             let watchedPath = watchedDirectory
             guard !watchedPath.isEmpty else { return }
-            await DirectoryWatcher.watch(watchedPath) {
+            await pane.watcher.watch(watchedPath) {
                 @MainActor func canRefresh() -> Bool {
-                    creationID == nil && !browser.busy && !browser.removing &&
-                        !browser.loadingLocal && !browser.disconnected &&
+                    creationID == nil && browser.canBrowse && !browser.removing && !browser.disconnected &&
+                        !(remote ? browser.loadingCopyDirectory : browser.loadingLocal) &&
                         currentDirectory.canonicalPath == watchedPath
                 }
                 guard canRefresh() else { return false }
@@ -1030,11 +1032,11 @@ private struct SFTPFilePane: View {
             }
         }
         let delete = press.key == .delete || press.characters == "\u{7f}" || press.characters == "\u{f728}"
-        let filesDelete = isLocalPane && modifiers == .command && delete
-        let sftpDelete = !browser.localOnly && remote && modifiers.isEmpty && delete
+        if delete && modifiers.isEmpty { return .handled }
+        let standardDelete = modifiers == .command && delete
         let permanentDelete = isLocalPane && modifiers == [.command, .shift] && delete
-        if filesDelete && isSMBVolume { return .handled }
-        if filesDelete || sftpDelete || permanentDelete {
+        if standardDelete && isSMBVolume { return .handled }
+        if standardDelete || permanentDelete {
             guard !unavailable, !browser.removing, !selectedFiles.isEmpty else { return .handled }
             browser.activePaneRemote = remote
             selection.wrappedValue = selectedFiles

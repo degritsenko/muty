@@ -121,7 +121,7 @@ struct SessionProfile: Codable, Identifiable, Equatable {
         guard p.jumpHostID != p.id else { throw MutyError("A session cannot use itself as jump host.") }
         var listeners = Set<String>()
         for rule in p.forwards where rule.enabled != false {
-            _ = try rule.arguments()
+            try rule.validate()
             guard listeners.insert(rule.listenerKey).inserted else {
                 throw MutyError("Duplicate listening address/port in forwarding rules.")
             }
@@ -264,30 +264,6 @@ struct ProfileStore {
         } catch {
             throw MutyError("Could not read \(file.path). The file was not changed. \(error.localizedDescription)")
         }
-    }
-
-    func load() throws -> [SessionProfile] {
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
-        do {
-            let doc = try JSONDecoder().decode(Document.self, from: Data(contentsOf: file))
-            guard doc.version == 1 else { throw MutyError("Unsupported profiles version.") }
-            guard Set(doc.profiles.map(\.id)).count == doc.profiles.count else {
-                throw MutyError("Duplicate profile IDs.")
-            }
-            return try doc.profiles.map { try $0.validated() }
-        } catch {
-            throw MutyError("Could not read \(file.path). The file was not changed. \(error.localizedDescription)")
-        }
-    }
-
-    func loadFolders() throws -> [String] {
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
-        return try JSONDecoder().decode(Document.self, from: Data(contentsOf: file)).folders ?? []
-    }
-
-    func loadFolderColors() throws -> [String: String] {
-        guard FileManager.default.fileExists(atPath: file.path) else { return [:] }
-        return try JSONDecoder().decode(Document.self, from: Data(contentsOf: file)).folderColors ?? [:]
     }
 
     func save(_ profiles: [SessionProfile], folders: [String] = [], folderColors: [String: String]? = nil) throws {

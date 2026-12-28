@@ -260,7 +260,7 @@ private struct ActiveTunnelEditor: View {
             ForwardRuleFields(rule: $rule, server: server)
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction); Button("Apply and Start") {
-                do { rule.enabled = true; _ = try rule.arguments(); try apply(rule); dismiss() } catch { self.error = error.localizedDescription }
+                do { rule.enabled = true; try rule.validate(); try apply(rule); dismiss() } catch { self.error = error.localizedDescription }
             } }
         }.padding(SettingsStyle.pageInset).frame(width: 480, height: 420)
     }

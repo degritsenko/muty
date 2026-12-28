@@ -1,11 +1,33 @@
 # Privacy
 
-muty does not require an account and does not include telemetry, analytics, advertising or a muty-operated cloud service.
+muty requires no account and has no telemetry, analytics, advertising or muty-operated cloud service.
 
-Data such as sessions, preferences, credentials, backups, terminal logs and transfer history is processed locally. muty uses bundled libssh for SSH connections, SFTP channels and tunnels. It checks server keys against its local host-key file.
+## Local data
 
-By default, muty requests the latest release from the GitHub API at startup. You can turn off “Check for updates at startup” in Settings or check manually. GitHub receives your IP address and the request headers, including the user agent `muty`. The update check sends no session details or credentials.
+muty processes sessions, preferences, credentials, backups and terminal logs on your Mac. It checks SSH server keys against a local [host key file](SECURITY.md#host-keys).
 
-Passwords and SSH key passphrases may be stored in the local muty vault. muty can reference a private SSH key at its original path or store a local copy in its key library when you choose to import a copy. Changing passphrase protection on a linked key modifies the original file. For an imported key, only the local copy changes. muty backups exclude private key files. Plain backups that include passwords contain readable secrets and require explicit acknowledgement.
+SFTP transfer queues stay in memory. Closing a tab clears its queue. Quitting muty clears all queues.
 
-Terminal output logging is opt-in. Log files may contain sensitive remote output and are created with mode `0600`.
+## Network requests
+
+muty uses bundled libssh for SSH connections, SFTP transfers and tunnels.
+
+By default, muty checks the GitHub API for the latest release at startup. GitHub receives your IP address and request headers, including the user agent `muty`. The request contains no session details or credentials.
+
+Turn off **Check for updates at startup** in Settings to use manual checks only.
+
+## Passwords and SSH keys
+
+You can save passwords and SSH key passphrases in the [local vault](SECURITY.md#credentials).
+
+muty copies private keys into its local SSH key library and preserves their passphrase protection. Changing a passphrase or deleting a key affects only the library copy. On upgrade, muty copies previously linked keys into the library when the source files are available.
+
+## Backups
+
+muty encrypts new backups with a backup password. Private SSH keys are excluded by default. Selecting **Include SSH private keys** includes all private keys in the library.
+
+**Older unencrypted backups may contain readable passwords.**
+
+## Terminal logs
+
+Logging is off by default. If you enable it, muty creates log files with permissions `0600` (owner read and write only). Logs may contain sensitive remote output.

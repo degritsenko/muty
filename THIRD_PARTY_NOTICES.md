@@ -2,7 +2,7 @@
 
 ## SwiftTerm
 
-muty uses SwiftTerm 1.20.0 by Miguel de Icaza and contributors under the MIT License.
+muty uses SwiftTerm 1.99.6 by Miguel de Icaza and contributors under the MIT License.
 
 The dependency is declared in `Package.swift`. Its license is copied into application bundles as `Contents/Resources/SwiftTerm-LICENSE`.
 

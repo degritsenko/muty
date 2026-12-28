@@ -1,5 +1,41 @@
 import Foundation
 import Darwin
+import Observation
+
+@MainActor @Observable
+final class MoveProgress {
+    private(set) var items: [SFTPTransfer] = []
+    private(set) var pendingFolders: Int
+    @ObservationIgnored private var indices: [Data: Int] = [:]
+    private let kind: SFTPTransfer.Kind
+
+    init(files: [BrowserFile], sourceRemote: Bool) {
+        kind = sourceRemote ? .download : .upload
+        pendingFolders = files.filter(\.isDirectory).count
+        for file in files where !file.isDirectory { add(file.path) }
+    }
+
+    private func add(_ path: String) {
+        indices[Data(path.utf8)] = items.count
+        items.append(SFTPTransfer(kind: kind, source: path, destination: ""))
+    }
+
+    func register(_ paths: [String], source: String, target: String, directory: Bool) {
+        if directory { pendingFolders -= 1 }
+        for path in paths {
+            if directory { add(path) }
+            guard let index = indices[Data(path.utf8)] else { continue }
+            items[index].destination = target + String(decoding: path.utf8.dropFirst(source.utf8.count), as: UTF8.self)
+        }
+    }
+
+    nonisolated func update(_ path: String, _ state: SFTPTransfer.State) {
+        DispatchQueue.main.async {
+            guard let index = self.indices[Data(path.utf8)] else { return }
+            self.items[index].state = state
+        }
+    }
+}
 
 /// Captures the destination before navigation can change either pane.
 /// File I/O runs on the SFTP client's serial queue.
@@ -12,6 +48,7 @@ struct BrowserPasteOperation {
     let remote: Bool
     let localOnly: Bool
     let sink: SFTPProgressSink
+    let move: MoveProgress?
     let validateEditors: @MainActor ([String], String) throws -> Void
     let recordMove: @MainActor () -> Void
     let completeMove: @MainActor (BrowserFile) -> Void
@@ -22,21 +59,9 @@ struct BrowserPasteOperation {
     private var destination: String { directory.canonicalPath }
 
     func perform(_ client: SFTPClient) throws -> Int {
-        var copiedFiles = 0
         var movedFiles = 0
-        var lastCopyProgress = SFTPProgress(name: "", bytes: 0, total: nil)
         let report: (String, UInt64, UInt64?) -> Void = { name, bytes, total in
-            lastCopyProgress = SFTPProgress(name: name, bytes: bytes, total: total)
-            let count = crossPaneMove ? "\(movedFiles) moved · \(copiedFiles) files copied · " : ""
-            sink.update(name: count + action + "… " + name, bytes: bytes, total: total)
-        }
-        let fileCopied: (() -> Void)? = crossPaneMove ? {
-            copiedFiles += 1
-            report(lastCopyProgress.name, lastCopyProgress.bytes, lastCopyProgress.total)
-        } : nil
-        let removalProgress: (String) -> Void = { path in
-            let count = crossPaneMove ? "\(movedFiles) moved · \(copiedFiles) files copied · " : ""
-            sink.update(name: count + "Removing… " + path, bytes: 1, total: nil)
+            sink.update(name: (crossPaneMove ? "Copying" : action) + "… " + name, bytes: bytes, total: total)
         }
         var moveChoices: [MoveConflictKind: MoveConflictChoice] = [:]
         let localSMBMove = clipboard.cut && !localOnly && !clipboard.remote && !remote &&
@@ -70,8 +95,19 @@ struct BrowserPasteOperation {
             }
             var moveSnapshot: [String: BrowserFile] = [:]
             if crossPaneMove {
-                moveSnapshot = try PendingMoveCleanup.snapshot(file.path, remote: clipboard.remote, client: client)
+                sink.update(name: "Preparing move… " + file.path, bytes: 0, total: nil)
+                moveSnapshot = try PendingMoveCleanup.snapshot(file.path, remote: clipboard.remote, client: client) { path in
+                    sink.update(name: "Scanning… " + path, bytes: 1, total: nil)
+                }
                 guard !moveSnapshot.isEmpty else { throw MutyError("The move source is missing: " + file.path) }
+            }
+            let paths = moveSnapshot.values.filter { !$0.isDirectory }.map(\.path)
+            if let move {
+                let sorted = paths.sorted()
+                let destination = target
+                DispatchQueue.main.async {
+                    move.register(sorted, source: file.path, target: destination, directory: file.isDirectory)
+                }
             }
             if localOnly {
                 try SFTPTransferAdapter.validateLocalCopy(file.path, to: target, directory: file.isDirectory)
@@ -84,13 +120,13 @@ struct BrowserPasteOperation {
                 if clipboard.cut { try FileManager.default.moveItem(atPath: file.path, toPath: target) }
                 else { try FileManager.default.copyItem(atPath: file.path, toPath: target) }
             } else {
-                try transfer(file, to: target, client: client, fileCopied: fileCopied, report: report)
+                try transfer(file, to: target, client: client, report: report)
                 if clipboard.cut {
-                    try cleanUpSource(file, target: target, snapshot: moveSnapshot, client: client, progress: removalProgress)
+                    try cleanUpSource(file, target: target, snapshot: moveSnapshot, client: client)
                 }
             }
             if clipboard.cut {
-                movedFiles += moveSnapshot.values.filter { !$0.isDirectory }.count
+                movedFiles += paths.count
                 DispatchQueue.main.sync { recordMove() }
                 DispatchQueue.main.async { completeMove(file) }
             }
@@ -98,12 +134,12 @@ struct BrowserPasteOperation {
         return movedFiles
     }
 
-    private func transfer(_ file: BrowserFile, to target: String, client: SFTPClient, fileCopied: (() -> Void)?,
+    private func transfer(_ file: BrowserFile, to target: String, client: SFTPClient,
                           report: @escaping (String, UInt64, UInt64?) -> Void) throws {
         if !clipboard.remote {
-            try client.upload(URL(fileURLWithPath: file.path), to: target, replace: false, fileCopied: fileCopied, progress: report)
+            try client.upload(URL(fileURLWithPath: file.path), to: target, replace: false, fileStage: move?.update, progress: report)
         } else if !remote {
-            try client.download(file.path, to: URL(fileURLWithPath: target), replace: false, fileCopied: fileCopied, progress: report)
+            try client.download(file.path, to: URL(fileURLWithPath: target), replace: false, fileStage: move?.update, progress: report)
         } else if try !client.copyRemote(file.path, to: target, progress: report) {
             let staging = FileManager.default.temporaryDirectory.appendingPathComponent("muty-paste-" + UUID().uuidString, isDirectory: true)
             defer { try? FileManager.default.removeItem(at: staging) }
@@ -115,18 +151,17 @@ struct BrowserPasteOperation {
     }
 
     private func cleanUpSource(_ file: BrowserFile, target: String, snapshot: [String: BrowserFile],
-                               client: SFTPClient, progress: (String) -> Void) throws {
-        var move = PendingMoveCleanup(clipboardID: clipboard.id, source: file.path, target: target,
+                               client: SFTPClient) throws {
+        var cleanup = PendingMoveCleanup(clipboardID: clipboard.id, source: file.path, target: target,
                                       sourceRemote: clipboard.remote,
                                       remoteDirectory: clipboard.remote ? clipboard.sourceDirectory : directory,
                                       sourceSnapshot: snapshot)
         var sourceCleanupStarted = false
         do {
-            try move.verifyCopy(using: client)
+            try cleanup.verifyCopy(using: client, sink: sink)
             try client.checkCancellation()
-            try move.removeSource(using: client, retry: false) { path in
+            try cleanup.removeSource(using: client, retry: false, sink: sink, details: move) {
                 sourceCleanupStarted = true
-                progress(path)
             }
         } catch {
             let cancelled = (try? client.checkCancellation()) == nil || error is CancellationError
@@ -136,8 +171,8 @@ struct BrowserPasteOperation {
                 }
                 throw CancellationError()
             }
-            let message = cancelled ? "Move cancelled. " + move.notice : move.notice + " " + error.localizedDescription
-            DispatchQueue.main.sync { reportFailure(move, message) }
+            let message = cancelled ? "Move cancelled. " + cleanup.notice : cleanup.notice + " " + error.localizedDescription
+            DispatchQueue.main.sync { reportFailure(cleanup, message) }
             throw MutyError(message)
         }
     }

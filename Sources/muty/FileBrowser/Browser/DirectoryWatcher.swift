@@ -1,13 +1,19 @@
 import Foundation
 import Darwin
 
-enum DirectoryWatcher {
-    @MainActor static func watch(_ watchedPath: String, refresh: @MainActor () async -> Bool) async {
+@MainActor
+final class DirectoryWatcher {
+    private var active: (path: String, descriptor: Int32)?
+    var activePath: String? { active?.path }
+
+    func watch(_ watchedPath: String, refresh: @MainActor () async -> Bool) async {
         var retryDelay = 250
         while !Task.isCancelled {
             let descriptor = open(watchedPath, O_EVTONLY | O_CLOEXEC | O_DIRECTORY)
             if descriptor >= 0 {
-                await observe(descriptor, refresh: refresh)
+                active = (watchedPath, descriptor)
+                await Self.observe(descriptor, refresh: refresh)
+                if active?.descriptor == descriptor { active = nil }
                 retryDelay = 250
             } else if errno != ENOENT && errno != ENOTDIR && errno != ESTALE {
                 return

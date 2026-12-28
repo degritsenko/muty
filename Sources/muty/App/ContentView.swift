@@ -561,14 +561,14 @@ private struct TemporaryTabEditorSheet: ViewModifier {
 }
 
 private struct SessionButtonBar: View {
-    @Bindable var connection: SSHConnection
+    let connection: SSHConnection
     let model: AppModel
 
     var body: some View {
         if model.splitMode != "none" || !connection.showingSFTP {
             VStack(spacing: 0) {
                 Divider()
-                SendStringButtonBar(model: model, tabSelection: $connection.buttonBarSelection)
+                SendStringButtonBar(model: model, connection: connection)
                     .disabled(connection.showingSFTP)
             }
         }
@@ -1096,7 +1096,7 @@ private struct SessionSearchFolder: View {
             Label {
                 Text(String(folder.split(separator: "/").last ?? "")).foregroundStyle(.primary)
             } icon: {
-                FolderIconView(icon: model.folderIcon(folder), color: model.folderColor(folder).map(sessionColor) ?? .blue)
+                FolderIconView(color: model.folderColor(folder).map(sessionColor) ?? .blue)
             }.font(textFont)
                 .opacity(model.sessionClipboard?.isCut(folder: folder) == true ? 0.45 : 1)
         }
@@ -1131,7 +1131,7 @@ private struct FolderBranch: View {
             AnyView(FolderBranch(parent: path, tree: tree, model: model, textFont: textFont, expandedFolders: $expandedFolders))
         } label: {
             Label { Text(String(path.split(separator: "/").last ?? "")).font(textFont).lineLimit(1) } icon: {
-                FolderIconView(icon: model.folderIcon(path), color: model.folderColor(path).map(sessionColor) ?? .blue)
+                FolderIconView(color: model.folderColor(path).map(sessionColor) ?? .blue)
             }
                 .opacity(model.sessionClipboard?.isCut(folder: path) == true ? 0.45 : 1)
                 .frame(maxWidth: .infinity, alignment: .leading)

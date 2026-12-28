@@ -105,7 +105,7 @@ struct PortableSession: Codable, Identifiable {
     }
     func profile(keyID: UUID?) throws -> SessionProfile {
         if connectionType.usesSSH && authentication.supportsKey && keyID == nil {
-            throw MutyError("Select an SSH key or exclude this session.")
+            throw MutyError("Required SSH key unavailable.")
         }
         var p = SessionProfile()
         p.sftpLocalPath = sftpLocalPath
@@ -128,14 +128,13 @@ struct PortableSession: Codable, Identifiable {
 
 struct RestoreOptions {
     var restoreSessions = true
+    var skippedSessions: [UUID: String] = [:]
     var restorePasswords = false
     var replacePasswords = false
     var linkExistingCredentials = false
     var restoreButtonBar = false
     var restoreKeys = false
-    var restoreBookmarks = false
     var restoreSettings = false
-    var restoreHighlights = false
 
     struct Selection {
         let ids: Set<UUID>
@@ -151,14 +150,14 @@ struct RestoreOptions {
         // Independent categories may refer to matching local profiles, but must never create sessions.
         let selected: Set<UUID>
         if restoreSessions {
-            selected = requested
+            selected = requested.subtracting(skippedSessions.keys)
         } else {
             selected = ConfigurationImportPlan(backup: backup, existing: existing, selected: Set(backup.sessions.map(\.id)),
                                                keyBindings: [:], availableKeys: []).existingIDs
         }
         let selectedSessions = backup.sessions.filter { selected.contains($0.id) }
         let referenced = Set(selectedSessions.compactMap(\.credentialID))
-        let restoreAll = restoreSessions && selectedSessions.count == backup.sessions.count
+        let restoreAll = restoreSessions && backup.sessions.allSatisfy { requested.contains($0.id) }
         let includeUnlinked = restoreAll || !restoreSessions
         let incomingCredentials = backup.restoredCredentials.filter { includeUnlinked || referenced.contains($0.id) }
         let selectedKeyIDs = Set(selectedSessions.compactMap { entry in
@@ -245,7 +244,7 @@ struct ConfigurationImportPlan {
 
 extension ConfigurationBackup {
     func newKeys(in library: [SSHKeyRecord]) -> [BackupKey] {
-        let existing = Set(library.filter { $0.pendingDeletion != true }.map(\.fingerprint))
+        let existing = Set(library.filter { $0.available }.map(\.fingerprint))
         return restoredKeys.filter { key in
             guard let fingerprint = key.fingerprint else { return true }
             return !existing.contains(fingerprint)

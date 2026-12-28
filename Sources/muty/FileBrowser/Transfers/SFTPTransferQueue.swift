@@ -8,12 +8,14 @@ struct SFTPProgress {
   var filesCopied: Int? = nil
 }
 
-struct SFTPTransfer: Codable, Identifiable {
-  enum Privilege: String, Codable { case user, root }
-  enum Kind: String, Codable { case upload, download, uploadDirectory, downloadDirectory }
-  enum State: String, Codable {
+struct SFTPTransfer: Identifiable {
+  enum Privilege: String { case user, root }
+  enum Kind: String { case upload, download, uploadDirectory, downloadDirectory }
+  enum State: String {
     case waiting = "Waiting"
     case copying = "Copying"
+    case copied = "Copied"
+    case removing = "Removing"
     case interrupted = "Interrupted"
     case done = "Done"
     case failed = "Failed"
@@ -35,9 +37,7 @@ struct SFTPTransfer: Codable, Identifiable {
   var isUpload: Bool { kind == .upload || kind == .uploadDirectory }
   var isDirectory: Bool { kind == .uploadDirectory || kind == .downloadDirectory }
   var canRetry: Bool { state == .failed || state == .cancelled || state == .interrupted }
-  var isFinished: Bool { state != .waiting && state != .copying && state != .interrupted }
-  var needsRecovery: Bool { !isFinished || state == .failed }
-
+  var isFinished: Bool { state == .done || state == .skipped || state == .cancelled || state == .failed }
   // Paths on the server may differ only in Unicode normalization.
   struct Route: Hashable {
     let source, destination: Data
@@ -87,50 +87,21 @@ extension SFTPTransferExecuting {
 @MainActor
 @Observable
 final class SFTPTransferQueue {
+  let id = UUID()
+  let jumpEndpoint: String?
+
+  init(jumpEndpoint: String? = nil) {
+    self.jumpEndpoint = jumpEndpoint
+  }
+
   private(set) var items: [SFTPTransfer] = []
   private(set) var awaitingStart = false
-  private(set) var persistenceError: String?
   private(set) var completionNotice: OperationNotice?
   @ObservationIgnored private var completionDismissal: Task<Void, Never>?
-  let recoveryStore: SFTPTransferQueueStore?
-  private let save: (([SFTPTransfer], [UUID]) throws -> Void)?
-  @ObservationIgnored private var pendingRemovals = Set<UUID>()
 
-  init(recoveryStore: SFTPTransferQueueStore? = nil, loadError: Error? = nil,
-       save: (([SFTPTransfer], [UUID]) throws -> Void)? = nil) {
-    self.recoveryStore = recoveryStore
-    self.save = save
-    persistenceError = loadError.map { "Could not restore the transfer queue: " + $0.localizedDescription }
-  }
-
-  func restore(owner: UUID) {
-    guard self.owner == owner, operation == nil, let recoveryStore else { return }
-    let restored = recoveryStore.takeRecovered().map { item in
-      var item = item
-      if item.state == .copying || (item.state == .waiting && item.privilege != privilege) {
-        item.state = .interrupted
-      }
-      return item
-    }
-    guard !restored.isEmpty else { return }
-    items.append(contentsOf: restored)
-    if restored.contains(where: { $0.state == .waiting || $0.state == .interrupted }) {
-      awaitingStart = true
-    }
-  }
-
-  private func saveItems(_ updated: [SFTPTransfer] = [], removing removed: [UUID] = []) {
-    for id in removed { transferredBytes.removeValue(forKey: id) }
-    guard let save, !updated.isEmpty || !removed.isEmpty else { return }
-    pendingRemovals.formUnion(removed)
-    do {
-      // Reconcile the current queue if a previous write failed.
-      try save(persistenceError == nil ? updated : items, Array(pendingRemovals))
-      pendingRemovals.removeAll()
-      persistenceError = nil
-    } catch {
-      persistenceError = "Could not save the transfer queue: " + error.localizedDescription
-    }
+  private func removeItems(where matches: (SFTPTransfer) -> Bool) {
+    for item in items where matches(item) { transferredBytes.removeValue(forKey: item.id) }
+    items.removeAll(where: matches)
   }
 
   func start(owner: UUID) {
@@ -195,6 +166,11 @@ final class SFTPTransferQueue {
     self.owner = owner
     self.executor = executor
     self.privilege = privilege
+    // A reconnect may return without the privileges used to queue a transfer.
+    for index in items.indices where items[index].state == .waiting && items[index].privilege != privilege {
+      items[index].state = .interrupted
+    }
+    awaitingStart = awaitingStart && hasPending
   }
 
   func detach(owner: UUID, discardCancelled: Bool = true) {
@@ -203,28 +179,16 @@ final class SFTPTransferQueue {
     operation = nil
     isolatedTransfer = nil
     running = false
-    if save != nil && (hasPending || items.contains(where: { $0.state == .copying })) {
-      awaitingStart = true
-      paused = false
+    paused = false
+    for index in items.indices where items[index].state == .copying {
+      items[index].state = cancelled ? .cancelled : .interrupted
     }
-    let copying = items.indices.filter { items[$0].state == .copying }
-    for index in copying { items[index].state = save == nil || cancelled ? .cancelled : .interrupted }
-    saveItems(copying.map { items[$0] })
+    awaitingStart = hasPending
     self.owner = nil
     executor = nil
     privilege = nil
-    if discardCancelled && items.contains(where: { $0.state == .cancelled }) {
-      let discarded = items.filter { $0.state == .cancelled }.map(\.id)
-      items.removeAll { $0.state == .cancelled }
-      saveItems(removing: discarded)
-      if !items.contains(where: \.needsRecovery) { clearFinished() }
-    }
-    if let recoveryStore, persistenceError == nil, items.contains(where: \.needsRecovery) {
-      recoveryStore.returnForRecovery(items)
-      items.removeAll()
-      transferredBytes.removeAll()
-      awaitingStart = false
-      paused = false
+    if discardCancelled {
+      removeItems { $0.state == .cancelled }
     }
   }
 
@@ -249,9 +213,7 @@ final class SFTPTransferQueue {
     cancelled = true
     paused = false
     if running && isolatedTransfer == nil {
-      let waiting = items.indices.filter { items[$0].state == .waiting }
-      for index in waiting { items[index].state = .cancelled }
-      saveItems(waiting.map { items[$0] })
+      for index in items.indices where items[index].state == .waiting { items[index].state = .cancelled }
     }
     executor?.cancel()
   }
@@ -273,7 +235,6 @@ final class SFTPTransferQueue {
       items[index].error = nil
       items[index].privilege = privilege
     }
-    saveItems(retrying.map { items[$0] })
     resume(owner: owner)
   }
 
@@ -283,9 +244,7 @@ final class SFTPTransferQueue {
 
   func clearFinished(includingInterrupted: Bool = false) {
     guard operation == nil else { return }
-    let finished = Set(items.filter { $0.isFinished || (includingInterrupted && $0.state == .interrupted) }.map(\.id))
-    items.removeAll { finished.contains($0.id) }
-    saveItems(removing: Array(finished))
+    removeItems { $0.isFinished || (includingInterrupted && $0.state == .interrupted) }
   }
 
   @discardableResult
@@ -334,19 +293,15 @@ final class SFTPTransferQueue {
     operation = token
     isolatedTransfer = transferID
     // Reconcile only failures that predate this run, never pending work or Keep Both copies.
-    let oldFailures = Set((items + (recoveryStore?.recovered ?? [])).filter { $0.state == .failed }.map(\.id))
+    let oldFailures = Set(items.filter { $0.state == .failed }.map(\.id))
     var completed = Set<SFTPTransfer.Route>()
     cancelled = false
     defer {
       if operation == token {
         if !completed.isEmpty {
-          let obsolete: (SFTPTransfer) -> Bool = { item in
+          removeItems { item in
             oldFailures.contains(item.id) && item.state == .failed && item.route.map(completed.contains) == true
           }
-          var removed = items.filter(obsolete).map(\.id)
-          items.removeAll(where: obsolete)
-          removed += recoveryStore?.discardFailures(matching: obsolete) ?? []
-          saveItems(removing: removed)
         }
         operation = nil
         isolatedTransfer = nil
@@ -364,11 +319,8 @@ final class SFTPTransferQueue {
       }
       try check(token)
       metadataWarning = false
-      let history = items.filter { $0.state == .done || $0.state == .cancelled || $0.state == .skipped }.map(\.id)
-      let historyIDs = Set(history)
-      items.removeAll { historyIDs.contains($0.id) }
+      removeItems { $0.state == .done || $0.state == .cancelled || $0.state == .skipped }
       items.append(contentsOf: planned)
-      saveItems(planned, removing: history)
     }
     guard !paused, !awaitingStart || transferID != nil else { return }
     running = true
@@ -383,7 +335,6 @@ final class SFTPTransferQueue {
       speedSamples = []
       bytesPerSecond = nil
       items[index].state = .copying
-      saveItems([items[index]])
       status("Copying " + (transfer.source as NSString).lastPathComponent)
       do {
         let exists = try await executor.destinationExists(for: transfer)
@@ -410,7 +361,6 @@ final class SFTPTransferQueue {
         }
         if choice == .skip {
           items[index].state = .skipped
-          saveItems([items[index]])
           continue
         }
         let target: String
@@ -422,7 +372,6 @@ final class SFTPTransferQueue {
         try check(token)
         if target != transfer.destination {
           items[index].destination = target
-          saveItems([items[index]])
         }
         speedSamples = [(ProcessInfo.processInfo.systemUptime, 0)]
         try await executor.copy(transfer, to: target, replace: exists && choice == .replace) {
@@ -446,7 +395,6 @@ final class SFTPTransferQueue {
           (error is CancellationError || cancelled || Task.isCancelled ? .cancelled : .failed)
         items[index].error = items[index].state == .cancelled ? nil : error.localizedDescription
       }
-      saveItems([items[index]])
     }
   }
 

@@ -16,7 +16,6 @@ struct QuickConnectView: View {
     @ViewState private var authentication = AuthenticationMode.password
     @ViewState private var credentialID: UUID?
     @ViewState private var keyID: UUID?
-    @ViewState private var identityFile: String?
     @ViewState private var jumpHostID: UUID?
     @FocusState private var usernameFocused: Bool
 
@@ -92,7 +91,7 @@ struct QuickConnectView: View {
                         GridRow {
                             SettingsFieldLabel("SSH Key")
                             KeySelectionView(
-                                library: model.keyLibrary, keyID: $keyID, legacyPath: $identityFile,
+                                library: model.keyLibrary, keyID: $keyID,
                                 presentingWindow: presentingWindow
                             )
                         }
@@ -148,7 +147,7 @@ struct QuickConnectView: View {
                             profile.authentication = authentication
                             profile.x11Forwarding = sshEnabled && x11Forwarding
                             profile.credentialID = authentication.supportsPassword ? credentialID : nil
-                            profile.keyID = keyID; profile.identityFile = identityFile
+                            profile.keyID = authentication.supportsKey ? keyID : nil
                             if authentication.supportsKey {
                                 try model.validateSSHKeySelection(profile)
                             }
@@ -168,8 +167,8 @@ struct QuickConnectView: View {
     }
 
     private func selectDefaultKey() {
-        if authentication.supportsKey && keyID == nil && identityFile == nil {
-            keyID = model.keyLibrary.keys.first(where: { $0.pendingDeletion != true })?.id
+        if authentication.supportsKey && keyID == nil {
+            keyID = model.keyLibrary.keys.first(where: { $0.available })?.id
         }
     }
 

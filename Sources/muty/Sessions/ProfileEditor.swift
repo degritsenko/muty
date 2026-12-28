@@ -61,7 +61,7 @@ struct ProfileEditor: View {
 
     private func selectDefaultKey() {
         if profile.authentication.supportsKey && profile.keyID == nil && profile.identityFile == nil {
-            profile.keyID = model.keyLibrary.keys.first(where: { $0.pendingDeletion != true })?.id
+            profile.keyID = model.keyLibrary.keys.first(where: { $0.available })?.id
         }
     }
 
@@ -162,8 +162,7 @@ struct ProfileEditor: View {
             if profile.authentication.supportsKey && profile.authentication.supportsPassword {
                 GridRow {
                     SettingsFieldLabel("SSH Key")
-                    KeySelectionView(library: model.keyLibrary, keyID: $profile.keyID,
-                                     legacyPath: $profile.identityFile).labelsHidden()
+                    KeySelectionView(library: model.keyLibrary, keyID: $profile.keyID).labelsHidden()
                 }
             }
             if profile.authentication.supportsPassword {
@@ -227,8 +226,7 @@ struct ProfileEditor: View {
                 }
                 GridRow {
                     SettingsFieldLabel("SSH Key")
-                    KeySelectionView(library: model.keyLibrary, keyID: $profile.keyID,
-                                     legacyPath: $profile.identityFile).labelsHidden()
+                    KeySelectionView(library: model.keyLibrary, keyID: $profile.keyID).labelsHidden()
                 }
             }
         }
@@ -380,7 +378,8 @@ struct ProfileEditor: View {
                         let changed = draft.original.map { !updated.sameSSHAccount(as: $0) } ?? false
                         if !updated.authentication.supportsPassword || changed { updated.savePassword = false }
                         if !updated.authentication.supportsPassword { updated.credentialID = nil }
-                        if !updated.authentication.supportsKey { updated.keyID = nil; updated.identityFile = nil }
+                        updated.identityFile = nil
+                        if !updated.authentication.supportsKey { updated.keyID = nil }
                         if updated.connectionType.usesSSH, updated.authentication.supportsKey {
                             do { try model.validateSSHKeySelection(updated) }
                             catch { page = "Connection"; throw error }

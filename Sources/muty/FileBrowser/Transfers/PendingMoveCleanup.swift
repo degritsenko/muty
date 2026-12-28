@@ -12,22 +12,21 @@ struct PendingMoveCleanup {
 
     var notice: String { "Copy saved at " + target + ". Source cleanup incomplete at " + source + "." }
 
-    func retry(using client: SFTPClient, progress: (String) -> Void) throws {
+    func retry(using client: SFTPClient, sink: SFTPProgressSink, details: MoveProgress) throws {
         try remoteDirectory.checkRoute(using: client)
-        guard let expected = targetSnapshot, try snapshotTarget(using: client) == expected else {
+        guard let expected = targetSnapshot, try snapshotTarget(using: client, sink: sink) == expected else {
             throw MutyError("The saved copy changed or is missing. " + notice)
         }
         do {
-            try verifyContents(expected, using: client, retry: true)
-            try removeSource(using: client, retry: true, progress: progress)
+            try removeSource(using: client, retry: true, sink: sink, details: details)
         } catch {
             throw MutyError(notice + " " + error.localizedDescription)
         }
     }
 
-    static func snapshot(_ path: String, remote: Bool, client: SFTPClient) throws -> [String: BrowserFile] {
-        if remote { return try client.moveSourceSnapshot(path) }
-        let entries = try SFTPMoveVerification.snapshot(URL(fileURLWithPath: path),
+    static func snapshot(_ path: String, remote: Bool, client: SFTPClient, progress: (String) -> Void = { _ in }) throws -> [String: BrowserFile] {
+        if remote { return try client.moveSourceSnapshot(path, progress: progress) }
+        let entries = try SFTPMoveVerification.snapshot(URL(fileURLWithPath: path), progress: progress,
                                                        checkCancellation: client.checkCancellation)
         var snapshot: [String: BrowserFile] = [:]
         for entry in entries {
@@ -40,11 +39,10 @@ struct PendingMoveCleanup {
 
     // Compare relative paths because Keep Both can change the root name.
     // Timestamps and directory sizes are not portable across filesystems.
-    mutating func verifyCopy(using client: SFTPClient) throws {
-        let copy = try snapshotTarget(using: client)
+    mutating func verifyCopy(using client: SFTPClient, sink: SFTPProgressSink) throws {
+        let copy = try snapshotTarget(using: client, sink: sink)
         try Self.verifyStructure(sourceSnapshot, from: source, copy: copy, at: target, client: client)
-        try verifyContents(copy, using: client)
-        // Only a verified target may authorize a later cleanup retry.
+        // Retry must match this metadata snapshot before deleting any remaining sources.
         targetSnapshot = copy
     }
 
@@ -66,52 +64,75 @@ struct PendingMoveCleanup {
         }
     }
 
-    private func verifyContents(_ copy: [String: BrowserFile], using client: SFTPClient, retry: Bool = false) throws {
-        for entry in sourceSnapshot.values where !entry.isDirectory && !entry.isSymlink {
-            try client.checkCancellation()
-            let suffix = String(decoding: entry.path.utf8.dropFirst(source.utf8.count), as: UTF8.self)
-            let destination = target + suffix
-            if retry {
-                let current = try sourceRemote ? client.attributes(entry.path) : SFTPClient.localAttributes(entry.path)
-                if current == nil { continue }
-            }
-            guard let size = copy[destination]?.size else { throw MutyError("Cannot verify the saved file size.") }
-            try client.verifyMove(local: sourceRemote ? destination : entry.path,
-                                  remote: sourceRemote ? entry.path : destination, size: size)
+    private var fileCount: Int { sourceSnapshot.values.reduce(0) { $0 + ($1.isDirectory ? 0 : 1) } }
+
+    private func snapshotTarget(using client: SFTPClient, sink: SFTPProgressSink) throws -> [String: BrowserFile] {
+        let total = fileCount
+        var checked = 0
+        sink.moveStep("Checking copy", path: target, count: 0, total: total)
+        return try Self.snapshot(target, remote: !sourceRemote, client: client) { path in
+            checked += 1
+            sink.moveStep("Checking copy", path: path, count: checked, total: total)
         }
-        guard try snapshotTarget(using: client) == copy else { throw MutyError("The saved copy changed during verification.") }
     }
 
-    private func snapshotTarget(using client: SFTPClient) throws -> [String: BrowserFile] {
-        try Self.snapshot(target, remote: !sourceRemote, client: client)
-    }
-
-    func removeSource(using client: SFTPClient, retry: Bool, progress: (String) -> Void) throws {
+    func removeSource(using client: SFTPClient, retry: Bool, sink: SFTPProgressSink,
+                      details: MoveProgress?, started: () -> Void = {}) throws {
         // Also revalidate on retry, even if the user has since navigated elsewhere.
         try remoteDirectory.checkRoute(using: client)
         try client.checkCancellation()
+        // Retry may start after a partial removal. Only count newly confirmed deletions.
+        let total = retry ? nil : fileCount
+        var deleted = 0
+        sink.moveStep("Removing source", path: source, count: 0, total: total)
+        for entry in sourceSnapshot.values where !entry.isDirectory {
+            details?.update(entry.path, .removing)
+        }
+        func removed(_ path: String) {
+            started()
+            guard sourceSnapshot[path]?.isDirectory == false else { return }
+            deleted += 1
+            sink.moveStep("Removing source", path: path, count: deleted, total: total)
+            details?.update(path, .done)
+        }
         if sourceRemote {
             if try client.attributes(source) != nil {
-                try client.removeTree(source, expected: sourceSnapshot, progress: progress)
+                // A cancelled request may already have reached the server.
+                started()
+                try client.removeTree(source, expected: sourceSnapshot, progress: removed)
             }
         } else {
             try SFTPMoveVerification.remove(Array(sourceSnapshot.values), allowMissing: retry,
-                                            checkCancellation: client.checkCancellation, progress: progress)
+                                            checkCancellation: client.checkCancellation, progress: removed)
         }
     }
 }
 
+private extension SFTPProgressSink {
+    func moveStep(_ phase: String, path: String, count: Int, total: Int?) {
+        let counter: String
+        if let total, total > 0, count <= total {
+            counter = "\(count)/\(total) \(total == 1 ? "file" : "files") · "
+        } else {
+            counter = count == 0 ? "" : "\(count) \(count == 1 ? "file" : "files") · "
+        }
+        let name = (path as NSString).lastPathComponent
+        update(name: "\(phase)… \(counter)\(name)", bytes: 1, total: nil, force: count == 0 || count == total)
+    }
+}
+
 enum SFTPMoveVerification {
-    static func snapshot(_ source: URL, depth: Int = 0,
+    static func snapshot(_ source: URL, depth: Int = 0, progress: (String) -> Void = { _ in },
                          checkCancellation: () throws -> Void) throws -> [BrowserFile] {
         try checkCancellation()
         guard depth < 128 else { throw MutyError("Folder nesting exceeds 128 levels.") }
         guard let entry = try inspect(source) else { throw POSIXError(.ENOENT) }
+        if !entry.isDirectory { progress(entry.path) }
         var entries = [entry]
         if entry.isDirectory {
             for name in try FileManager.default.contentsOfDirectory(atPath: source.path) {
                 let child = source.appendingPathComponent(name, isDirectory: false)
-                entries += try snapshot(child, depth: depth + 1, checkCancellation: checkCancellation)
+                entries += try snapshot(child, depth: depth + 1, progress: progress, checkCancellation: checkCancellation)
             }
         }
         return entries
