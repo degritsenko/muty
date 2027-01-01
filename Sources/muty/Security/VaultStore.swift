@@ -132,7 +132,7 @@ final class VaultStore: CredentialStore {
         }
         let plain: Data
         do { plain = try AES.GCM.open(AES.GCM.SealedBox(combined: envelope.ciphertext), using: candidate, authenticating: Self.aad(envelope.protected)) }
-        catch { throw MutyError("Wrong master password or damaged password vault.") }
+        catch { throw ProtectedStorage.UnlockFailure(message: "Incorrect password or damaged vault") }
         let value = try JSONDecoder().decode(VaultDocument.self, from: plain).validated()
         key = candidate; isLocked = false; publish(value)
     }

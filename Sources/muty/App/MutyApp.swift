@@ -64,13 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.shutdown { [self] errors in
             var shouldQuit = true
             if !errors.isEmpty {
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "Some operations could not finish"
-                alert.informativeText = "Sessions have been disconnected. Review these errors before quitting.\n\n" + errors.joined(separator: "\n\n")
-                alert.addButton(withTitle: "Return to App")
-                alert.addButton(withTitle: "Quit Anyway")
-                shouldQuit = alert.runWithoutAnimation() == .alertSecondButtonReturn
+                shouldQuit = ConfirmationPanel(title: "Some operations could not finish",
+                                               text: "Sessions have been disconnected. Review these errors before quitting.\n\n" + errors.joined(separator: "\n\n"),
+                                               buttons: ["Return to App", "Quit Anyway"], cancelIndex: 0).run() == .alertSecondButtonReturn
             }
             terminationPending = false
             sender.reply(toApplicationShouldTerminate: shouldQuit)
@@ -119,11 +115,8 @@ struct MutyApp: App {
                     .keyboardShortcut("k")
                 Button("New Session") { model.editing = ProfileDraft() }
                     .keyboardShortcut("n").disabled(model.readOnly)
-                Button("Connect Local Shell") {
-                    var profile = SessionProfile()
-                    profile.connectionType = .localShell; profile.name = "Local Shell"
-                    model.connect(profile, temporary: true)
-                }.keyboardShortcut("l", modifiers: .command)
+                Button("Connect Local Shell") { model.openLocalShell() }
+                    .keyboardShortcut("l", modifiers: .command)
                 Button("New Files Tab") { model.openLocalFiles() }
                     .keyboardShortcut("l", modifiers: [.command, .shift])
                 Divider()
@@ -131,12 +124,11 @@ struct MutyApp: App {
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandGroup(replacing: .saveItem) {
-                Button(showingSettings ? "Close Settings" : "Close Tab") {
-                    if showingSettings { (NSApp.modalWindow as? ModalSettingsWindow)?.performClose(nil) }
-                    else if mainWindowIsKey, let tab = model.selectedConnection { model.close(tab) }
+                Button("Close Tab") {
+                    if mainWindowIsKey, let tab = model.selectedConnection { model.close(tab) }
                 }
                 .keyboardShortcut("w", modifiers: .command)
-                .disabled(!showingSettings && model.selectedConnection == nil)
+                .disabled(showingSettings || model.selectedConnection == nil)
             }
             CommandMenu("Import & Backup") {
                 Button("Back Up…") { model.beginFullBackupExport() }.disabled(model.readOnly)
@@ -236,8 +228,7 @@ struct MutyApp: App {
         guard !showingSettings, NSApp.modalWindow == nil,
               let main = candidates.first(where: { $0.identifier?.rawValue == "main" || $0.title == "muty" }),
               main.attachedSheet == nil else { return }
-        let visible = main.screen.map { main.frame.intersection($0.visibleFrame) } ?? main.frame
-        let parent = visible.isEmpty ? main.frame : visible
+        let parent = main.visibleWindowFrame
         let size = NSSize(width: min(820, max(760, parent.width - 48)),
                           height: min(460, max(440, parent.height - 80)))
         let window = ModalSettingsWindow(contentRect: NSRect(origin: .zero, size: size),
@@ -251,12 +242,7 @@ struct MutyApp: App {
         window.setFrameAutosaveName("muty.modalSettings")
         window.setContentSize(size)
         showingSettings = true
-        window.alphaValue = 0
-        window.makeKeyAndOrderFront(nil)
-        let frame = window.frame
-        window.setFrameOrigin(NSPoint(x: parent.midX - frame.width / 2,
-                                      y: parent.midY - frame.height / 2))
-        window.alphaValue = 1
+        window.showCentered(in: main)
         NSApp.runModal(for: window)
         window.orderOut(nil)
         showingSettings = false

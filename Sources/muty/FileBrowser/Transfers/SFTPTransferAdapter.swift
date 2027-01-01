@@ -126,6 +126,9 @@ final class SFTPTransferAdapter: SFTPTransferExecuting {
               throw MutyError("Directory changed while preparing transfer.")
             }
           } else {
+            guard a.isRegular || a.isSymlink else {
+              throw MutyError("Only regular files can be copied.")
+            }
             jobs.append(.init(kind: .download, source: source, destination: destination, size: a.size))
           }
         }

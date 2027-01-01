@@ -50,8 +50,8 @@ struct ConnectionStatusBar: View {
     }
 
     private var connectionDetails: [(String, String)] {
-        var rows = [("Host", connection.profile.endpoint)]
-        if let jump = connection.connectedJumpProfile { rows.append(("Via", jump.endpoint)) }
+        var rows = [("Host", connection.profile.displayEndpoint())]
+        if let jump = connection.connectedJumpProfile { rows.append(("Via", jump.displayEndpoint())) }
         guard connection.transportReady else { return rows }
         if let server = connection.serverSoftware { rows.append(("Server", server)) }
         if let method = connection.authenticationMethod { rows.append(("Auth", method)) }
@@ -78,12 +78,8 @@ struct ConnectionStatusBar: View {
     private func row(detail: Int, compact: Bool) -> some View {
         HStack(spacing: 8) {
             if let error = connection.error {
-                Label {
-                    Text(error)
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                }
-                .lineLimit(1).truncationMode(.tail).layoutPriority(2)
+                IssueLabel(error, isFailure: !connection.running)
+                    .lineLimit(1).truncationMode(.tail).layoutPriority(2)
             } else if connection.status != "Connected" {
                 Text(connection.status)
                     .lineLimit(1).layoutPriority(2)
@@ -109,7 +105,7 @@ struct ConnectionStatusBar: View {
                     Button(action: manageTunnels) {
                         HStack(spacing: 3) {
                             Image(systemName: "arrow.left.arrow.right")
-                                .foregroundStyle(failed ? Color.orange : tunnelColor)
+                                .foregroundStyle(failed ? Color.red : tunnelColor)
                             fixedMetric("\(active)/\(total)", sample: "\(total)/\(total)")
                                 .foregroundStyle(tunnelColor)
                         }
@@ -123,7 +119,7 @@ struct ConnectionStatusBar: View {
                 if connection.transportReady, connection.profile.sshEnabled,
                    !connection.profile.tunnelOnly, connection.profile.x11Forwarding {
                     if let warning = connection.x11Warning {
-                        Text("X11 off").foregroundStyle(.orange).fixedSize().help(warning)
+                        Text("X11 off").foregroundStyle(.secondary).fixedSize().help(warning)
                     } else {
                         Text("X11").fixedSize()
                     }
@@ -180,7 +176,7 @@ private struct ConnectionDetailsMenu: NSViewRepresentable {
                         HStack(spacing: 6) {
                             Text(verbatim: rows[index].1)
                             if Self.isLegacyAlgorithm(rows[index]) {
-                                Text("Legacy").foregroundStyle(.orange)
+                                Text("Legacy").foregroundStyle(.secondary)
                             }
                         }
                     }

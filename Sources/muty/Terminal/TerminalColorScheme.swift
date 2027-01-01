@@ -97,13 +97,21 @@ enum TerminalColorScheme: String, CaseIterable, Identifiable {
     var foreground: NSColor { Self.nsColor(hex: definition.foreground) }
     var previewColors: [NSColor] {
         let colors = ansiColors
-        return [1, 2, 4, 6, 5].map { index in
-            let color = colors[index]
-            return NSColor(calibratedRed: CGFloat(color.red) / 65535,
-                           green: CGFloat(color.green) / 65535,
-                           blue: CGFloat(color.blue) / 65535,
-                           alpha: 1)
-        }
+        return [1, 2, 4, 6, 5].map { Self.nsColor(colors[$0]) }
+    }
+
+    func highlightColor(_ name: String) -> NSColor {
+        if name == "Orange" { return Self.nsColor(hex: 0xFFA500) }
+        let code = OutputHighlightColorStyle.sgrForegroundCode(for: name)
+        let index = code >= 90 ? 8 + (code - 90) : code - 30
+        return Self.nsColor(ansiColors[index])
+    }
+
+    private static func nsColor(_ color: SwiftTerm.Color) -> NSColor {
+        NSColor(calibratedRed: CGFloat(color.red) / 65535,
+                green: CGFloat(color.green) / 65535,
+                blue: CGFloat(color.blue) / 65535,
+                alpha: 1)
     }
 
     var ansiColors: [SwiftTerm.Color] {

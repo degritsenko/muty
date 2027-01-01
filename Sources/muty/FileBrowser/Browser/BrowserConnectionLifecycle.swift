@@ -5,7 +5,6 @@ import Observation
 @Observable
 final class BrowserConnectionLifecycle {
     let listings = BrowserListingCoordinator()
-    let linkLookup = RemoteLinkResolver()
     private let localOnly: Bool
     private(set) var disconnected = false
     private(set) var sudoEnabled = false
@@ -43,8 +42,8 @@ final class BrowserConnectionLifecycle {
                 guard let self, !self.disconnected else { return nil }
                 if rejected { self.sudoPasswordInMemory = nil }
                 if let password = self.sudoPasswordInMemory { return password }
-                let panel = NativeSSHPasswordPanel(endpoint: "SFTP sudo authentication",
-                    prompt: "Enter the remote user’s sudo password.", canSave: false, replaceSaved: false,
+                let panel = NativeSSHPasswordPanel(endpoint: nil,
+                    prompt: "Enter sudo password.", canSave: false, replaceSaved: false,
                     passwordRejected: rejected, submitTitle: "Continue")
                 panel.title = "SFTP sudo"
                 self.sudoPrompt = panel
@@ -54,7 +53,6 @@ final class BrowserConnectionLifecycle {
                 return self.sudoPasswordInMemory
             }
         }) : normalClient.independentChannel()
-        linkLookup.cancel()
         switchingClient = candidate
         return candidate
     }
@@ -119,7 +117,6 @@ final class BrowserConnectionLifecycle {
     private func stop(_ stopOperations: () -> Void) {
         guard !disconnected else { return }
         disconnected = true
-        linkLookup.cancel()
         listings.disconnect()
         sudoPasswordInMemory = nil
         sudoPrompt?.finish(.abort)

@@ -35,6 +35,12 @@ private final class DisposableCredentials: CredentialStore {
     func delete(id: UUID) throws {}
 }
 
+private extension SFTPBrowserModel {
+    var firstIssue: String? {
+        moveIssue?.message ?? right.issue?.message ?? left.issue?.message ?? cleanupWarning
+    }
+}
+
 final class RegressionTests {
     @MainActor func testFilesBrowserCopyEntryPoint() throws {
         _ = NSApplication.shared
@@ -70,7 +76,7 @@ final class RegressionTests {
         DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
         browser.uploadSelection()
         try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
-        assert(browser.error == nil, browser.error ?? "")
+        assert(browser.firstIssue == nil, browser.firstIssue ?? "")
         assert(started, "Queue never started")
         let copied = try Data(contentsOf: right.appendingPathComponent("demo/data"))
         assert(copied == bytes)
@@ -88,16 +94,36 @@ final class RegressionTests {
         guard mkfifo(pipe.path, 0o600) == 0 else { throw POSIXError(.EIO) }
         let reload = browser.navigateLocal(left.path)
         try runSFTPTest { await reload?.value }
+        browser.left.showUnavailableLink("link")
+        assert(browser.left.issue?.isFailure == true)
         browser.left.selection = [browser.left.files.first { $0.name == "unsupported" }!.id]
         DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
         browser.uploadSelection()
         try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
-        assert(browser.error?.contains("Only regular") == true, "Planning error disappeared")
+        assert(browser.left.issue?.message.contains("Only regular") == true && browser.right.issue == nil)
+        assert(queue.items.isEmpty, "Rejected source appeared in Transfers")
+        guard mkfifo(right.appendingPathComponent("unsupported-right").path, 0o600) == 0 else { throw POSIXError(.EIO) }
+        browser.navigateRemote(right.path)
+        try runSFTPTest { while browser.busy { try await Task.sleep(for: .milliseconds(5)) } }
+        browser.right.selection = [browser.right.files.first { $0.name == "unsupported-right" }!.id]
+        DispatchQueue.main.async { NSApp.stopModal(withCode: .alertFirstButtonReturn) }
+        browser.downloadSelection()
+        try runSFTPTest { while browser.busy || browser.loadingLocal { try await Task.sleep(for: .milliseconds(5)) } }
+        assert(browser.right.issue?.message.contains("Only regular") == true && queue.items.isEmpty)
+        assert(browser.left.issue?.message.contains("Only regular") == true)
+        let badPath = left.appendingPathComponent("missing").path
+        let failed = browser.navigateLocal(badPath, typed: true)
+        try runSFTPTest { await failed?.value }
+        assert(browser.left.issue?.retryPath == badPath)
+        browser.navigateRemote(right.path)
+        try runSFTPTest { while browser.busy { try await Task.sleep(for: .milliseconds(5)) } }
+        assert(browser.right.issue == nil && browser.left.issue?.retryPath == badPath)
         let cancellable = left.appendingPathComponent("cancellable")
         try Data(repeating: 42, count: 64 * 1024 * 1024).write(to: cancellable)
         let refresh = browser.navigateLocal(left.path)
         try runSFTPTest { await refresh?.value }
         browser.left.selection = [browser.left.files.first { $0.name == "cancellable" }!.id]
+        assert(browser.firstIssue == nil)
         var paused = false
         @MainActor func pauseOnProgress() {
             let bytes = withObservationTracking {
@@ -330,14 +356,15 @@ final class RegressionTests {
         var selectedSaveAfterDisconnect = false
         disconnectingEditor.onClose = { draftClosed = true }
         let application = NSApplication.shared
+        let handleSavePrompt: @MainActor @Sendable () -> Void = {
+            guard !selectedSaveAfterDisconnect, let prompt = application.modalWindow else { return }
+            disconnectingEditor.connectionEnded()
+            selectedSaveAfterDisconnect = true
+            application.stopModal(withCode: .alertFirstButtonReturn)
+            prompt.orderOut(nil)
+        }
         let disconnectDuringPrompt = Timer(timeInterval: 0.02, repeats: true) { _ in
-            MainActor.assumeIsolated {
-                guard !selectedSaveAfterDisconnect, let prompt = application.modalWindow else { return }
-                disconnectingEditor.connectionEnded()
-                selectedSaveAfterDisconnect = true
-                application.stopModal(withCode: .alertFirstButtonReturn)
-                prompt.orderOut(nil)
-            }
+            MainActor.assumeIsolated(handleSavePrompt)
         }
         RunLoop.main.add(disconnectDuringPrompt, forMode: .modalPanel)
         defer { disconnectDuringPrompt.invalidate() }
@@ -681,10 +708,10 @@ final class RegressionTests {
                 let app = AppModel(store: ProfileStore(directory: directory.appendingPathComponent(scenario + "/profile")), credentialStore: LockedCredentials())
                 connection.openFileBrowser(app: app)
                 let sftpDeadline = Date().addingTimeInterval(10)
-                while connection.fileBrowser?.remotePath.isEmpty == true && connection.fileBrowser?.error == nil && Date() < sftpDeadline {
+                while connection.fileBrowser?.remotePath.isEmpty == true && connection.fileBrowser?.firstIssue == nil && Date() < sftpDeadline {
                     _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
                 }
-                guard let browser = connection.fileBrowser, !browser.remotePath.isEmpty, browser.error == nil else {
+                guard let browser = connection.fileBrowser, !browser.remotePath.isEmpty, browser.firstIssue == nil else {
                     throw MutyError("SFTP over isolated host-key SSH failed: " + scenario)
                 }
             }
@@ -743,7 +770,7 @@ final class RegressionTests {
                     guard let panel = application.modalWindow as? NativeSSHPasswordPanel else { return }
                     prompts += 1
                     sawWarning = panel.contentView?.subviews.compactMap { $0 as? NSTextField }
-                        .contains { $0.stringValue == "Authentication failed. Check your password and try again." } == true
+                        .contains { $0.stringValue == "Authentication failed. Try again." } == true
                     panel.cancel(nil)
                 }
             }
@@ -1093,15 +1120,16 @@ final class RegressionTests {
         try store.duplicate(legacy)
         let copy = store.document.buttons[1]
         assert(copy.id != legacy.id && copy.confirm == true && copy.setID == set)
-        let moved = try store.move(copy.id, before: legacy.id)
-        assert(moved)
-        assert(store.document.buttons.first?.id == copy.id)
+        try store.moveButtons(in: set, ids: [legacy.id, copy.id], rows: IndexSet(integer: 1), to: 0)
+        assert(store.document.buttons.map(\.id) == [copy.id, legacy.id])
         let document = try store.snapshot()
         let backup = FullBackup(configuration: ConfigurationBackup(sessions: [], folders: [], buttonBar: document), passwords: [])
         let decoded = try BackupArchive.decode(BackupArchive.encode(backup, masterPassword: "fixture"), masterPassword: "fixture")
         assert(decoded.buttonBar?.buttons.count == 2 && decoded.buttonBar?.folderSets["Prod"] == set)
-        let movedFolders = try store.movingFolders(["Prod": "Archive/Prod"])
-        try store.replace(movedFolders)
+        let unchanged = try store.moveFolders(["Other": "Archive/Other"])
+        assert(unchanged == nil)
+        let previous = try store.moveFolders(["Prod": "Archive/Prod"])
+        assert(previous?.document.folderSets["Prod"] == set)
         assert(store.document.folderSets["Prod"] == nil)
         assert(store.document.folderSets["Archive/Prod"] == set)
         let corruptData = Data("invalid-json".utf8)
@@ -1481,7 +1509,7 @@ final class RegressionTests {
         func wait(_ condition: @escaping @MainActor () -> Bool) throws {
             waitIndex += 1
             do { try runSFTPTest { while !condition() { try await Task.sleep(for: .milliseconds(5)) } } }
-            catch { throw MutyError("Wait \(waitIndex): busy=\(browser.busy), copying=\(browser.copyingFiles), running=\(queue.running), states=\(queue.items.map(\.state)), local=\(browser.localPath), remote=\(browser.remotePath), error=\(browser.error ?? "none")") }
+            catch { throw MutyError("Wait \(waitIndex): busy=\(browser.busy), copying=\(browser.copyingFiles), running=\(queue.running), states=\(queue.items.map(\.state)), local=\(browser.localPath), remote=\(browser.remotePath), error=\(browser.firstIssue ?? "none")") }
         }
         browser.start(); try wait { !browser.busy && !browser.loadingLocal }
         local = URL(fileURLWithPath: browser.localPath)
@@ -1582,7 +1610,7 @@ final class RegressionTests {
             browser.copyFiles(Set(files.map(\.id)), remote: isRemote, cut: false)
             for suffix in ["_copy", "_copy_2"] {
                 browser.pasteFiles(remote: isRemote); try waitForBrowser()
-                assert(browser.error == nil)
+                assert(browser.firstIssue == nil)
                 for name in ["config.cfg", ".env", "archive.tar.gz"] {
                     let original = try Data(contentsOf: directory.appendingPathComponent(name))
                     let copied = try Data(contentsOf: directory.appendingPathComponent(name + suffix))
@@ -1597,10 +1625,10 @@ final class RegressionTests {
         assert(browser.openEditorCount == 1)
         browser.right.selection = [file.id]
         browser.removeSelection(remote: true)
-        assert(browser.error?.contains("Close the remote editor") == true && !browser.removing)
-        browser.error = nil
+        assert(browser.right.issue?.message.contains("Close the remote editor") == true && !browser.removing)
+        browser.right.issue = nil
         browser.pasteFiles(remote: false)
-        assert(browser.error?.contains("Close the remote editor") == true && !browser.busy)
+        assert(browser.left.issue?.message.contains("Close the remote editor") == true && !browser.busy)
         try runSFTPTest {
             do { _ = try await browser.renameItem(file, to: "renamed.cfg", remote: true); assertionFailure("Renamed an open document") }
             catch { assert(error.localizedDescription.contains("Close the remote editor")) }
@@ -1608,7 +1636,7 @@ final class RegressionTests {
         browser.navigateRemote(root.path); try waitForBrowser()
         browser.right.selection = [remote.path]
         browser.removeSelection(remote: true)
-        assert(browser.error?.contains("Close the remote editor") == true && !browser.removing)
+        assert(browser.right.issue?.message.contains("Close the remote editor") == true && !browser.removing)
         assert(FileManager.default.fileExists(atPath: file.path))
         let window = NSApplication.shared.windows.first { $0.tabbingIdentifier == "muty.sftp.editor." + browser.id.uuidString }!
         window.orderOut(nil)
@@ -1647,7 +1675,7 @@ final class RegressionTests {
             while browser.busy { try await Task.sleep(nanoseconds: 5_000_000) }
             await Task.yield()
         }
-        assert(browser.error == nil)
+        assert(browser.firstIssue == nil)
         let existingFilePreserved = try Data(contentsOf: destination.appendingPathComponent("file")) == Data("keep".utf8)
         assert(existingFilePreserved)
         let movedFileMatches = try Data(contentsOf: destination.appendingPathComponent("file_copy")) == Data("move".utf8)
@@ -1675,8 +1703,8 @@ final class RegressionTests {
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         }
-        assert(moving.error?.contains("Copy saved at") == true)
-        assert(moving.error?.contains("folder") == true)
+        assert(moving.moveIssue?.message.contains("Copy saved at") == true)
+        assert(moving.moveIssue?.message.contains("folder") == true)
         assert(!moving.canPasteFiles)
         let committed = destination.appendingPathComponent("folder/data")
         let copied = try Data(contentsOf: committed)
@@ -1691,7 +1719,7 @@ final class RegressionTests {
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         }
-        assert(moving.error?.contains("The saved copy changed") == true)
+        assert(moving.moveIssue?.message.contains("The saved copy changed") == true)
         assert(FileManager.default.fileExists(atPath: remoteFolder.path))
         try FileManager.default.removeItem(at: extra)
         moving.keepMoveCopy()
@@ -1716,7 +1744,7 @@ final class RegressionTests {
         try runSFTPTest {
             while moving.busy { try await Task.sleep(nanoseconds: 5_000_000) }
         }
-        assert(moving.error == nil)
+        assert(moving.firstIssue == nil)
         assert(moving.moveCleanupNotice == nil)
         assert(!moving.canPasteFiles)
         assert(!FileManager.default.fileExists(atPath: remoteFolder.path))
@@ -1830,22 +1858,21 @@ final class RegressionTests {
         var profile = SessionProfile()
         profile.host = "icons.invalid"; profile.user = "tester"; profile.folder = "Group/Sub"
         profile.icon = SessionIcon.router.rawValue
-        try store.save([profile])
+        let icons = ["Group": SessionIcon.kubernetes.rawValue, "Group/Sub": SessionIcon.database.rawValue]
+        try store.save(ProfileCatalog(profiles: [profile], folders: [], folderColors: [:], folderIcons: icons))
         let model = AppModel(store: store, credentialStore: LockedCredentials())
-        model.setFolderIcon(SessionIcon.kubernetes.rawValue, for: "Group")
-        model.setFolderIcon(SessionIcon.database.rawValue, for: "Group/Sub")
         model.copySessionItems([.folder("Group")], cut: false)
         model.pasteSessionItems(into: nil)
         assert(model.errorMessage == nil)
-        assert(model.folderIcon("Group") == SessionIcon.kubernetes.rawValue)
-        assert(model.folderIcon("Group Copy") == SessionIcon.kubernetes.rawValue)
-        assert(model.folderIcon("Group Copy/Sub") == SessionIcon.database.rawValue)
+        let copied = try store.loadCatalog().folderIcons
+        assert(copied["Group"] == SessionIcon.kubernetes.rawValue)
+        assert(copied["Group Copy"] == SessionIcon.kubernetes.rawValue)
+        assert(copied["Group Copy/Sub"] == SessionIcon.database.rawValue)
         assert(model.profiles.first { $0.folder == "Group Copy/Sub" }?.icon == SessionIcon.router.rawValue)
         let reloaded = AppModel(store: store, credentialStore: LockedCredentials())
-        assert(reloaded.folderIcon("Group Copy/Sub") == SessionIcon.database.rawValue)
         reloaded.setFolderColor("Red", for: "Group Copy")
-        reloaded.setFolderIcon(nil, for: "Group Copy")
-        assert(reloaded.folderIcon("Group Copy") == nil && reloaded.folderColor("Group Copy") == "Red")
+        let saved = try store.loadCatalog()
+        assert(saved.folderIcons == copied && saved.folderColors["Group Copy"] == "Red")
     }
 
     @MainActor func testTemporaryTabSettings() throws {
@@ -1984,11 +2011,11 @@ final class RegressionTests {
         profile.host = "example.invalid"; profile.user = "tester"; profile.folder = "Prod"
         try store.save([profile])
         let model = AppModel(store: store, credentialStore: LockedCredentials())
-        let connection = SSHConnection(profile: profile, manual: true, credentials: LockedCredentials(), deferredStart: true)
         model.moveSessions([profile.id], to: nil)
-        assert(model.currentFolder(for: connection) == nil)
+        assert(model.profiles.first?.id == profile.id && model.profiles.first?.folder == nil)
         model.moveSessions([profile.id], to: "Archive/Prod")
-        assert(model.currentFolder(for: connection) == "Archive/Prod")
+        let saved = try store.loadCatalog()
+        assert(saved.profiles.first?.folder == "Archive/Prod")
         let permissions = try FileManager.default.attributesOfItem(atPath: store.file.path)[.posixPermissions] as? Int
         assert(permissions == 0o600)
         let original = try Data(contentsOf: store.file)
@@ -2081,9 +2108,8 @@ final class RegressionTests {
         var local = SessionProfile()
         local.name = "Local"; local.host = "local.invalid"; local.user = "tester"; local.folder = "Local"
         let store = ProfileStore(directory: directory)
-        try store.save([local])
+        try store.save(ProfileCatalog(profiles: [local], folders: [], folderColors: ["Local": "Blue"], folderIcons: ["Local": "kubernetes"]))
         let model = AppModel(store: store, credentialStore: LockedCredentials())
-        model.setFolderColor("Blue", for: "Local")
 
         var incoming = SessionProfile()
         incoming.name = "Imported"; incoming.host = "imported.invalid"; incoming.user = "tester"
@@ -2096,7 +2122,6 @@ final class RegressionTests {
         )
         let stale = try model.prepareRestore(backup, selected: [incoming.id], keyBindings: [:])
         model.setFolderColor("Purple", for: "Local")
-        model.setFolderIcon("kubernetes", for: "Local")
         do {
             try model.applyRestore(stale)
             preconditionFailure("Stale restore plan was applied.")
@@ -2114,12 +2139,10 @@ final class RegressionTests {
         assert(model.folderColor("Local") == "Blue")
         assert(model.folderColor("Imported") == "Red")
         assert(model.folderColor("Imported/Only") == "Green")
-        assert(model.folderIcon("Local") == "kubernetes")
-        assert(model.folderIcon("Imported/Only") == FolderIcon.database.rawValue)
         assert(model.profiles.first(where: { $0.id == incoming.id })?.icon == SessionIcon.database.rawValue)
-        let persisted = try store.loadCatalog().folderColors
-        assert(persisted["Local"] == "Blue" && persisted["Imported/Only"] == "Green")
         let persistedCatalog = try store.loadCatalog()
+        assert(persistedCatalog.folderColors["Local"] == "Blue" && persistedCatalog.folderColors["Imported/Only"] == "Green")
+        assert(persistedCatalog.folderIcons["Local"] == "kubernetes")
         assert(persistedCatalog.folderIcons["Imported/Only"] == FolderIcon.database.rawValue)
     }
     @MainActor func testWorkspaceSplitTabs() {
@@ -2438,11 +2461,13 @@ final class RegressionTests {
         assert(normalized.allSatisfy { $0["patternType"] == nil })
         assert(normalized[0]["wholeWord"] as? Bool == true)
         assert(normalized[3]["isRegex"] as? Bool == true)
+        assert(normalized[3]["pattern"] as? String == OutputHighlightRule.ipv4Pattern)
+        assert(normalized[3]["id"] as? String == legacyRules[3]["id"] as? String)
 
         // End-to-end with migrated rules: whole words only, IPs from regex rules, stable
         // timestamp colour, and no "ok" inside "token"/"invoke".
         var transformer = OutputHighlightTransformer()
-        let line = "token invoke ok failed 10.0.0.1 192.168.1.44 12:00:02 fe80::1a2b:3cff:fe4d:5e6f\n"
+        let line = "token invoke ok failed 10.0.0.1 192.168.1.44 999.999.999.999 12:00:02 fe80::1a2b:3cff:fe4d:5e6f\n"
         let segments = transformer.process(Array(line.utf8)[...], ruleSet: store.ruleSet)
         var highlighted: [(String, String)] = []
         for segment in segments {

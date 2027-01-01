@@ -91,9 +91,9 @@ extension AppModel {
         if let type = UTType(filenameExtension: "mxtsessions") { panel.allowedContentTypes = [type] }
         panel.animationBehavior = .none
         guard panel.runModal() == .OK, let file = panel.url else { return }
-        showOperationStatus("Reading MobaXterm sessions…", kind: .progress)
+        operationNotice = OperationNotice(message: "Reading MobaXterm sessions…", kind: .progress)
         Task {
-            defer { operationStatus = nil }
+            defer { operationNotice = nil }
             do {
                 mobaXtermImport = try await Task.detached(priority: .userInitiated) { try MobaXtermImport.read(file) }.value
             } catch { errorMessage = error.localizedDescription }
@@ -145,25 +145,25 @@ struct MobaXtermImportView: View {
             SettingsSection {
                 Text("\(ready.count) ready · \(candidates.count - ready.count) duplicate names in the same folder · \(preview.skipped) invalid or unsupported")
                 if missingUsernames > 0 {
-                    TextField("Username for \(missingUsernames) sessions", text: $username)
+                    TextField("Username for \(missingUsernames) sessions", text: $username).dialogTabStop()
                     Text(validFallback ? "Leave blank to skip sessions without a username." : "Enter a valid SSH username.")
-                        .font(.caption).foregroundStyle(validFallback ? Color.secondary : .red)
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             List(preview.sessions) { profile in
                 VStack(alignment: .leading) {
                     Text([profile.folder, profile.name].compactMap { $0 }.joined(separator: "/"))
-                    Text("\(profile.host):\(profile.port) · " + (profile.user.isEmpty ? (fallbackUsername.isEmpty ? "Username missing" : fallbackUsername) : profile.user))
+                    Text(profile.displayEndpoint(includeUser: false) + " · " + (profile.user.isEmpty ? (fallbackUsername.isEmpty ? "Username missing" : fallbackUsername) : profile.user))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 .foregroundStyle(readyIDs.contains(profile.id) ? Color.primary : .secondary)
-            }
+            }.dialogTabStop()
             .settingsList()
             .frame(minHeight: 140, idealHeight: SettingsStyle.previewHeight, maxHeight: SettingsStyle.previewHeight)
-            if let error { Text(error).foregroundStyle(.red) }
+            if let error { IssueLabel(error) }
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Cancel", role: .cancel) { dismiss() }.dialogTabStop()
                 Button("Import") {
                     let backup = ConfigurationBackup(
                         sessions: ready.map { PortableSession($0, keyName: nil, keyFingerprint: nil) },
@@ -173,7 +173,7 @@ struct MobaXtermImportView: View {
                         try model.importConfiguration(backup, selected: readyIDs, keyBindings: [:])
                         dismiss()
                     } catch { self.error = error.localizedDescription }
-                }.disabled(model.readOnly || !validFallback || (ready.isEmpty && preview.folders.isEmpty))
+                }.dialogTabStop().disabled(model.readOnly || !validFallback || (ready.isEmpty && preview.folders.isEmpty))
             }
         }.padding(SettingsStyle.pageInset).frame(width: 640)
     }

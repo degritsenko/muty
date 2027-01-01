@@ -15,8 +15,7 @@ final class SSHConnection: NSObject, Identifiable {
     var profile: SessionProfile
     private(set) var connectedJumpProfile: SessionProfile?
     @ObservationIgnored var resolveJumpProfile: ((UUID) throws -> SessionProfile)?
-    @ObservationIgnored var onSaveJumpPassword: ((SessionProfile, String) throws -> Void)?
-    @ObservationIgnored var onSavePassword: ((String) throws -> Void)?
+    @ObservationIgnored var onSavePassword: ((SessionProfile, String) throws -> Void)?
     @ObservationIgnored var onLogError: ((String) -> Void)?
     var tabName: String?
     var buttonBarSelection: ButtonBarSelection?
@@ -71,7 +70,6 @@ final class SSHConnection: NSObject, Identifiable {
     private(set) var logURL: URL?
     @ObservationIgnored private var outputLog: SessionOutputLog?
     private(set) var finishingLog = false
-    @ObservationIgnored var onLogNotice: ((String, URL?) -> Void)?
     @ObservationIgnored private var lastLogOutput = ContinuousClock.now
     @ObservationIgnored private var logDrain: Task<Void, Never>?
 
@@ -182,16 +180,15 @@ final class SSHConnection: NSObject, Identifiable {
 
     private func nativePrompt(_ node: SessionProfile, jump: Bool) -> LibSSHDriver.Ask {
         let generation = authenticationGeneration
+        var triedSavedPassword = false
         return { [weak self] challenge in
             guard let self, !self.stopping, self.authenticationGeneration == generation else { return nil }
             switch challenge {
             case .trust(let fingerprint):
-                let alert = NSAlert()
-                alert.messageText = "Trust Server Key?"
-                alert.informativeText = "Verify the server fingerprint before trusting this host.\n\n" + fingerprint
-                alert.addButton(withTitle: "Trust and Connect")
-                alert.addButton(withTitle: "Cancel")
-                guard alert.runWithoutAnimation() == .alertFirstButtonReturn, !self.stopping,
+                let panel = ConfirmationPanel(title: "Trust Server Key?",
+                                              text: "Verify the server fingerprint before trusting this host.\n\n" + fingerprint,
+                                              buttons: ["Trust and Connect", "Cancel"], cancelIndex: 1)
+                guard panel.run() == .alertFirstButtonReturn, !self.stopping,
                       self.authenticationGeneration == generation else { return nil }
                 return ["yes"]
             case .passphrase(let rejected):
@@ -199,7 +196,7 @@ final class SSHConnection: NSObject, Identifiable {
                 if !rejected, let keyID = node.keyID,
                    let id = self.keyLibrary?.keys.first(where: { $0.id == keyID })?.passphraseID,
                    let stored = try self.credentials.read(id: id) { return [stored] }
-                let panel = NativeSSHPasswordPanel(endpoint: node.endpoint, prompt: "Passphrase:",
+                let panel = NativeSSHPasswordPanel(endpoint: node.displayEndpoint(), prompt: "Passphrase:",
                     canSave: node.keyID != nil && self.onSaveKeyPassphrase != nil, replaceSaved: false, passphrase: true)
                 defer { panel.clearSecrets() }
                 guard panel.run() == .OK, !self.stopping, generation == self.authenticationGeneration,
@@ -210,23 +207,26 @@ final class SSHConnection: NSObject, Identifiable {
                 if jump { self.pendingJumpPassword = nil } else { self.pendingTargetPassword = nil }
                 let saved = node.savePassword || node.credentialID != nil
                 if !rejected, !self.ignoreSavedPassword, saved,
-                   let value = try self.credentials.read(id: node.credentialID ?? node.id) { return [value] }
-                let save: ((String) -> Void)?
-                if jump {
-                    save = self.onSaveJumpPassword.map { action in
-                        { [weak self] secret in self?.pendingJumpPassword = { try action(node, secret) } }
-                    }
-                } else {
-                    save = self.onSavePassword.map { action in
-                        { [weak self] secret in self?.pendingTargetPassword = { try action(secret) } }
-                    }
+                   let value = try self.credentials.read(id: node.credentialID ?? node.id) {
+                    triedSavedPassword = true
+                    return [value]
                 }
-                return self.promptForSecret("Password:", allowSave: true, endpoint: node.endpoint,
-                    save: save, canSave: jump || !self.temporary, replaceSaved: node.savePassword && (rejected || self.ignoreSavedPassword),
-                    passwordRejected: rejected).map { [$0] }
+                let replacing = (rejected && triedSavedPassword) || (saved && self.ignoreSavedPassword)
+                let save = jump || !self.temporary ? self.onSavePassword : nil
+                let panel = NativeSSHPasswordPanel(endpoint: node.displayEndpoint(), prompt: "Password:",
+                    canSave: save != nil, replaceSaved: replacing,
+                    passwordRejected: rejected)
+                defer { panel.clearSecrets() }
+                guard panel.run() == .OK, !self.stopping, generation == self.authenticationGeneration,
+                      let (secret, remember) = panel.result else { return nil }
+                if let save, remember {
+                    let commit = { try save(node, secret) }
+                    if jump { self.pendingJumpPassword = commit } else { self.pendingTargetPassword = commit }
+                }
+                return [secret]
             case .interactive(let instructions, let prompts):
                 if jump { self.pendingJumpPassword = nil } else { self.pendingTargetPassword = nil }
-                let panel = NativeSSHInteractivePanel(endpoint: node.endpoint, instructions: instructions, prompts: prompts)
+                let panel = NativeSSHInteractivePanel(endpoint: node.displayEndpoint(), instructions: instructions, prompts: prompts)
                 self.interactivePanel = panel
                 defer { panel.clearSecrets(); self.interactivePanel = nil }
                 guard panel.run() == .OK, !self.stopping, generation == self.authenticationGeneration else { return nil }
@@ -364,7 +364,8 @@ final class SSHConnection: NSObject, Identifiable {
                                       sudoPTYArguments: profile.user == "root" ? nil : [sudoScript(pty: true)],
                                       sudoReadyMarker: sudoReadyMarker, loginIsRoot: profile.user == "root",
                                       client: SFTPClient(arguments: [], driver: nativeDriver), app: app, sessionID: profile.id,
-                                      transferQueue: queue, endpoint: profile.endpoint, sftpLocalPath: profile.sftpLocalPath,
+                                      transferQueue: queue, endpoint: profile.endpoint, endpointLabel: profile.displayEndpoint(),
+                                      sftpLocalPath: profile.sftpLocalPath,
                                       jumpEndpoint: connectedJumpProfile?.endpoint, temporary: temporary)
     }
 
@@ -387,20 +388,6 @@ final class SSHConnection: NSObject, Identifiable {
             Self.cleanup.enter()
             driver.stop { completion.leave(); SSHConnection.cleanup.leave() }
         }
-    }
-
-    private func promptForSecret(_ prompt: String, allowSave: Bool, endpoint: String,
-                                 save saveAction: ((String) -> Void)?, canSave: Bool, replaceSaved: Bool,
-                                 passwordRejected: Bool) -> String? {
-        let generation = authenticationGeneration
-        let panel = NativeSSHPasswordPanel(endpoint: endpoint, prompt: allowSave ? "Password:" : prompt,
-                                           canSave: allowSave && canSave && saveAction != nil, replaceSaved: replaceSaved,
-                                           passwordRejected: passwordRejected)
-        defer { panel.clearSecrets() }
-        guard panel.run() == .OK, !stopping, generation == authenticationGeneration,
-              let (secret, remember) = panel.result else { return nil }
-        if remember { saveAction?(secret) }
-        return secret
     }
 
     private func commitAuthenticatedPasswords(nativePassword: Bool = false) {
@@ -586,7 +573,6 @@ final class SSHConnection: NSObject, Identifiable {
         }
         logURL = url
         isLogging = true
-        onLogNotice?("Logging started · " + url.lastPathComponent, nil)
     }
 
     // SwiftTerm may still deliver queued bytes after the process exit callback.
@@ -615,7 +601,6 @@ final class SSHConnection: NSObject, Identifiable {
         logDrain?.cancel()
         logDrain = nil
         let reportError = onLogError
-        let notice = onLogNotice
         outputLog = nil
         finishingLog = true
         isLogging = false
@@ -628,9 +613,6 @@ final class SSHConnection: NSObject, Identifiable {
                 self?.finishingLog = false
                 if let failure = error?.localizedDescription ?? reason {
                     reportError?("Logging stopped · " + log.url.lastPathComponent + "\n" + failure)
-                } else {
-                    let size = ByteCountFormatter.string(fromByteCount: log.byteCount, countStyle: .file)
-                    notice?("Log saved · " + log.url.lastPathComponent + " · " + size, log.url)
                 }
             }
         }

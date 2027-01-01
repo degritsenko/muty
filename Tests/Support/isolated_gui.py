@@ -1,4 +1,5 @@
 """Launch an isolated copy for settings checks. Verify the printed marker before interacting."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,11 @@ def check(condition, message):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--ssh-port", type=int, help="Allow a disposable SSH/SFTP server on 127.0.0.1")
+    port = parser.parse_args().ssh_port
+    if port is not None and not 1024 <= port <= 65535:
+        parser.error("Use a test port between 1024 and 65535")
     source = Path(__file__).resolve().parents[2] / "dist/muty.app"
     root = Path(tempfile.mkdtemp(prefix="muty-ui-", dir="/private/tmp"))
     home = root / "home"
@@ -40,6 +46,8 @@ def main():
     entitlements = sp.check_output(["codesign", "-d", "--entitlements", "-", app])
     check(not entitlements or not plistlib.loads(entitlements).get("keychain-access-groups"), "Shared Keychain group")
     profile = dict(id=str(uuid.uuid4()), name=marker, host="gui.invalid", port=22, user="fixture")
+    if port:
+        profile.update(host="127.0.0.1", port=port, user="tester", sftpEnabled=True)
     (support / "profiles.json").write_text(json.dumps(dict(version=1, profiles=[profile])))
     env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(root),
                PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8")
@@ -54,6 +62,8 @@ def main():
                  "Library/Preferences/" + original + ".plist"]
     filters = " ".join("(subpath " + json.dumps(str(Path.home() / p)) + ")" for p in protected)
     policy = "(version 1)(allow default)(deny network-outbound)(deny file-read* file-write* " + filters + ")"
+    if port:
+        policy += f'(allow network-outbound (remote tcp "localhost:{port}"))'
     args = ["sandbox-exec", "-p", policy, str(exe), "-checkUpdatesOnLaunch", "NO",
             "-startupAction", "none", "-sessionManagerPinned", "YES"]
     with (root / "app.log").open("w") as log:

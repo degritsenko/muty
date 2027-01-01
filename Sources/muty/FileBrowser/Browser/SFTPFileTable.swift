@@ -49,6 +49,7 @@ struct SFTPInlineNameField: NSViewRepresentable {
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field
     }
+
     func updateNSView(_ field: NameField, context: Context) {
         context.coordinator.parent = self
         if field.stringValue != text { field.stringValue = text }
@@ -99,7 +100,6 @@ struct SFTPTableConfiguration: NSViewRepresentable {
     let remote: Bool
     let tableIdentifier: NSUserInterfaceItemIdentifier
     let rowIDs: [String]
-    let linkSortRevision: UInt64?
     let focusTarget: String?
     let focusRequest: UUID?
     let focusTable: Bool
@@ -115,7 +115,7 @@ struct SFTPTableConfiguration: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ConfigurationView, context: Context) {
-        view.updateRows(rowIDs, linkSortRevision: linkSortRevision)
+        view.rowIDs = rowIDs
         view.focusTarget = focusTarget
         view.focusRequest = focusRequest; view.focusTable = focusTable; view.canFocus = canFocus
         view.editResponder.actions = editActions
@@ -144,27 +144,7 @@ struct SFTPTableConfiguration: NSViewRepresentable {
         private weak var editTable: NSTableView?
         var autosaveKey = ""
         var tableIdentifier: NSUserInterfaceItemIdentifier?
-        private var rowIDs: [String] = []
-        private var linkSortRevision: UInt64?
-
-        func updateRows(_ ids: [String], linkSortRevision revision: UInt64?) {
-            defer { rowIDs = ids; linkSortRevision = revision }
-            guard let revision, revision != linkSortRevision, let table = editTable,
-                  let clip = table.enclosingScrollView?.contentView,
-                  rowIDs.count == ids.count, table.numberOfRows == ids.count else { return }
-            // Keep the first visible item at its pixel offset without taking keyboard focus.
-            let origin = clip.bounds.origin
-            let row = table.rows(in: table.visibleRect).location
-            guard rowIDs.indices.contains(row), let next = ids.firstIndex(of: rowIDs[row]), next != row else { return }
-            let delta = table.rect(ofRow: next).minY - table.rect(ofRow: row).minY
-            DispatchQueue.main.async { [weak self, weak clip] in
-                guard let self, self.linkSortRevision == revision, let clip,
-                      clip.bounds.origin == origin, self.rowIDs == ids else { return }
-                let bounds = clip.bounds.offsetBy(dx: 0, dy: delta)
-                clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
-            }
-        }
-
+        var rowIDs: [String] = []
         var focusTarget: String?
         var focusRequest: UUID?
         var handledFocusRequest: UUID?
@@ -198,10 +178,6 @@ struct SFTPTableConfiguration: NSViewRepresentable {
                 var ancestor = self.superview
                 while let current = ancestor {
                     if let table = self.findTable(in: current) {
-                        table.enclosingScrollView?.horizontalScrollElasticity = .none
-                        table.enclosingScrollView?.verticalScrollElasticity = .none
-                        // SwiftUI owns scroller style and geometry; overriding them here
-                        // changes the column widths during selection updates.
                         if table.nextResponder !== self.editResponder {
                             self.detachEditResponder()
                             self.editResponder.nextResponder = table.nextResponder
@@ -213,6 +189,11 @@ struct SFTPTableConfiguration: NSViewRepresentable {
                         guard table.autosaveName != self.autosaveKey else {
                             self.applyFocus(to: table)
                             return
+                        }
+                        if let scroll = table.enclosingScrollView {
+                            scroll.configurePersistentScrollers(controlSize: .small, autohide: false)
+                            scroll.horizontalScrollElasticity = .none
+                            scroll.verticalScrollElasticity = .none
                         }
                         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
                         for (index, column) in table.tableColumns.enumerated() {

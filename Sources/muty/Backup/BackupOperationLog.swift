@@ -66,18 +66,18 @@ struct BackupOperationLogView: View {
                 if log.running {
                     ProgressView().controlSize(.small)
                     Text(log.entries.last ?? "Working…").lineLimit(1)
+                } else if log.failed {
+                    IssueLabel("Failed")
                 } else {
-                    Label(log.failed ? "Failed" : "Completed",
-                          systemImage: log.failed ? "exclamationmark.triangle" : "checkmark.circle")
-                        .foregroundStyle(log.failed ? Color.orange : Color.secondary)
+                    Label("Completed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Copy Log") {
                     let text = ([log.title] + (log.path.map { [$0] } ?? []) + log.entries).joined(separator: "\n")
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
-                }
-                Button("Close", action: close).keyboardShortcut(.cancelAction).disabled(log.running)
+                }.dialogTabStop()
+                Button("Close", action: close).dialogTabStop().keyboardShortcut(.cancelAction).disabled(log.running)
             }.font(.callout)
         }
         .padding(SettingsStyle.pageInset).frame(width: 680)

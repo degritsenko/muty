@@ -22,13 +22,30 @@ struct OutputHighlightRule: Codable, Identifiable {
         return rule
     }
 
-    enum MatchMode { case text, regex, ipv6 }
+    enum MatchMode {
+        case text, regex, ipv4, ipv6
+        var isAddress: Bool { self == .ipv4 || self == .ipv6 }
+    }
+
     var matchMode: MatchMode {
-        get { isIPv6 ? .ipv6 : isRegex == true ? .regex : .text }
-        set {
-            isIPv6 = newValue == .ipv6
-            isRegex = newValue == .regex
-            if newValue != .text { wholeWord = false }
+        if isIPv6 { return .ipv6 }
+        guard isRegex == true else { return .text }
+        return pattern == Self.ipv4Pattern ? .ipv4 : .regex
+    }
+
+    var displayPattern: String {
+        switch matchMode {
+        case .ipv4: return "IPv4"
+        case .ipv6: return "IPv6"
+        case .text, .regex: return pattern.isEmpty ? "Empty pattern" : pattern
+        }
+    }
+
+    var matchLabel: String {
+        switch matchMode {
+        case .ipv4, .ipv6: return "Address"
+        case .regex: return "Regex"
+        case .text: return wholeWord == true ? "Whole word" : "Text"
         }
     }
 
@@ -39,6 +56,7 @@ struct OutputHighlightRule: Codable, Identifiable {
     var wholeWord: Bool?
     var isRegex: Bool?
     var isIPv6 = false
+    fileprivate private(set) var wasMigrated = false
 
     init(pattern: String, color: String = "Red", enabled: Bool = true,
          wholeWord: Bool? = nil, isRegex: Bool? = nil) {
@@ -59,6 +77,7 @@ struct OutputHighlightRule: Codable, Identifiable {
         isRegex = try container.decodeIfPresent(Bool.self, forKey: .isRegex)
         isIPv6 = try container.decodeIfPresent(Bool.self, forKey: .isIPv6) ?? false
         if let legacy = try container.decodeIfPresent(LegacyPatternType.self, forKey: .patternType) {
+            wasMigrated = true
             switch legacy {
             case .wholeWord:
                 wholeWord = true
@@ -70,6 +89,10 @@ struct OutputHighlightRule: Codable, Identifiable {
                 wholeWord = nil
                 isRegex = true
             }
+        }
+        if !isIPv6, isRegex == true, pattern == #"\b\d{1,3}(?:\.\d{1,3}){3}\b"# {
+            pattern = Self.ipv4Pattern
+            wasMigrated = true
         }
     }
 
@@ -231,9 +254,7 @@ final class OutputHighlightStore {
                 copy.id = UUID()
                 return copy
             }
-            // Rules saved by an earlier implementation used a `patternType` schema. The
-            // decoder migrates them; rewrite the stored JSON once so the old shape is gone.
-            if ids.count != decoded.count || data.range(of: Data("\"patternType\"".utf8)) != nil,
+            if ids.count != decoded.count || decoded.contains(where: \.wasMigrated),
                let normalized = try? JSONEncoder().encode(rules) {
                 defaults.set(normalized, forKey: Keys.rules)
             }
@@ -243,10 +264,6 @@ final class OutputHighlightStore {
         rebuildRuleSet()
     }
 
-    private var legacyIPv4Index: Int? {
-        rules.firstIndex { $0.isRegex == true && $0.pattern == #"\b\d{1,3}(?:\.\d{1,3}){3}\b"# }
-    }
-
     private var missingCommonRules: [OutputHighlightRule] {
         Self.commonRules.filter { preset in
             !rules.contains { $0.isIPv6 == preset.isIPv6 && $0.pattern.caseInsensitiveCompare(preset.pattern) == .orderedSame }
@@ -254,21 +271,12 @@ final class OutputHighlightStore {
     }
 
     var canAddExpandedRules: Bool {
-        legacyIPv4Index != nil || (rules.count < Self.maxRules && !missingCommonRules.isEmpty)
+        rules.count < Self.maxRules && !missingCommonRules.isEmpty
     }
 
     func addExpandedRules() {
         var updated = rules
-        let legacyIndex = legacyIPv4Index
-        if let legacyIndex {
-            if updated.contains(where: { $0.isRegex == true && $0.pattern == Self.ipv4.pattern }) {
-                updated.remove(at: legacyIndex)
-            } else {
-                updated[legacyIndex].pattern = Self.ipv4.pattern
-            }
-        }
-        let additions = missingCommonRules.filter { legacyIndex == nil || $0.pattern != Self.ipv4.pattern }
-        for var rule in additions.prefix(max(0, Self.maxRules - updated.count)) {
+        for var rule in missingCommonRules.prefix(max(0, Self.maxRules - updated.count)) {
             rule.id = UUID()
             updated.append(rule)
         }
@@ -296,9 +304,6 @@ final class OutputHighlightStore {
 struct OutputHighlightSettings: View {
     @Bindable private var store = OutputHighlightStore.shared
     @ViewState private var selectedRuleID: UUID?
-    @ViewState private var editing: OutputHighlightRule?
-    @ViewState private var deleting: OutputHighlightRule?
-    @ViewState private var restoringDefaults = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
@@ -307,116 +312,198 @@ struct OutputHighlightSettings: View {
                            hint: "Highlighting applies to new terminal output.")
                 .settingsGroup()
                 .help("Matches are case-insensitive. Only foreground color changes; copied text and logs are unchanged.")
-            List(selection: $selectedRuleID) {
-                ForEach($store.rules) { $rule in
-                    HStack {
-                        Toggle("Enabled", isOn: $rule.enabled).labelsHidden().help("Enable rule")
-                        Text(rule.pattern.isEmpty ? "Empty pattern" : rule.pattern).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                        Circle().fill(Color(nsColor: OutputHighlightStore.color(rule.color))).frame(width: 9, height: 9)
-                        Text(rule.color).frame(width: 65, alignment: .leading)
-                        Text(rule.isIPv6 ? "Address" : rule.isRegex == true ? "Regex" : (rule.wholeWord == true ? "Whole word" : "Text"))
-                            .font(.caption).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
-                        Button("Edit") { editing = rule }
-                        Menu {
-                            Button("Duplicate") {
-                                var copy = rule; copy.id = UUID(); editing = copy
-                            }.disabled(store.rules.count >= OutputHighlightStore.maxRules)
-                            Button("Delete…", role: .destructive) { deleting = rule }
-                        } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize().help("Rule actions")
-                    }
-                    .contentShape(Rectangle())
-                    .tag(rule.id)
-                }
-            }
-            .settingsList()
+            ruleTable
             HStack {
-                Button("Add Rule") { editing = OutputHighlightRule(pattern: "") }.disabled(store.rules.count >= OutputHighlightStore.maxRules)
+                Button("Add Rule") { edit(OutputHighlightRule(pattern: "")) }.dialogTabStop().disabled(store.rules.count >= OutputHighlightStore.maxRules)
                 Button("Add Expanded Rules") {
                     store.addExpandedRules()
-                }.disabled(!store.canAddExpandedRules)
+                }.dialogTabStop().disabled(!store.canAddExpandedRules)
                 Spacer()
-                Button("Restore Defaults…") { restoringDefaults = true }
+                Button("Restore Defaults…") {
+                    ModalPresentation.schedule {
+                        let panel = ConfirmationPanel(title: "Restore Default Highlight Rules?",
+                                                      text: "This replaces all highlight rules, including custom rules.",
+                                                      buttons: ["Restore Defaults", "Cancel"], defaultIndex: 1, cancelIndex: 1)
+                        if panel.run() == .alertFirstButtonReturn { store.rules = OutputHighlightStore.defaultRules }
+                    }
+                }.dialogTabStop()
             }
         }.padding(SettingsStyle.pageInset)
-        .sheetWithoutAnimation(item: $editing) { rule in
-            HighlightRuleEditor(rule: rule) { updated in
+    }
+
+    private func edit(_ rule: OutputHighlightRule) {
+        ModalPresentation.schedule {
+            let panel = CancellableModalPanel(title: "Highlight Rule", width: 460, height: 320)
+            let editor = HighlightRuleEditor(rule: rule, save: { [weak panel] updated in
                 if let index = store.rules.firstIndex(where: { $0.id == updated.id }) { store.rules[index] = updated }
                 else if store.rules.count < OutputHighlightStore.maxRules { store.rules.append(updated) }
-            }
+                panel?.finish(.OK)
+            }, cancel: { [weak panel] in panel?.finish(.cancel) })
+            let host = NSHostingView(rootView: editor.dialogTabOrder().fixedSize())
+            panel.contentView = host
+            panel.setContentSize(host.fittingSize)
+            panel.run()
         }
-        .alert("Delete Highlight Rule?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
-            Button("Cancel", role: .cancel) { deleting = nil }
-            Button("Delete", role: .destructive) {
-                if let id = deleting?.id { store.rules.removeAll { $0.id == id } }
-                deleting = nil
+    }
+
+    private var ruleTable: some View {
+        Table(store.rules, selection: $selectedRuleID) {
+            TableColumn("") { rule in
+                Toggle("Enabled", isOn: Binding(get: { rule.enabled }, set: { enabled in
+                    if let index = store.rules.firstIndex(where: { $0.id == rule.id }) {
+                        store.rules[index].enabled = enabled
+                    }
+                }))
+                .toggleStyle(.checkbox).controlSize(.small).labelsHidden().dialogTabStop()
+                .accessibilityLabel("Enable \(rule.displayPattern)").help("Enable rule")
+            }.width(24)
+            TableColumn("Pattern") { rule in
+                Text(verbatim: rule.displayPattern)
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(1).truncationMode(.middle).help(rule.displayPattern)
             }
-        } message: { Text(deleting?.pattern ?? "") }
-        .alert("Restore Default Highlight Rules?", isPresented: $restoringDefaults) {
-            Button("Cancel", role: .cancel) {}
-            Button("Restore Defaults", role: .destructive) { store.rules = OutputHighlightStore.defaultRules }
-        } message: {
-            Text("This replaces all highlight rules, including custom rules.")
+            TableColumn("Color") { rule in
+                HStack(spacing: 6) {
+                    Circle().fill(Color(nsColor: OutputHighlightStore.color(rule.color))).frame(width: 8, height: 8)
+                    Text(rule.color).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }.width(94)
+            TableColumn("Match") { rule in
+                Text(rule.matchLabel)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }.width(90)
         }
-        .withoutPresentationAnimation(when: [deleting != nil, restoringDefaults])
+        .dialogTabStop()
+        .contextMenu(forSelectionType: UUID.self) { ids in
+            if let rule = store.rules.first(where: { ids.contains($0.id) }) {
+                Button("Edit…") { edit(rule) }
+                Button("Duplicate") {
+                    var copy = rule
+                    copy.id = UUID()
+                    edit(copy)
+                }.disabled(store.rules.count >= OutputHighlightStore.maxRules)
+                Divider()
+                Button("Delete…", role: .destructive) { confirmDelete(rule) }
+            }
+        } primaryAction: { ids in
+            if let rule = store.rules.first(where: { ids.contains($0.id) }) { edit(rule) }
+        }
+        .persistentListScroller()
+        .settingsGroup(padding: 4)
+    }
+
+    private func confirmDelete(_ rule: OutputHighlightRule) {
+        ModalPresentation.schedule {
+            let panel = ConfirmationPanel(title: "Delete Highlight Rule?", text: rule.displayPattern,
+                                          buttons: ["Delete", "Cancel"], defaultIndex: 1, cancelIndex: 1)
+            if panel.run() == .alertFirstButtonReturn { store.rules.removeAll { $0.id == rule.id } }
+        }
     }
 }
 
 private struct HighlightRuleEditor: View {
-    @Environment(\.dismiss) private var dismiss
+    @AppStorage("terminalTheme") private var theme = TerminalColorScheme.mutyDark.rawValue
     @ViewState private var rule: OutputHighlightRule
-    @ViewState private var previewText = "ERROR: connection failed [2001:db8::1]:443"
+    @ViewState private var mode: OutputHighlightRule.MatchMode
+    @ViewState private var customPreview: String?
     let save: (OutputHighlightRule) -> Void
+    let cancel: () -> Void
 
-    init(rule: OutputHighlightRule, save: @escaping (OutputHighlightRule) -> Void) {
-        _rule = State(initialValue: rule); self.save = save
+    init(rule: OutputHighlightRule, save: @escaping (OutputHighlightRule) -> Void, cancel: @escaping () -> Void) {
+        _rule = State(initialValue: rule)
+        _mode = State(initialValue: rule.matchMode)
+        self.save = save
+        self.cancel = cancel
     }
+
+    private var configuredRule: OutputHighlightRule {
+        var result = rule
+        result.isIPv6 = mode == .ipv6
+        result.isRegex = mode == .regex || mode == .ipv4
+        if mode != .text { result.wholeWord = false }
+        if mode == .ipv4 { result.pattern = OutputHighlightRule.ipv4Pattern }
+        if mode == .ipv6 { result.pattern = "IPv6" }
+        return result
+    }
+
+    private var previewText: String {
+        if let customPreview { return customPreview }
+        switch mode {
+        case .text:
+            return rule.pattern.isEmpty ? "ERROR: connection failed" : "[12:34:56] \(rule.pattern)"
+        case .ipv4:
+            return "Connection from 192.168.1.10:22"
+        case .ipv6:
+            return "Connection from [2001:db8::1]:443"
+        case .regex:
+            return "ERROR: connection failed 192.168.1.10:22"
+        }
+    }
+
     private var regexError: String? {
-        guard rule.isRegex == true, !rule.pattern.isEmpty else { return nil }
+        guard mode == .regex, !rule.pattern.isEmpty else { return nil }
         do { _ = try NSRegularExpression(pattern: rule.pattern, options: [.caseInsensitive]); return nil }
         catch { return error.localizedDescription }
     }
-    private var preview: AttributedString {
-        var result = AttributedString(previewText)
-        var enabledRule = rule; enabledRule.enabled = true
-        let bytes = Array(previewText.utf8)
-        let matches = OutputHighlightRuleSet(rules: [enabledRule]).matches(in: bytes, text: previewText, leadingBoundary: true, trailingBoundary: true)
+    private func preview(_ text: String, color: Color) -> AttributedString {
+        var result = AttributedString(text)
+        var enabledRule = configuredRule; enabledRule.enabled = true
+        let bytes = Array(text.utf8)
+        let matches = OutputHighlightRuleSet(rules: [enabledRule]).matches(in: bytes, text: text, leadingBoundary: true, trailingBoundary: true)
         for match in matches {
-            guard let lowerUTF8 = previewText.utf8.index(previewText.utf8.startIndex, offsetBy: match.range.lowerBound, limitedBy: previewText.utf8.endIndex),
-                  let upperUTF8 = previewText.utf8.index(previewText.utf8.startIndex, offsetBy: match.range.upperBound, limitedBy: previewText.utf8.endIndex),
-                  let lower = String.Index(lowerUTF8, within: previewText), let upper = String.Index(upperUTF8, within: previewText),
+            guard let lowerUTF8 = text.utf8.index(text.utf8.startIndex, offsetBy: match.range.lowerBound, limitedBy: text.utf8.endIndex),
+                  let upperUTF8 = text.utf8.index(text.utf8.startIndex, offsetBy: match.range.upperBound, limitedBy: text.utf8.endIndex),
+                  let lower = String.Index(lowerUTF8, within: text), let upper = String.Index(upperUTF8, within: text),
                   let start = AttributedString.Index(lower, within: result), let end = AttributedString.Index(upper, within: result) else { continue }
-            result[start..<end].foregroundColor = Color(nsColor: OutputHighlightStore.color(rule.color))
+            result[start..<end].foregroundColor = color
         }
         return result
     }
     var body: some View {
+        let scheme = TerminalColorScheme.resolve(theme)
+        let color = Color(nsColor: scheme.highlightColor(rule.color))
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
-            SettingsPageTitle("Highlight Rule")
-            SettingsSection {
-                Picker("Match", selection: $rule.matchMode) {
-                    Text("Text").tag(OutputHighlightRule.MatchMode.text)
-                    Text("Regular expression").tag(OutputHighlightRule.MatchMode.regex)
-                    Text("IPv6 address").tag(OutputHighlightRule.MatchMode.ipv6)
+            Grid(alignment: .leading, horizontalSpacing: SettingsStyle.columnSpacing, verticalSpacing: SettingsStyle.rowSpacing) {
+                GridRow {
+                    Text("Match")
+                    Picker("Match", selection: $mode) {
+                        Text("Text").tag(OutputHighlightRule.MatchMode.text)
+                        Text("Regular expression").tag(OutputHighlightRule.MatchMode.regex)
+                        Text("IPv4 address").tag(OutputHighlightRule.MatchMode.ipv4)
+                        Text("IPv6 address").tag(OutputHighlightRule.MatchMode.ipv6)
+                    }.labelsHidden().dialogTabStop()
                 }
-                if !rule.isIPv6 {
-                    TextField("Pattern", text: $rule.pattern)
-                    if let regexError { Text(regexError).font(.caption).foregroundStyle(.red) }
-                    SettingsSwitch("Whole word", isOn: Binding(get: { rule.wholeWord == true }, set: { rule.wholeWord = $0 })).disabled(rule.isRegex == true)
+                if !mode.isAddress {
+                    TextField("Pattern", text: $rule.pattern).dialogTabStop()
+                    if let regexError { Text(regexError).font(.caption).foregroundStyle(.secondary) }
+                    SettingsSwitch("Whole word", isOn: Binding(get: { mode == .text && rule.wholeWord == true }, set: { rule.wholeWord = $0 })).disabled(mode == .regex)
                 }
-                Picker("Color", selection: $rule.color) {
-                    ForEach(["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Purple", "Orange"], id: \.self) { Text($0).tag($0) }
+                GridRow {
+                    Text("Color")
+                    HStack {
+                        Picker("Color", selection: $rule.color) {
+                            ForEach(["Red", "Yellow", "Green", "Cyan", "Blue", "Magenta", "Purple", "Orange"], id: \.self) { Text($0).tag($0) }
+                        }.labelsHidden().dialogTabStop()
+                        Circle().fill(color).frame(width: 10, height: 10).accessibilityHidden(true)
+                    }
                 }
                 SettingsSwitch("Enabled", isOn: $rule.enabled)
             }
+            .settingsGroup()
             SettingsSection {
-                TextField("Preview text", text: $previewText)
-                Text(preview).font(.system(.body, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: SettingsStyle.cornerRadius))
+                TextField("Preview text", text: Binding(get: { previewText }, set: { customPreview = $0 })).dialogTabStop()
+                Text(preview(previewText, color: color))
+                    .font(.system(.body, design: .monospaced))
+                    .foregroundStyle(Color(nsColor: scheme.foreground))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color(nsColor: scheme.background), in: RoundedRectangle(cornerRadius: SettingsStyle.cornerRadius))
             }
-            HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    if rule.isIPv6 { rule.pattern = "IPv6" }
-                    save(rule); dismiss()
-                }.keyboardShortcut(.defaultAction).disabled(!rule.isIPv6 && (rule.pattern.isEmpty || regexError != nil))
+            HStack {
+                Spacer()
+                Button("Cancel", action: cancel).dialogTabStop().keyboardShortcut(.cancelAction)
+                Button("Save") { save(configuredRule) }.dialogTabStop().keyboardShortcut(.defaultAction)
+                    .disabled(!mode.isAddress && (rule.pattern.isEmpty || regexError != nil))
             }
         }.padding(SettingsStyle.pageInset).frame(width: 460)
     }

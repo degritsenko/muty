@@ -106,6 +106,7 @@ struct RemoteTextConflict: LocalizedError {
     private var draftButton: NSButton?
     private let path: String
     private let endpoint: String?
+    private let endpointLabel: String?
     private let local: Bool
     private var conflictingSnapshot: RemoteTextSnapshot?
     private var snapshot: RemoteTextSnapshot
@@ -117,19 +118,21 @@ struct RemoteTextConflict: LocalizedError {
     var onClose: (() -> Void)?
     private var dirty: Bool { editor.string != snapshot.text }
 
-    init(path: String, endpoint: String? = nil, snapshot: RemoteTextSnapshot, readOnly: Bool, tabGroupID: UUID, local: Bool = false,
+    init(path: String, endpoint: String? = nil, endpointLabel: String? = nil, snapshot: RemoteTextSnapshot,
+         readOnly: Bool, tabGroupID: UUID, local: Bool = false,
          reload: (() async throws -> RemoteTextSnapshot)? = nil,
          save: @escaping (Data, RemoteTextSnapshot) async throws -> RemoteTextSnapshot) {
         self.local = local
         self.reloadDocument = reload
         self.snapshot = snapshot; self.readOnly = readOnly; self.saveDocument = save
         self.path = path; self.endpoint = endpoint
+        self.endpointLabel = endpointLabel ?? endpoint
         usesYAMLIndentation = ["yaml", "yml"].contains((path as NSString).pathExtension.lowercased())
         let window = RemoteEditorWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 580),
                                         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: window)
         window.animationBehavior = .none
-        window.title = (readOnly ? "View — " : "Edit — ") + (path as NSString).lastPathComponent + (endpoint.map { " — " + $0 } ?? "")
+        window.title = (readOnly ? "View — " : "Edit — ") + (path as NSString).lastPathComponent + (self.endpointLabel.map { " — " + $0 } ?? "")
         window.tabbingIdentifier = "muty.sftp.editor." + tabGroupID.uuidString
         window.tabbingMode = .preferred
         window.minSize = NSSize(width: 500, height: 320); window.delegate = self
@@ -141,7 +144,7 @@ struct RemoteTextConflict: LocalizedError {
             self.search.closeSearch()
             return true
         }
-        let pathLabel = NSTextField(wrappingLabelWithString: (endpoint.map { $0 + " · " } ?? "") + path)
+        let pathLabel = NSTextField(wrappingLabelWithString: (self.endpointLabel.map { $0 + " · " } ?? "") + path)
         pathLabel.isSelectable = true; pathLabel.font = .systemFont(ofSize: 12); pathLabel.lineBreakMode = .byTruncatingMiddle
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true
         scroll.verticalScrollElasticity = .none
@@ -241,16 +244,16 @@ struct RemoteTextConflict: LocalizedError {
     static func allowTermination() -> Bool {
         if let saving = openEditors.values.first(where: { $0.saving }) {
             saving.window?.makeKeyAndOrderFront(nil)
-            let alert = NSAlert(); alert.messageText = "A file is being saved."
-            alert.informativeText = "Wait for saving to finish before quitting."; alert.runWithoutAnimation()
+            ConfirmationPanel(title: "A file is being saved.",
+                              text: "Wait for saving to finish before quitting.", buttons: ["OK"]).run()
             return false
         }
         guard let dirty = openEditors.values.first(where: { $0.dirty }) else { return true }
         dirty.window?.makeKeyAndOrderFront(nil)
-        let alert = NSAlert(); alert.messageText = "Remote files have unsaved changes."
-        alert.informativeText = "Review the editor windows before quitting, or discard all unsaved changes."
-        alert.addButton(withTitle: "Review Changes"); alert.addButton(withTitle: "Discard Changes and Quit"); alert.addButton(withTitle: "Cancel")
-        return alert.runWithoutAnimation() == .alertSecondButtonReturn
+        return ConfirmationPanel(title: "Remote files have unsaved changes.",
+                                 text: "Review the editor windows before quitting, or discard all unsaved changes.",
+                                 buttons: ["Review Changes", "Discard Changes and Quit", "Cancel"],
+                                 cancelIndex: 2).run() == .alertSecondButtonReturn
     }
     override func showWindow(_ sender: Any?) { Self.openEditors[editorID] = self; super.showWindow(sender) }
     func activate() {
@@ -308,12 +311,10 @@ struct RemoteTextConflict: LocalizedError {
     }
     @objc private func reloadClicked() {
         guard !saving, !disconnected, let reloadDocument else { return }
-        let alert = NSAlert()
-        alert.messageText = local ? "Discard your draft and reload from disk?" : "Discard your draft and reload from server?"
-        alert.informativeText = "Your unsaved changes will be lost. Save a local draft first if you want to keep them."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Discard and Reload")
-        guard alert.runWithoutAnimation() == .alertSecondButtonReturn else { return }
+        let panel = ConfirmationPanel(title: local ? "Discard your draft and reload from disk?" : "Discard your draft and reload from server?",
+                                      text: "Your unsaved changes will be lost. Save a local draft first if you want to keep them.",
+                                      buttons: ["Cancel", "Discard and Reload"], cancelIndex: 0)
+        guard panel.run() == .alertSecondButtonReturn else { return }
         saving = true; message.stringValue = "Reloading…"; update()
         Task { [self] in
             do {
@@ -329,7 +330,7 @@ struct RemoteTextConflict: LocalizedError {
     }
     @objc private func compareClicked() {
         guard let latest = conflictingSnapshot else { return }
-        let server = RemoteTextEditor(path: path, endpoint: endpoint, snapshot: latest, readOnly: true,
+        let server = RemoteTextEditor(path: path, endpoint: endpoint, endpointLabel: endpointLabel, snapshot: latest, readOnly: true,
                                       tabGroupID: UUID(), local: local) { _, _ in
             throw MutyError("The comparison is read-only.")
         }
@@ -371,12 +372,11 @@ struct RemoteTextConflict: LocalizedError {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard !saving else { return false }
         guard dirty else { return true }
-        let alert = NSAlert(); alert.messageText = "Save changes before closing?"
-        alert.informativeText = "Unsaved changes will be lost."
         let offersSave = !disconnected
-        if offersSave { alert.addButton(withTitle: "Save") }
-        alert.addButton(withTitle: "Discard"); alert.addButton(withTitle: "Cancel")
-        let result = alert.runWithoutAnimation()
+        let buttons = (offersSave ? ["Save"] : []) + ["Discard", "Cancel"]
+        let result = ConfirmationPanel(title: offersSave ? "Save changes before closing?" : "Discard unsaved changes?",
+                                       text: "Unsaved changes will be lost.", buttons: buttons,
+                                       defaultIndex: offersSave ? 0 : 1, cancelIndex: buttons.count - 1).run()
         if !offersSave { return result == .alertFirstButtonReturn }
         if result == .alertFirstButtonReturn { save(closeAfter: true); return false }
         return result == .alertSecondButtonReturn

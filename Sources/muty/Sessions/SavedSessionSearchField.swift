@@ -175,7 +175,7 @@ struct SavedSessionSearchField: NSViewRepresentable {
                                         VStack(alignment: .leading, spacing: 2) {
                                         Text(profile.folder.map { $0 + "/" + profile.name } ?? profile.name)
                                             .lineLimit(1)
-                                        Text(profile.connectionType == .localShell ? "Local shell" : profile.endpoint)
+                                        Text(profile.displayEndpoint())
                                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                         }

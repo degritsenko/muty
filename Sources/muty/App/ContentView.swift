@@ -19,11 +19,7 @@ struct ContentView: View {
     @FocusState private var managerListFocused: Bool
     @ViewState private var favoritesExpanded = true
     @ViewState private var sessionsExpanded = true
-    @ViewState private var folderName = ""
-    @ViewState private var renameFolder: String?
-    @ViewState private var renameValue = ""
-    @ViewState private var showFolderPrompt = false
-    @ViewState private var showRenamePrompt = false
+    @ViewState private var managerPromptVisible = false
     @GestureState private var managerDrag: CGFloat = 0
     @AppStorage("sessionManagerWidth") private var managerWidth = 280.0
     @AppStorage("sessionManagerFontSize") private var managerFontSize = 12
@@ -66,8 +62,8 @@ struct ContentView: View {
                         .frame(width: boundedManagerWidth(managerWidth + managerDrag))
                         .frame(maxHeight: .infinity)
                         .background(Color(nsColor: .windowBackgroundColor))
-                        .background(OutsideClickObserver(active: sessionManagerVisible && !sessionManagerPinned && !showFolderPrompt) { eventNumber in
-                            guard !model.deletingSessionItems else { return }
+                        .background(OutsideClickObserver(active: sessionManagerVisible && !sessionManagerPinned && !managerPromptVisible) { eventNumber in
+                            guard !managerPromptVisible, !model.deletingSessionItems else { return }
                             outsideDismissEvent = eventNumber
                             dismissedByOutsideClick = true
                             sessionManagerVisible = false
@@ -159,42 +155,48 @@ struct ContentView: View {
         .sheetWithoutAnimation(item: $model.bulkEditing) { BulkSessionEditor(model: model, request: $0) }
         .sheetWithoutAnimation(item: $model.editing) { ProfileEditor(model: model, draft: $0) }
         .modifier(TemporaryTabEditorSheet(model: model))
-        .onChange(of: model.newFolderPrompt) { _, value in showFolderPrompt = value }
-        .alert("New Folder", isPresented: $showFolderPrompt) {
-            TextField("Folder name", text: $folderName)
-            Button("Cancel", role: .cancel) { folderName = ""; model.newFolderPrompt = false }
-            Button("Create") {
-                let path = model.selectedFolder.map { $0 + "/" + folderName } ?? folderName
-                let before = Set(model.folders)
-                model.createFolder(path)
-                if let created = model.selectedFolder, !before.contains(created), model.folders.contains(created) {
-                    let parts = created.split(separator: "/")
-                    for count in 1..<parts.count { expandedFolders.insert(parts.prefix(count).joined(separator: "/")) }
-                    sessionsExpanded = true
-                    search = ""
-                    sessionManagerVisible = true
-                    DispatchQueue.main.async {
-                        selectedRows = [SessionRowID.folder(created)]
-                        managerListFocused = true
-                    }
-                }
-                folderName = ""; model.newFolderPrompt = false
+        .onChange(of: model.errorMessage, initial: true) { _, message in
+            guard let message else { return }
+            ModalPresentation.schedule(requireSameParent: false) {
+                guard model.errorMessage == message else { return }
+                ConfirmationPanel(title: "Error", text: message, buttons: ["OK"]).run()
+                if model.errorMessage == message { model.errorMessage = nil }
             }
         }
-        .alert("Rename Folder", isPresented: $showRenamePrompt) {
-            TextField("Folder name", text: $renameValue)
-            Button("Cancel", role: .cancel) {}
-            Button("Rename") {
-                if let renameFolder { model.renameFolder(renameFolder, to: renameValue) }
-            }
-        }
-        .alert("muty", isPresented: Binding(get: { model.errorMessage != nil },
-                                            set: { if !$0 { model.errorMessage = nil } })) {
-            Button("OK") { model.errorMessage = nil }
-        } message: { Text(model.errorMessage ?? "") }
-        .withoutPresentationAnimation(when: [showFolderPrompt, showRenamePrompt, model.errorMessage != nil])
         .onAppear { fontSize = min(30, max(9, fontSize.isFinite ? fontSize : 13)) }
     }
+    private func promptForNewFolder(in parent: String?) {
+        ModalPresentation.schedule {
+            managerPromptVisible = true
+            defer { managerPromptVisible = false }
+            guard let name = ConfirmationPanel.prompt(title: "New Folder", placeholder: "Folder name", action: "Create") else { return }
+            let path = parent.map { $0 + "/" + name } ?? name
+            let before = Set(model.folders)
+            model.createFolder(path)
+            if let created = model.selectedFolder, !before.contains(created), model.folders.contains(created) {
+                let parts = created.split(separator: "/")
+                for count in 1..<parts.count { expandedFolders.insert(parts.prefix(count).joined(separator: "/")) }
+                sessionsExpanded = true
+                search = ""
+                sessionManagerVisible = true
+                DispatchQueue.main.async {
+                    selectedRows = [SessionRowID.folder(created)]
+                    managerListFocused = true
+                }
+            }
+        }
+    }
+
+    private func promptForFolderRename(_ path: String) {
+        ModalPresentation.schedule {
+            managerPromptVisible = true
+            defer { managerPromptVisible = false }
+            if let name = ConfirmationPanel.prompt(title: "Rename Folder", placeholder: "Folder name", value: path, action: "Rename") {
+                model.renameFolder(path, to: name)
+            }
+        }
+    }
+
     private func deleteFromManager(_ rows: Set<SessionRowID>) {
         model.deleteSelectedItems(rows)
         sessionManagerVisible = true
@@ -222,7 +224,7 @@ struct ContentView: View {
 
     private var managerResizeHandle: some View {
         Rectangle().fill(.clear)
-            .frame(width: 8)
+            .frame(width: TreeDragRow.resizeHandleWidth)
             .overlay(alignment: .trailing) { Divider() }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
@@ -252,7 +254,7 @@ struct ContentView: View {
             }.disabled(model.readOnly).help("New Session")
             Button("New Folder", systemImage: "folder.badge.plus") {
                 model.selectedFolder = pasteDestination(selectedRows)
-                model.newFolderPrompt = true
+                promptForNewFolder(in: model.selectedFolder)
             }.disabled(model.readOnly).help("New Folder")
             Button(profile == nil ? "Bulk Edit Selected Sessions…" : "Edit Session…", systemImage: "pencil") {
                 if let profile { model.editing = ProfileDraft(profile) }
@@ -374,9 +376,9 @@ struct ContentView: View {
                 .focused($managerListFocused)
                 .listStyle(.sidebar)
                 .scrollContentBackground(.hidden)
+                .persistentListScroller()
+                .padding(.trailing, TreeDragRow.resizeHandleWidth)
                 .background(Color(nsColor: .windowBackgroundColor))
-                // Let SwiftUI own the outline's scroll geometry during selection updates.
-                .scrollIndicators(.visible)
                 .overlay {
                     if !search.isEmpty, matches.isEmpty {
                         VStack(spacing: 8) {
@@ -414,7 +416,7 @@ struct ContentView: View {
                             model.editing = ProfileDraft(new: profile)
                         }.disabled(model.readOnly)
                         Button(row.folderPath == nil ? "New Folder…" : "New Subfolder…") {
-                            model.selectedFolder = row.folderPath; model.newFolderPrompt = true
+                            model.selectedFolder = row.folderPath; promptForNewFolder(in: row.folderPath)
                         }.disabled(model.readOnly)
                         if let path = row.folderPath {
                             Menu("Folder Color") {
@@ -433,7 +435,7 @@ struct ContentView: View {
                                 }
                             }
                             Button("Rename Folder…") {
-                                renameFolder = path; renameValue = path; showRenamePrompt = true
+                                promptForFolderRename(path)
                             }.disabled(model.readOnly)
                         }
                         Button("Bulk Edit Sessions…") { model.editFolderSessions(row.folderPath) }.disabled(model.readOnly)
@@ -614,8 +616,6 @@ struct SessionTab: View {
     let close: () -> Void
     let dragHandle: TabDragHandle
     @ViewState private var tunnelsVisible = false
-    @ViewState private var renaming = false
-    @ViewState private var nameDraft = ""
     @ViewState private var closeHovered = false
 
     @ViewBuilder private var connectionIndicator: some View {
@@ -647,7 +647,7 @@ struct SessionTab: View {
                         Text(title).fixedSize(horizontal: true, vertical: false)
                         Text(title)
                             .truncationMode(.middle)
-                            .modifier(SessionTabHelp(connection: connection, title: title + "\n" + connection.profile.endpoint))
+                            .modifier(SessionTabHelp(connection: connection, title: title + "\n" + connection.profile.displayEndpoint()))
                     }
                     .lineLimit(1)
                 }.padding(.vertical, 1)
@@ -695,8 +695,14 @@ struct SessionTab: View {
                 }
             }
             Button("Rename Tab…") {
-                nameDraft = connection.tabName ?? connection.profile.name
-                renaming = true
+                ModalPresentation.schedule {
+                    guard let draft = ConfirmationPanel.prompt(title: "Rename Tab",
+                                                                text: "Changes only this tab. Leave empty to use the session name.",
+                                                                placeholder: "Tab name", value: connection.tabName ?? connection.profile.name,
+                                                                action: "Save") else { return }
+                    let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    model.renameTab(connection, to: name.isEmpty ? nil : name)
+                }
             }
             if let source = model.splitGroups.firstIndex(where: { $0.tabs.contains(connection.id) }),
                model.splitGroups.count == 2 {
@@ -726,17 +732,6 @@ struct SessionTab: View {
         .sheetWithoutAnimation(isPresented: $tunnelsVisible) {
             if let tunnels = connection.activeTunnels { ActiveTunnelsView(manager: tunnels, model: model, connection: connection) }
         }
-        .alert("Rename Tab", isPresented: $renaming) {
-            TextField("Tab name", text: $nameDraft)
-            Button("Cancel", role: .cancel) {}
-            Button("Save") {
-                let name = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                model.renameTab(connection, to: name.isEmpty ? nil : name)
-            }
-        } message: {
-            Text("Changes only this tab. Leave empty to use the session name.")
-        }
-        .withoutPresentationAnimation(when: renaming)
     }
 
     private func moveDestinationTitle(source: Int) -> String {
@@ -1028,7 +1023,7 @@ private struct SessionRow: View {
         HStack(spacing: 6) {
             SessionProfileLabel(profile: profile).font(textFont)
                 .opacity(model.sessionClipboard?.isCut(folder: profile.folder, profileID: profile.id) == true ? 0.45 : 1)
-                .background(SessionHostnameTooltip(text: profile.endpoint))
+                .background(SessionHostnameTooltip(text: profile.displayEndpoint()))
             Spacer(minLength: 4)
             Button { model.toggleFavorite(profile) } label: {
                 Image(systemName: profile.favorite ? "star.fill" : "star")
@@ -1226,7 +1221,7 @@ private struct SFTPConnectionPlaceholder: View {
             } else {
                 WorkspaceHeading(symbol: "network.slash", title: "Connection closed")
             }
-            Text("\(connection.profile.user)@\(PortForward.address(connection.profile.host)):\(String(connection.profile.port))")
+            Text(connection.profile.displayEndpoint())
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
             if !connection.running {

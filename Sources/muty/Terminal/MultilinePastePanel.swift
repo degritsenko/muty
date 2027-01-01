@@ -101,7 +101,7 @@ struct MultilinePasteOptions {
         let control = PasteSafety.firstControl(preview.string)
         dontShow.isHidden = control != nil
         title = control == nil ? "Confirm Multi-line Paste" : "Confirm Paste"
-        heading?.textColor = control == nil ? .labelColor : .systemOrange
+        heading?.textColor = control == nil ? .labelColor : .secondaryLabelColor
         heading?.stringValue = control.map {
             "Control character detected (\($0)). Pasting may trigger terminal actions."
         } ?? "Clipboard contents:"

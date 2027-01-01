@@ -186,7 +186,6 @@ final class AppModel {
         try saveCatalog(updated, folders: emptyFolders)
         profiles = updated
     }
-    var newFolderPrompt = false
     var bulkEditing: BulkEditRequest?
     var editing: ProfileDraft?
     var editingTab: UUID?
@@ -195,14 +194,7 @@ final class AppModel {
     func confirmSessionSettings(_ title: String, text: String) -> Bool {
         confirmSessionSettingsChange?(title, text) ?? confirm(title, text: text)
     }
-    private(set) var operationNotice: OperationNotice? { didSet { scheduleStatusDismissal() } }
-    var operationStatus: String? {
-        get { operationNotice?.message }
-        set { operationNotice = newValue.map { OperationNotice(message: $0, kind: .success) } }
-    }
-    func showOperationStatus(_ message: String, kind: OperationNotice.Kind) {
-        operationNotice = OperationNotice(message: message, kind: kind)
-    }
+    var operationNotice: OperationNotice? { didSet { scheduleStatusDismissal() } }
     @ObservationIgnored private var statusDismissal: Task<Void, Never>?
     var errorMessage: String?
     @ObservationIgnored private var shutdownErrors: [String]?
@@ -260,33 +252,12 @@ final class AppModel {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    func folderIcon(_ path: String?) -> String? {
-        guard let path else { return nil }
-        return folderIcons[path]
-    }
-
-    func setFolderIcon(_ icon: String?, for path: String) {
-        guard !readOnly, folders.contains(path) else { return }
-        var updated = folderIcons
-        if let icon { updated[path] = icon } else { updated.removeValue(forKey: path) }
-        do {
-            try saveCatalog(profiles, folders: folders, folderIcons: updated)
-            folderIcons = updated
-        } catch { errorMessage = error.localizedDescription }
-    }
     var selectedConnection: SSHConnection? { tabs.first { $0.id == selectedTab } }
     func tabTitle(_ connection: SSHConnection) -> String {
         let base = connection.tabName ?? connection.profile.name
         let siblings = tabs.filter { ($0.tabName ?? $0.profile.name) == base }
         guard let index = siblings.firstIndex(where: { $0.id == connection.id }), index > 0 else { return base }
         return "\(base) (\(index))"
-    }
-
-    func currentFolder(for connection: SSHConnection) -> String? {
-        if !connection.temporary, let profile = profiles.first(where: { $0.id == connection.profile.id }) {
-            return profile.folder
-        }
-        return connection.profile.folder
     }
 
     private func scheduleStatusDismissal() {
@@ -296,7 +267,7 @@ final class AppModel {
             do { try await Task.sleep(for: .seconds(5)) }
             catch { return }
             guard !Task.isCancelled else { return }
-            self?.operationStatus = nil
+            self?.operationNotice = nil
         }
     }
 
@@ -517,13 +488,23 @@ final class AppModel {
         }
     }
 
+    func saveForwards(_ rules: [PortForward], for original: SessionProfile) throws {
+        guard !readOnly else { throw MutyError("Profiles are read-only.") }
+        // Stopping a listener can yield while the saved session is being edited.
+        guard let index = profiles.firstIndex(of: original) else { throw MutyError("Session settings changed.") }
+        var updated = profiles
+        updated[index].forwards = rules
+        try saveCatalog(updated, folders: emptyFolders)
+        profiles = updated
+    }
+
     @discardableResult
     func saveButtonBarSelection(_ value: String?, for connection: SSHConnection) -> Bool {
         if connection.temporary {
             connection.profile.buttonBarSet = value
         }
         if connection.temporary, connection.profile.connectionType == .localShell {
-            UserDefaults.standard.set(value ?? "", forKey: Self.localShellButtonBarKey)
+            UserDefaults.standard.set(value, forKey: Self.localShellButtonBarKey)
             return true
         }
         guard !connection.temporary, let index = profiles.firstIndex(where: { $0.id == connection.profile.id }) else { return true }
@@ -624,7 +605,7 @@ final class AppModel {
         fileprivate let vaultChange: VaultChange?
         fileprivate let buttonBarChange: ButtonBarChange?
         fileprivate let messages: [String]
-        fileprivate let result: String
+        let result: String
         fileprivate let passwordSummary: String
 
         fileprivate struct VaultChange {
@@ -635,7 +616,7 @@ final class AppModel {
         fileprivate struct ButtonBarChange {
             let before: SendStringButtonStore.Checkpoint
             let after: ButtonBarDocument
-            let localSet: UUID?
+            let localSet: ButtonBarSelection
         }
     }
 
@@ -852,7 +833,7 @@ final class AppModel {
             }
         }
         if incomingButtonBar != nil {
-            summaryLines.append("Button Bar: current sets, commands and folder assignments will be replaced.")
+            summaryLines.append("Button Bar: current sets, default selection, commands and folder assignments will be replaced.")
         }
         let finalButtonBar = incomingButtonBar ?? SendStringButtonStore.shared.document
         let availableButtonBars = Set(finalButtonBar.sets.map(\.id))
@@ -862,7 +843,7 @@ final class AppModel {
             return !availableButtonBars.contains(id)
         }.count
         if missingButtonBarCount > 0 {
-            summaryLines.append("Button Bar: \(missingButtonBarCount) sessions reference unavailable sets and will use their folder or default set.")
+            summaryLines.append("Button Bar: \(missingButtonBarCount) sessions reference unavailable sets and will use the default set.")
         }
         var messages = [String]()
         var totals = [String]()
@@ -889,7 +870,7 @@ final class AppModel {
         if !records.isEmpty { messages.append("Added \(records.count) SSH keys.") }
         let buttonBarChange = incomingButtonBar.map {
             ConfigurationRestorePlan.ButtonBarChange(before: SendStringButtonStore.shared.checkpoint(), after: $0,
-                                                    localSet: backup.restoredSettings?.localButtonSet)
+                                                    localSet: backup.restoredSettings?.localSelection ?? .automatic)
         }
         if buttonBarChange != nil { messages.append("Replaced Button Bar.") }
         let vaultChange: ConfigurationRestorePlan.VaultChange?
@@ -952,8 +933,9 @@ final class AppModel {
         folderIcons = plan.catalog.folderIcons
         manualOrder = plan.catalog.manualOrder
         if let bars = plan.buttonBarChange {
-            let set = bars.localSet.flatMap { id in bars.after.sets.contains { $0.id == id } ? id : nil }
-            UserDefaults.standard.set(set?.uuidString, forKey: Self.localShellButtonBarKey)
+            var choice = bars.localSet
+            if case .named(let id) = choice, !bars.after.sets.contains(where: { $0.id == id }) { choice = .automatic }
+            UserDefaults.standard.set(choice.storedValue, forKey: Self.localShellButtonBarKey)
         }
         plan.settings?.apply(to: self)
         if let highlights = plan.highlights {
@@ -966,7 +948,7 @@ final class AppModel {
         if let progress {
             plan.messages.forEach(progress)
             progress(plan.result)
-        } else { operationStatus = plan.result }
+        }
         return plan.passwordSummary
     }
 
@@ -1285,9 +1267,7 @@ final class AppModel {
             return
         }
         let buttons = SendStringButtonStore.shared
-        let updated = try buttons.movingFolders(mapping)
-        let checkpoint = buttons.checkpoint()
-        try buttons.replace(updated)
+        let checkpoint = try buttons.moveFolders(mapping)
         let movedOrder = FolderPaths.moveAssignments(manualOrder, using: mapping).mapValues { keys in
             keys.map { key in
                 guard key.hasPrefix("muty-folder:"),
@@ -1296,7 +1276,10 @@ final class AppModel {
             }
         }
         do { try saveCatalog(profiles, folders: folders, folderColors: updatedColors, folderIcons: updatedIcons, order: movedOrder) }
-        catch { buttons.rollback(checkpoint); throw error }
+        catch {
+            if let checkpoint { buttons.rollback(checkpoint) }
+            throw error
+        }
         folderColors = updatedColors
         folderIcons = updatedIcons
     }
@@ -1414,7 +1397,7 @@ final class AppModel {
             }
         } else if let current = profiles.first(where: { $0.id == connection.profile.id }) {
             if !current.sameDestination(as: connection.profile) {
-                guard confirm("Destination Changed", text: "Duplicate will connect to \(current.endpoint).") else { return }
+                guard confirm("Destination Changed", text: "Duplicate will connect to \(current.displayEndpoint()).") else { return }
             }
             connect(current, manual: connection.manual)
         } else { errorMessage = "The session profile was deleted." }
@@ -1587,10 +1570,6 @@ final class AppModel {
             guard let self else { throw MutyError("Key library is unavailable.") }
             try self.keyLibrary.savePassphrase(secret, for: id)
         }
-        connection.onLogNotice = { [weak self] message, url in
-            guard let self, shutdownErrors == nil, operationNotice?.kind != .progress else { return }
-            operationNotice = OperationNotice(message: message, kind: .success, logURL: url)
-        }
         connection.onLogError = { [weak self] message in self?.reportCleanupError(message) }
         connection.terminal.tracksUnreadOutput = { [weak self, weak connection] in
             guard let self, let connection else { return false }
@@ -1611,21 +1590,17 @@ final class AppModel {
             guard let self, let node = self.profiles.first(where: { $0.id == id }) else { throw MutyError("Jump host was deleted. Select another session.") }
             return try self.effectiveProfile(node)
         }
-        connection.onSaveJumpPassword = { [weak self] original, secret in
-            try self?.saveAuthenticatedPassword(for: original, secret: secret, connectionID: connectionID)
-        }
-        guard !connection.temporary else { return }
-        let original = connection.profile
-        connection.onSavePassword = { [weak self] secret in
+        connection.onSavePassword = { [weak self] original, secret in
             try self?.saveAuthenticatedPassword(for: original, secret: secret, connectionID: connectionID)
         }
     }
 
-    func openLocalShell(in directory: String? = nil) {
+    func openLocalShell(in directory: String? = nil, manual: Bool = false) {
         var profile = SessionProfile()
         profile.connectionType = .localShell
-        profile.name = "Local Shell"
-        connect(profile, temporary: true, shellDirectory: directory)
+        profile.name = profile.connectionType.title
+        profile.buttonBarSet = UserDefaults.standard.string(forKey: Self.localShellButtonBarKey)
+        connect(profile, manual: manual, temporary: true, shellDirectory: directory)
     }
 
     func connect(_ value: SessionProfile, manual: Bool = false, temporary: Bool = false,
@@ -1635,10 +1610,6 @@ final class AppModel {
         catch { errorMessage = error.localizedDescription; return }
         let connection = SSHConnection(profile: profile, manual: manual, temporary: temporary, credentials: passwordStore,
                                        ignoreSavedPassword: promptForPassword, shellDirectory: shellDirectory)
-        if temporary, profile.connectionType == .localShell, profile.buttonBarSet == nil,
-           let selection = UserDefaults.standard.string(forKey: Self.localShellButtonBarKey) {
-            connection.buttonBarSelection = UUID(uuidString: selection).map(ButtonBarSelection.named) ?? .defaultSet
-        }
         configurePasswordSaving(connection)
         tabs.append(connection); selectTab(connection.id)
     }
@@ -1661,7 +1632,7 @@ final class AppModel {
             let message = connection.hasActiveFilesOperation ? "The active file operation will be cancelled." : ""
             guard confirm("Close Files Tab?", text: message, action: "Close Tab") else { return }
         } else {
-            guard !connection.running || confirm("Close Connection?", text: connection.profile.endpoint) else { return }
+            guard !connection.running || confirm("Close Connection?", text: connection.profile.displayEndpoint()) else { return }
         }
         cancelPendingReconnect(connection.id)
         connection.disconnect()
@@ -1710,8 +1681,8 @@ final class AppModel {
         let destinationChanged = !latest.sameDestination(as: connection.profile) || jumpChanged
         if mode == .automatic && (destinationChanged || connection.running) { return }
         if destinationChanged {
-            let route = jump.map { " via " + $0.endpoint } ?? ""
-            guard confirm("Destination Changed", text: "New destination: \(latest.endpoint)\(route). Pending transfers from the previous connection will not resume.") else { return }
+            let route = jump.map { " via " + $0.displayEndpoint() } ?? ""
+            guard confirm("Destination Changed", text: "New destination: \(latest.displayEndpoint())\(route). Pending transfers from the previous connection will not resume.") else { return }
         } else if connection.running {
             guard confirm("Reconnect?", text: "The current connection will be closed.") else { return }
         }
@@ -1848,7 +1819,7 @@ final class AppModel {
                 profiles = updated; return true
             } catch { errorMessage = error.localizedDescription; return false }
         }
-        guard confirm("Forget Saved Password?", text: profile.name + "\n" + profile.endpoint + "\n\nThe next connection will ask for a password.", action: "Forget Password") else { return false }
+        guard confirm("Forget Saved Password?", text: profile.name + "\n" + profile.displayEndpoint() + "\n\nThe next connection will ask for a password.", action: "Forget Password") else { return false }
         do {
             try preparePasswordStorage()
             let secret = try passwordStore.read(id: profile.id)
@@ -1860,7 +1831,7 @@ final class AppModel {
                     if let secret { try passwordStore.write(id: profile.id, password: secret, name: profile.name, endpoint: profile.endpoint) }
                 } catch {
                     revokeAuthentication(for: [profile.id])
-                    throw MutyError("Password deletion and rollback failed. Re-enter the password for " + profile.endpoint)
+                    throw MutyError("Password deletion and rollback failed. Re-enter the password for " + profile.displayEndpoint())
                 }
                 throw error
             }
@@ -1926,7 +1897,7 @@ final class AppModel {
                 for (profile, secret) in changed.reversed() {
                     guard let secret else { continue }
                     do { try passwordStore.write(id: profile.id, password: secret, name: profile.name, endpoint: profile.endpoint) }
-                    catch { failed.append(profile.endpoint) }
+                    catch { failed.append(profile.displayEndpoint()) }
                 }
                 if !failed.isEmpty {
                     revokeAuthentication(for: ids)
@@ -1940,7 +1911,6 @@ final class AppModel {
             folderIcons = keptIcons
             if selectedProfile.map(ids.contains) == true { selectedProfile = nil }
             if inSelectedFolder(selectedFolder) { selectedFolder = nil }
-            operationStatus = "Deleted \(affected.count) sessions and \(removedFolders.count) folders."
         } catch { errorMessage = error.localizedDescription }
     }
 
@@ -2002,8 +1972,6 @@ final class AppModel {
     }
 
     func confirm(_ title: String, text: String, action: String = "Continue", cancel: String = "Cancel") -> Bool {
-        let alert = NSAlert(); alert.messageText = title; alert.informativeText = text
-        alert.addButton(withTitle: action); alert.addButton(withTitle: cancel)
-        return alert.runWithoutAnimation() == .alertFirstButtonReturn
+        ConfirmationPanel(title: title, text: text, action: action, cancel: cancel).run() == .alertFirstButtonReturn
     }
 }

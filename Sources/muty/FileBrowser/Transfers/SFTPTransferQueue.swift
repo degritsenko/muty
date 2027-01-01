@@ -95,9 +95,11 @@ final class SFTPTransferQueue {
   }
 
   private(set) var items: [SFTPTransfer] = []
+  var firstProblem: SFTPTransfer? {
+    items.first { $0.state == .failed } ?? items.first { $0.state == .interrupted }
+  }
   private(set) var awaitingStart = false
-  private(set) var completionNotice: OperationNotice?
-  @ObservationIgnored private var completionDismissal: Task<Void, Never>?
+  var completionNotice: OperationNotice?
 
   private func removeItems(where matches: (SFTPTransfer) -> Bool) {
     for item in items where matches(item) { transferredBytes.removeValue(forKey: item.id) }
@@ -175,6 +177,7 @@ final class SFTPTransferQueue {
 
   func detach(owner: UUID, discardCancelled: Bool = true) {
     guard self.owner == owner else { return }
+    completionNotice = nil
     executor?.cancel()
     operation = nil
     isolatedTransfer = nil
@@ -266,15 +269,7 @@ final class SFTPTransferQueue {
 
   func showCompletion(owner: UUID, message: String, kind: OperationNotice.Kind) {
     guard self.owner == owner, operation == nil else { return }
-    completionDismissal?.cancel()
     completionNotice = OperationNotice(message: message, kind: kind)
-    completionDismissal = Task { [weak self] in
-      do { try await Task.sleep(for: .seconds(4)) }
-      catch { return }
-      guard !Task.isCancelled else { return }
-      self?.completionNotice = nil
-      self?.completionDismissal = nil
-    }
   }
 
   // A run retains its adapter, but only its current owner may publish results.
@@ -286,8 +281,6 @@ final class SFTPTransferQueue {
     status: (String) -> Void = { _ in }
   ) async throws {
     guard self.owner == owner, operation == nil, let executor else { return }
-    completionDismissal?.cancel()
-    completionDismissal = nil
     if completionNotice != nil { completionNotice = nil }
     let token = UUID()
     operation = token

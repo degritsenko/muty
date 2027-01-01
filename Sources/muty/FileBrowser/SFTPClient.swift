@@ -661,7 +661,7 @@ final class SFTPClient: @unchecked Sendable {
             return try response.attributes()
         } catch let error as SFTPStatus where error.code == 2 { return nil }
     }
-    // Run on a dedicated protocol queue. Keep listing metadata and link identity intact.
+    // Keep listing metadata and link identity intact.
     func resolvingLinks(in files: [BrowserFile]) throws -> [BrowserFile] {
         var result = files
         let links = files.indices.filter { files[$0].isSymlink }
@@ -689,15 +689,16 @@ final class SFTPClient: @unchecked Sendable {
         guard listing.skipped == 0 else {
             throw MutyError("This directory contains filenames that are not valid UTF-8.")
         }
-        return listing.files
+        return localFilesystem ? listing.files : BrowserFile.sorted(listing.files)
     }
 
     typealias BrowserListing = (files: [BrowserFile], skipped: Int, available: UInt64?)
 
     func directoryListing(_ path: String) throws -> BrowserListing {
         let listing = try listForBrowser(path, resolveLocalLinks: localFilesystem)
+        let files = localFilesystem ? listing.files : try resolvingLinks(in: listing.files)
         let available = localFilesystem ? Self.localAvailableBytes(path) : try remoteAvailableBytes(path)
-        return (listing.files, listing.skipped, available)
+        return (files, listing.skipped, available)
     }
 
     static func localAvailableBytes(_ path: String) -> UInt64? {
@@ -780,7 +781,7 @@ final class SFTPClient: @unchecked Sendable {
                 }
             } catch let error as SFTPStatus where error.code == 1 { break }
         }
-        return (BrowserFile.sorted(files), skipped)
+        return (files, skipped)
     }
     func mkdir(_ path: String) throws { if localFilesystem { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]); return }; try checkCancellation(); try status(14) { $0.string(path); $0.u32(4); $0.u32(0o700) } }
     func createFile(_ path: String) throws {

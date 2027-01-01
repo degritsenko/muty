@@ -17,18 +17,12 @@ struct SFTPFileProperties: View {
     let target: String?
     @Environment(\.dismiss) private var dismiss
     @ViewState private var permissions = "0644"
-    @ViewState private var ownerRead = false
-    @ViewState private var ownerWrite = false
-    @ViewState private var ownerExecute = false
-    @ViewState private var groupRead = false
-    @ViewState private var groupWrite = false
-    @ViewState private var groupExecute = false
-    @ViewState private var otherRead = false
-    @ViewState private var otherWrite = false
-    @ViewState private var otherExecute = false
-    @ViewState private var setUID = false
-    @ViewState private var setGID = false
-    @ViewState private var sticky = false
+    @ViewState private var applying = false
+    @ViewState private var applyError: String?
+    private var mode: UInt32? {
+        guard (1...4).contains(permissions.count), permissions.allSatisfy({ ("0"..."7").contains($0) }) else { return nil }
+        return UInt32(permissions, radix: 8)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
@@ -62,26 +56,28 @@ struct SFTPFileProperties: View {
                                             .frame(maxWidth: .infinity)
                                     }
                                 }
-                                permissionRow("Owner", read: $ownerRead, write: $ownerWrite, execute: $ownerExecute)
-                                permissionRow("Group", read: $groupRead, write: $groupWrite, execute: $groupExecute)
-                                permissionRow("Other", read: $otherRead, write: $otherWrite, execute: $otherExecute)
+                                permissionRow("Owner", mask: 0o400)
+                                permissionRow("Group", mask: 0o040)
+                                permissionRow("Other", mask: 0o004)
                             }
                             Divider()
                             HStack(spacing: 12) {
                                 propertyLabel("Octal mode")
-                                TextField("Octal mode", text: $permissions)
+                                TextField("Octal mode", text: $permissions).dialogTabStop()
                                     .labelsHidden().fontDesign(.monospaced).frame(width: 68)
-                                    .onChange(of: permissions) { _, value in updatePermissionToggles(value) }
+                                    .onChange(of: permissions) { applyError = nil }
                             }
-                            if attributes.permissions == nil {
+                            if mode == nil && !permissions.isEmpty {
+                                IssueLabel("Use up to four octal digits, for example 0644.", isFailure: false).font(.caption)
+                            } else if attributes.permissions == nil {
                                 Text("Permissions unavailable; enter an octal mode to edit.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             HStack(spacing: 12) {
                                 propertyLabel("Special bits")
-                                Toggle("Set UID", isOn: $setUID).onChange(of: setUID) { _, _ in updateOctal() }
-                                Toggle("Set GID", isOn: $setGID).onChange(of: setGID) { _, _ in updateOctal() }
-                                Toggle("Sticky", isOn: $sticky).onChange(of: sticky) { _, _ in updateOctal() }
+                                permissionToggle("Set UID", 0o4000)
+                                permissionToggle("Set GID", 0o2000)
+                                permissionToggle("Sticky", 0o1000)
                             }
                         }
                     }
@@ -94,24 +90,36 @@ struct SFTPFileProperties: View {
                 Text("Owner and group are read-only on this SFTP connection.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if let applyError {
+                IssueLabel(applyError).font(.caption).textSelection(.enabled)
+            }
             HStack {
                 Spacer()
                 if file.isSymlink {
-                    Button("Close") { dismiss() }.keyboardShortcut(.defaultAction)
+                    Button("Close") { dismiss() }.dialogTabStop().keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Cancel", role: .cancel) { dismiss() }
-                        .keyboardShortcut(.cancelAction)
-                    Button("Apply") {
-                        browser.changePermissions(file, mode: permissions, remote: remote, directory: directory)
-                        dismiss()
-                    }.disabled(browser.busy || browser.disconnected || UInt32(permissions, radix: 8).map { $0 <= 0o7777 } != true)
+                    Button("Cancel", role: .cancel) {
+                        if applying { browser.cancelPermissionChange(remote: remote) } else { dismiss() }
+                    }.dialogTabStop().keyboardShortcut(.cancelAction)
+                        .disabled(applying && !browser.canCancelOperation)
+                    Button(applying ? "Applying…" : "Apply") {
+                        guard let mode else { return }
+                        applying = true
+                        applyError = nil
+                        browser.changePermissions(file, permissions: mode, remote: remote, directory: directory) { result in
+                            applying = false
+                            switch result {
+                            case .success: dismiss()
+                            case .failure(let error):
+                                if !(error is CancellationError) { applyError = error.localizedDescription }
+                            }
+                        }
+                    }.dialogTabStop().disabled(applying || browser.busy || browser.disconnected || mode == nil)
                 }
             }
         }
-        .onAppear {
-            if let mode = attributes.permissions { applyPermissionBits(mode) }
-            else { permissions = "" }
-        }
+        .interactiveDismissDisabled(applying)
+        .onAppear { permissions = attributes.permissions.map { String(format: "%04o", $0 & 0o7777) } ?? "" }
         .padding(SettingsStyle.pageInset).frame(width: 480, height: file.isSymlink ? 354 : (remote && !browser.localOnly ? 556 : 530))
     }
 
@@ -127,36 +135,22 @@ struct SFTPFileProperties: View {
         }
     }
 
-    private func permissionRow(_ title: String, read: Binding<Bool>, write: Binding<Bool>, execute: Binding<Bool>) -> some View {
+    private func permissionRow(_ title: String, mask: UInt32) -> some View {
         GridRow {
             propertyLabel(title)
-            Toggle("\(title) Read", isOn: read).onChange(of: read.wrappedValue) { _, _ in updateOctal() }
-            Toggle("\(title) Write", isOn: write).onChange(of: write.wrappedValue) { _, _ in updateOctal() }
-            Toggle("\(title) Execute", isOn: execute).onChange(of: execute.wrappedValue) { _, _ in updateOctal() }
-        }
-        .labelsHidden()
+            permissionToggle("\(title) Read", mask)
+            permissionToggle("\(title) Write", mask >> 1)
+            permissionToggle("\(title) Execute", mask >> 2)
+        }.labelsHidden()
     }
 
-    private func applyPermissionBits(_ mode: UInt32) {
-        ownerRead = mode & 0o400 != 0; ownerWrite = mode & 0o200 != 0; ownerExecute = mode & 0o100 != 0
-        groupRead = mode & 0o040 != 0; groupWrite = mode & 0o020 != 0; groupExecute = mode & 0o010 != 0
-        otherRead = mode & 0o004 != 0; otherWrite = mode & 0o002 != 0; otherExecute = mode & 0o001 != 0
-        setUID = mode & 0o4000 != 0; setGID = mode & 0o2000 != 0; sticky = mode & 0o1000 != 0
-        permissions = String(format: "%04o", mode & 0o7777)
-    }
-
-    private func updatePermissionToggles(_ value: String) {
-        guard let mode = UInt32(value, radix: 8), mode <= 0o7777 else { return }
-        applyPermissionBits(mode)
-    }
-
-    private func updateOctal() {
-        guard UInt32(permissions, radix: 8).map({ $0 <= 0o7777 }) == true else { return }
-        var mode: UInt32 = 0
-        if ownerRead { mode |= 0o400 }; if ownerWrite { mode |= 0o200 }; if ownerExecute { mode |= 0o100 }
-        if groupRead { mode |= 0o040 }; if groupWrite { mode |= 0o020 }; if groupExecute { mode |= 0o010 }
-        if otherRead { mode |= 0o004 }; if otherWrite { mode |= 0o002 }; if otherExecute { mode |= 0o001 }
-        if setUID { mode |= 0o4000 }; if setGID { mode |= 0o2000 }; if sticky { mode |= 0o1000 }
-        permissions = String(format: "%04o", mode)
+    private func permissionToggle(_ title: String, _ bit: UInt32) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { (mode ?? 0) & bit != 0 },
+            set: { enabled in
+                guard let mode else { return }
+                permissions = String(format: "%04o", enabled ? mode | bit : mode & ~bit)
+            }
+        )).dialogTabStop().disabled(mode == nil)
     }
 }

@@ -4,12 +4,13 @@ struct DirectoryPathField: View {
     let local: Bool
     let completions: (String, String) async throws -> [String]
     let directory: String
+    let retryPath: String?
     let label: String
     let active: Bool
     let highlightPane: Bool
     let request: UUID
     let activate: () -> Void
-    let navigate: (String) -> Void
+    let navigate: (String, Bool) -> Void
     let restoreFocus: () -> Void
 
     @ViewState private var editing = false
@@ -40,9 +41,10 @@ struct DirectoryPathField: View {
 
     private func visit(_ path: String) {
         activate()
+        let typed = editing
         editing = false
         if path.utf8.elementsEqual(directory.utf8) { restoreFocus() }
-        else { navigate(path) }
+        else { navigate(path, typed) }
     }
 
     private func segment(_ item: Segment) -> some View {
@@ -90,7 +92,7 @@ struct DirectoryPathField: View {
     var body: some View {
         Group {
             if editing {
-                PathEditor(path: directory, label: label, local: local, completions: completions,
+                PathEditor(path: directory, initialValue: retryPath ?? directory, label: label, local: local, completions: completions,
                            submit: visit, cancel: { editing = false; restoreFocus() },
                            blur: { editing = false })
             } else {
@@ -128,6 +130,9 @@ struct DirectoryPathField: View {
             }
         }
         .frame(minWidth: 60, maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+        .onChange(of: retryPath) { _, path in
+            if path != nil && active && enabled { editing = true }
+        }
         .onChange(of: request) { _, _ in if active && !editing { edit() } }
         .onChange(of: active) { _, value in if !value { editing = false } }
         .onChange(of: directory) { _, _ in editing = false }
@@ -137,6 +142,7 @@ struct DirectoryPathField: View {
 // Let the AppKit field editor consume Tab before it can move focus to the other pane.
 private struct PathEditor: NSViewRepresentable {
     let path: String
+    let initialValue: String
     let label: String
     let local: Bool
     let completions: (String, String) async throws -> [String]
@@ -161,7 +167,7 @@ private struct PathEditor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Field {
         let field = Field()
-        field.stringValue = path
+        field.stringValue = initialValue
         field.isEditable = true
         field.isSelectable = true
         field.isBezeled = true

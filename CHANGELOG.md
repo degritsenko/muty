@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.0
+
+### Added
+
+- Choose **Set as Default** in **Manage Button Sets**. Sessions set to **Automatic** follow that choice. Backups preserve the default set.
+- Drag to reorder button sets or several buttons at once. **Copy to Set** and **Move to Set** work on the whole selection.
+- Duplicate a rule in **Active Tunnels** and edit it before starting the new tunnel.
+- In **Settings → Credentials**, right-click a session to change or forget its saved password or open its settings.
+
+### Fixed
+
+- **Active Tunnels** checks changes before stopping a running tunnel. If saving fails, muty tries to restart the original tunnel. You can no longer remove the last rule in **Tunnels only** mode.
+- If an SSH server rejects a saved password and still accepts password authentication, you can retry and save the replacement before switching to keyboard-interactive authentication.
+- Dragging to select text in Vim no longer triggers Visual mode. Plain mouse drags now select text locally even when a terminal application captures the mouse.
+- Short `psql` results displayed in `less` keep the preceding terminal output visible.
+- SFTP sorts symbolic links to folders with other folders before displaying the list. Rows no longer jump as link targets are identified.
+- Resizing Session Manager no longer starts a session or folder drag.
+- **Temporary Tab Settings** and **Save as Session** now show the button set inherited by a new Local Shell tab.
+
+### Changed
+
+- **Active Tunnels** and session settings now share a tunnel editor. New rules suggest a listening port. In saved sessions, **Apply** saves and starts the tunnel. **Start** and **Stop** affect only the current connection.
+- In Files and SFTP, opening a file or refreshing a folder keeps both panes in place. If the operation takes more than three seconds, progress appears in the pane’s status line.
+- Temporary messages in Files and SFTP clear after three seconds. Hover over a message to keep it visible.
+- Use ↑ and ↓ to switch sections in **Settings** and → and ← to move between the sidebar and the selected section. Tab, Shift+Tab and Escape work more consistently across dialogs.
+- Scrollbars stay visible in Files, SFTP, Session Manager and settings lists.
+- Redesigned the **Syntax Highlighting** rule manager with a compact table and a movable editor. Choose IPv4 or IPv6 as a match type and preview rules in your terminal colors.
+
 ## 1.3.1
 
 ### Added

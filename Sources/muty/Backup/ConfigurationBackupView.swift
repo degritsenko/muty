@@ -86,11 +86,11 @@ struct ConfigurationImportView: View {
         let keys = backup.restoredKeys
         let newIDs = Set(additions.map(\.id))
         return HStack {
-            Toggle("SSH Keys", isOn: newIDs.isEmpty ? .constant(false) : $restore.restoreKeys)
+            Toggle("SSH Keys", isOn: newIDs.isEmpty ? .constant(false) : $restore.restoreKeys).dialogTabStop()
                 .disabled(newIDs.isEmpty)
             Spacer()
             if keys.count > 1 {
-                Button(counts(new: newIDs.count, existing: keys.count - newIDs.count)) { showingKeys = true }
+                Button(counts(new: newIDs.count, existing: keys.count - newIDs.count)) { showingKeys = true }.dialogTabStop()
                     .buttonStyle(.link)
                     .popover(isPresented: $showingKeys) {
                         List(keys) { key in
@@ -99,7 +99,9 @@ struct ConfigurationImportView: View {
                                 Spacer()
                                 Text(newIDs.contains(key.id) ? "New" : "Already exists").foregroundStyle(.secondary)
                             }
-                        }.frame(width: 320, height: min(240, CGFloat(keys.count) * 32 + 16))
+                        }
+                        .persistentListScroller()
+                        .frame(width: 320, height: min(240, CGFloat(keys.count) * 32 + 16))
                     }
             } else if let key = keys.first {
                 Text(key.name).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(key.name)
@@ -116,13 +118,13 @@ struct ConfigurationImportView: View {
         return VStack(alignment: .leading, spacing: 12) {
             if hasSessions {
                 HStack {
-                    Toggle("Sessions", isOn: $restore.restoreSessions)
+                    Toggle("Sessions", isOn: $restore.restoreSessions).dialogTabStop()
                     Spacer()
                     if restore.restoreSessions && !backup.sessions.isEmpty {
                         let summary = counts(new: plan.profiles.count, existing: plan.existingIDs.count)
                         if !summary.isEmpty { Text(summary).foregroundStyle(.secondary) }
                         if skipped > 0 {
-                            Text((summary.isEmpty ? "" : "· ") + "\(skipped) skipped").foregroundStyle(.orange)
+                            Text((summary.isEmpty ? "" : "· ") + "\(skipped) skipped").foregroundStyle(.secondary)
                                 .help("Check for conflicting sessions, missing SSH keys or unavailable jump hosts.")
                         }
                     }
@@ -131,18 +133,18 @@ struct ConfigurationImportView: View {
             if hasPasswords {
                 HStack {
                     Toggle(hasPassphrases ? "Saved Passwords and Key Passphrases" : "Saved Passwords",
-                           isOn: $restore.restorePasswords)
+                           isOn: $restore.restorePasswords).dialogTabStop()
                     Spacer()
                     Text(passwords.label).foregroundStyle(.secondary)
                 }
                 if conflict {
-                    Toggle("Replace existing passwords", isOn: $restore.replacePasswords).padding(.leading, 20)
+                    Toggle("Replace existing passwords", isOn: $restore.replacePasswords).dialogTabStop().padding(.leading, 20)
                 }
             }
             keyOptions
             if let bars = backup.buttonBar {
                 HStack {
-                    Toggle("Button Bars", isOn: $restore.restoreButtonBar)
+                    Toggle("Button Bars", isOn: $restore.restoreButtonBar).dialogTabStop()
                     Spacer()
                     let sets = bars.sets.count == 1 ? "1 set" : "\(bars.sets.count) sets"
                     let buttons = bars.buttons.count == 1 ? "1 button" : "\(bars.buttons.count) buttons"
@@ -151,7 +153,7 @@ struct ConfigurationImportView: View {
                 .help("Replace all sets, commands and folder assignments.")
             }
             if hasSettings {
-                Toggle("Global Settings", isOn: $restore.restoreSettings)
+                Toggle("Global Settings", isOn: $restore.restoreSettings).dialogTabStop()
                     .help("Restore General, Terminal and Syntax Highlighting settings.")
             }
         }
@@ -196,10 +198,10 @@ struct ConfigurationImportView: View {
             SettingsPageTitle("Restore Backup")
             categories(plan: plan, skipped: options.skippedSessions.count, scope: scope)
             Divider()
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error { IssueLabel(error).font(.caption) }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }.dialogTabStop().keyboardShortcut(.cancelAction)
                 Button("Restore") {
                     let restorePlan: AppModel.ConfigurationRestorePlan
                     do {
@@ -217,27 +219,16 @@ struct ConfigurationImportView: View {
                             log.finish("Restore complete.")
                         } catch { log.fail(error) }
                     }
-                }.disabled(model.readOnly || !hasChanges)
+                }.dialogTabStop().disabled(model.readOnly || !hasChanges)
             }
         }.padding(SettingsStyle.pageInset)
     }
 }
 
 @MainActor private func confirmRestore(_ plan: AppModel.ConfigurationRestorePlan) -> Bool {
-    let alert = NSAlert()
-    alert.messageText = "Restore Backup?"
     let screen = NSApp.keyWindow?.screen ?? NSScreen.main
     let height = min(360, (screen?.visibleFrame.height ?? 720) * 0.45)
-    let details = Text(verbatim: plan.summary)
-        .lineSpacing(3)
-        .textSelection(.enabled)
-        .frame(width: 440, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-    let contentHeight = min(height, NSHostingView(rootView: details).fittingSize.height)
-    let content = NSHostingView(rootView: ScrollView { details }.frame(width: 464, height: contentHeight))
-    content.setFrameSize(content.fittingSize)
-    alert.accessoryView = content
-    alert.addButton(withTitle: plan.requiresCredentialApproval ? "Allow and Restore" : "Restore")
-    alert.addButton(withTitle: "Cancel")
-    return alert.runWithoutAnimation() == .alertFirstButtonReturn
+    return ConfirmationPanel(title: "Restore Backup?", text: plan.summary,
+                             buttons: [plan.requiresCredentialApproval ? "Allow and Restore" : "Restore", "Cancel"],
+                             cancelIndex: 1, textHeightLimit: height).run() == .alertFirstButtonReturn
 }

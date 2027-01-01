@@ -56,20 +56,27 @@ struct SendStringButton: Codable, Identifiable {
 }
 
 struct ButtonBarSet: Codable, Identifiable, Equatable {
+    static let builtInName = "General"
+
     var id = UUID()
     var name: String
 }
 
 struct ButtonBarDocument: Codable {
     var sets: [ButtonBarSet] = []
+    var defaultSetID: UUID?
     var buttons: [SendStringButton] = []
     var folderSets: [String: UUID] = [:]
+
+    var defaultSet: ButtonBarSet? { sets.first { $0.id == defaultSetID } }
+    var automaticLabel: String { "Automatic (\(defaultSet?.name ?? ButtonBarSet.builtInName))" }
 
     func validated() throws -> Self {
         guard sets.count <= 100, buttons.count <= 1000, folderSets.count <= 10000,
               Set(sets.map(\.id)).count == sets.count,
               Set(buttons.map(\.id)).count == buttons.count else { throw MutyError("Invalid Button Bar data.") }
         let ids = Set(sets.map(\.id))
+        guard defaultSetID.map(ids.contains) ?? true else { throw MutyError("Default button set is missing.") }
         var names = Set<String>()
         for set in sets {
             let name = set.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -131,10 +138,14 @@ final class SendStringButtonStore {
         loadError = nil
         document = value
     }
-    func movingFolders(_ mapping: [String: String]) throws -> ButtonBarDocument {
-        var updated = try snapshot()
+    func moveFolders(_ mapping: [String: String]) throws -> Checkpoint? {
+        guard !document.folderSets.isEmpty else { return nil }
+        var updated = document
         updated.folderSets = FolderPaths.moveAssignments(updated.folderSets, using: mapping)
-        return updated
+        guard updated.folderSets != document.folderSets else { return nil }
+        let previous = checkpoint()
+        try replace(updated)
+        return previous
     }
     func replace(_ value: ButtonBarDocument) throws {
         if let loadError { throw MutyError(loadError) }
@@ -158,29 +169,42 @@ final class SendStringButtonStore {
         copy.title = String(button.title.prefix(75)) + " Copy"
         try save(copy)
     }
-    func move(_ source: UUID, before target: UUID) throws -> Bool {
-        let buttons = document.buttons
-        guard source != target, let from = buttons.firstIndex(where: { $0.id == source }),
-              let to = buttons.firstIndex(where: { $0.id == target }),
-              buttons[from].setID == buttons[to].setID else { return false }
+    func moveButtons(in set: UUID?, ids: [UUID], rows: IndexSet, to gap: Int) throws {
+        let slots = document.buttons.indices.filter { document.buttons[$0].setID == set }
+        var buttons = slots.map { document.buttons[$0] }
+        guard buttons.map(\.id) == ids else { return }
+        buttons.move(fromOffsets: rows, toOffset: gap)
+        guard buttons.map(\.id) != ids else { return }
         var updated = document
-        let button = updated.buttons.remove(at: from)
-        updated.buttons.insert(button, at: to)
+        for (slot, button) in zip(slots, buttons) { updated.buttons[slot] = button }
         try replace(updated)
-        return true
+    }
+    func transfer(_ ids: Set<UUID>, from source: UUID?, to target: UUID?, copy: Bool) throws {
+        guard source != target, !ids.isEmpty else { return }
+        var items = document.buttons.filter { ids.contains($0.id) && $0.setID == source }
+        guard items.count == ids.count else { return }
+        var updated = document
+        if !copy { updated.buttons.removeAll { ids.contains($0.id) } }
+        for index in items.indices {
+            if copy { items[index].id = UUID() }
+            items[index].setID = target
+        }
+        updated.buttons.append(contentsOf: items)
+        try replace(updated)
     }
     func moveSet(_ id: UUID, by step: Int) throws {
         var updated = document
         guard let index = updated.sets.firstIndex(where: { $0.id == id }),
               updated.sets.indices.contains(index + step) else { return }
-        updated.sets.swapAt(index, index + step)
+        let set = updated.sets.remove(at: index)
+        updated.sets.insert(set, at: index + step)
         try replace(updated)
     }
     func saveSet(name: String, id: UUID? = nil) throws -> UUID {
         var updated = document
         let set = ButtonBarSet(id: id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard set.name.caseInsensitiveCompare("General") != .orderedSame else {
-            throw MutyError("General is reserved for the built-in button set.")
+        guard set.name.caseInsensitiveCompare(ButtonBarSet.builtInName) != .orderedSame else {
+            throw MutyError("\(ButtonBarSet.builtInName) is reserved for the built-in button set.")
         }
         if let index = updated.sets.firstIndex(where: { $0.id == set.id }) { updated.sets[index] = set }
         else { updated.sets.append(set) }
@@ -190,6 +214,7 @@ final class SendStringButtonStore {
     func removeSet(_ id: UUID) throws {
         var updated = document
         updated.sets.removeAll { $0.id == id }
+        if updated.defaultSetID == id { updated.defaultSetID = nil }
         for index in updated.buttons.indices where updated.buttons[index].setID == id { updated.buttons[index].setID = nil }
         updated.folderSets = updated.folderSets.filter { $0.value != id }
         try replace(updated)
@@ -197,320 +222,85 @@ final class SendStringButtonStore {
 
 }
 
-enum ButtonBarSelection: Codable, Equatable {
+enum ButtonBarSelection: Codable, Hashable {
     case defaultSet
+    case automatic
     case named(UUID)
+
+    // nil inherits the default, an empty string explicitly selects the built-in set.
+    init(_ value: String?) {
+        if let id = value.flatMap(UUID.init(uuidString:)) { self = .named(id) }
+        else { self = value == "" ? .defaultSet : .automatic }
+    }
+
+    var storedValue: String? {
+        switch self {
+        case .automatic: return nil
+        case .defaultSet: return ""
+        case .named(let id): return id.uuidString
+        }
+    }
 }
 
 struct SendStringButtonBar: View {
     let model: AppModel
     let connection: SSHConnection
     private let store = SendStringButtonStore.shared
-    @ViewState private var managingSets = false
-    @ViewState private var managedSet: UUID?
-    @ViewState private var managedButtonID: UUID?
-    private enum ManagerFocus: Hashable { case set(UUID?), button(UUID) }
-    @FocusState private var managerFocus: ManagerFocus?
+    @ViewState private var managerPanel: CancellableModalPanel?
 
     private var selectedSet: ButtonBarSet? {
-        let sets = store.document.sets
-        if connection.buttonBarSelection == .defaultSet { return nil }
-        if case .named(let id) = connection.buttonBarSelection, let set = sets.first(where: { $0.id == id }) {
-            return set
-        }
         let profile = model.profiles.first { $0.id == connection.profile.id } ?? connection.profile
-        guard let id = profile.buttonBarSet.flatMap(UUID.init(uuidString:)) else { return nil }
-        return sets.first { $0.id == id }
+        switch connection.buttonBarSelection ?? ButtonBarSelection(profile.buttonBarSet) {
+        case .automatic: return store.document.defaultSet
+        case .defaultSet: return nil
+        case .named(let id): return store.document.sets.first { $0.id == id } ?? store.document.defaultSet
+        }
     }
 
     private func selectSet(_ id: UUID?) {
+        let choice: ButtonBarSelection
+        if id == store.document.defaultSetID { choice = .automatic }
+        else if let id { choice = .named(id) }
+        else { choice = .defaultSet }
         guard model.selectedConnection?.id == connection.id,
-              model.saveButtonBarSelection(id?.uuidString ?? "", for: connection) else { return }
-        connection.buttonBarSelection = id.map(ButtonBarSelection.named) ?? .defaultSet
+              model.saveButtonBarSelection(choice.storedValue, for: connection) else { return }
+        connection.buttonBarSelection = choice
     }
 
-    private func setLabel(_ set: ButtonBarSet) -> String {
-        set.name.caseInsensitiveCompare("General") == .orderedSame ? set.name + " (Custom)" : set.name
+    private func setItem(_ set: ButtonBarSet?, selected: ButtonBarSet?) -> some View {
+        let name = set?.name ?? ButtonBarSet.builtInName
+        return Button { selectSet(set?.id) } label: {
+            if selected?.id == set?.id { Label(name, systemImage: "checkmark") }
+            else { Text(name) }
+        }
     }
+
     private func setPicker(_ selected: ButtonBarSet?) -> some View {
         Menu {
-            Button { selectSet(nil) } label: {
-                if selected == nil { Label("General", systemImage: "checkmark") }
-                else { Text("General") }
-            }
-            ForEach(store.document.sets) { set in
-                Button { selectSet(set.id) } label: {
-                    if selected?.id == set.id { Label(setLabel(set), systemImage: "checkmark") }
-                    else { Text(setLabel(set)) }
-                }
-            }
+            setItem(nil, selected: selected)
+            ForEach(store.document.sets) { set in setItem(set, selected: selected) }
             Divider()
-            Button("Manage Button Sets…") { managedSet = selected?.id; managingSets = true }
+            Button("Manage Button Sets…", action: openManager)
         } label: {
-            Label(selected.map(setLabel) ?? "General", systemImage: "square.stack").lineLimit(1)
+            Label(selected?.name ?? ButtonBarSet.builtInName, systemImage: "square.stack").lineLimit(1)
         }
         .fixedSize()
         .disabled(store.loadError != nil)
-        .help("Button set selection is saved for this session.")
+        .help("Choose the current default set to follow future default changes.")
     }
 
-    private static let buttonColumnWidth: CGFloat = 142
-
-    private func managerList<Rows: View>(ids: [UUID], selection: UUID?, commands: Bool = false,
-                                         @ViewBuilder rows: @escaping () -> Rows) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if commands {
-                    Text("Button").frame(width: Self.buttonColumnWidth, alignment: .leading)
-                    Text("Command")
-                } else {
-                    Text("Sets")
-                }
-                Spacer()
-            }
-            .font(.headline)
-            .padding(.horizontal, 16)
-            .frame(height: 32)
-            Divider()
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 2) { rows() }.padding(8)
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .persistentScrollIndicators()
-                .onChange(of: ids, initial: true) {
-                    if let selection { proxy.scrollTo(selection) }
-                }
-            }
+    private func openManager() {
+        ModalPresentation.schedule {
+            guard managerPanel == nil else { return }
+            let panel = CancellableModalPanel(title: "Manage Button Sets", width: 680, height: 340)
+            panel.styleMask.insert(.resizable)
+            panel.contentMinSize = NSSize(width: 600, height: 300)
+            panel.centerOwner = connection.terminal.window
+            panel.contentView = NSHostingView(rootView: ButtonSetManager(model: model).dialogTabOrder())
+            managerPanel = panel
+            panel.run()
+            managerPanel = nil
         }
-    }
-
-    private func reorder(_ id: UUID, in ids: [UUID], sets: Bool, step: Int) {
-        guard let index = ids.firstIndex(of: id), ids.indices.contains(index + step) else { return }
-        perform {
-            if sets {
-                try store.moveSet(id, by: step)
-                managerFocus = .set(id)
-            } else {
-                _ = try store.move(id, before: ids[index + step])
-                managerFocus = .button(id)
-            }
-        }
-    }
-
-    private func orderControls(_ id: UUID?, ids: [UUID], sets: Bool) -> some View {
-        let index = id.flatMap { ids.firstIndex(of: $0) }
-        return HStack(spacing: 2) {
-            Divider().frame(height: 16).padding(.horizontal, 4)
-            ForEach([-1, 1], id: \.self) { step in
-                let title = step < 0 ? "Move Up" : "Move Down"
-                Button {
-                    if let id { reorder(id, in: ids, sets: sets, step: step) }
-                } label: { Label(title, systemImage: step < 0 ? "arrow.up" : "arrow.down") }
-                .disabled(index.map { !ids.indices.contains($0 + step) } ?? true)
-                .help(title + (step < 0 ? " (⌥↑)" : " (⌥↓)"))
-            }
-        }
-    }
-
-    private var setManager: some View {
-        let buttons = store.document.buttons.filter { $0.setID == managedSet }
-        let setIDs = store.document.sets.map(\.id)
-        let buttonIDs = buttons.map(\.id)
-        let selectedButton = buttons.first { $0.id == managedButtonID }
-        let setName = store.document.sets.first { $0.id == managedSet }.map(setLabel) ?? "General"
-
-        return VStack(spacing: 0) {
-            HStack(spacing: SettingsStyle.sectionSpacing) {
-                VStack(spacing: 0) {
-                    managerList(ids: setIDs, selection: managedSet) {
-                        managedSetRow("General", id: nil)
-                        ForEach(store.document.sets) { set in
-                            managedSetRow(setLabel(set), id: set.id)
-                        }
-                    }
-                    Divider()
-                    ManagerActionBar {
-                        Button {
-                            editSet()
-                        } label: { Label("New Set", systemImage: "plus") }
-                        .help("New Set")
-                        Button {
-                            guard let id = managedSet,
-                                  model.confirm("Remove Shared Button Set?", text: "Its buttons will move to General. Sessions using it will switch to General.", action: "Remove") else { return }
-                            perform { try model.removeButtonBarSet(id); managedSet = nil }
-                        } label: { Label("Remove Set", systemImage: "minus") }
-                        .help("Remove Set").disabled(managedSet == nil)
-                        Button {
-                            editSet(managedSet, name: setName)
-                        } label: { Label("Rename Set", systemImage: "pencil") }
-                        .help("Rename Set").disabled(managedSet == nil)
-                        orderControls(managedSet, ids: setIDs, sets: true)
-                        Spacer()
-                    }
-                }
-                .settingsGroup(padding: 0)
-                .frame(width: 184)
-                VStack(spacing: 0) {
-                    managerList(ids: buttonIDs, selection: managedButtonID, commands: true) {
-                        ForEach(buttons) { button in
-                            managedButtonRow(button)
-                        }
-                    }
-                    .overlay {
-                        if buttons.isEmpty {
-                            Text("No buttons in this set").foregroundStyle(.secondary)
-                        }
-                    }
-                    Divider()
-                    ManagerActionBar {
-                        Button { edit(nil) } label: {
-                            Label("Add Button", systemImage: "plus")
-                        }.help("Add Button")
-                        Button {
-                            if let selectedButton { deleteButton(selectedButton) }
-                        } label: { Label("Delete Button", systemImage: "minus") }
-                        .help("Delete Button").disabled(selectedButton == nil)
-                        Button {
-                            if let selectedButton { edit(selectedButton) }
-                        } label: { Label("Edit Button", systemImage: "pencil") }
-                        .help("Edit Button").disabled(selectedButton == nil)
-                        Button {
-                            if let selectedButton { perform { try store.duplicate(selectedButton) } }
-                        } label: { Label("Duplicate Button", systemImage: "doc.on.doc") }
-                        .help("Duplicate Button").disabled(selectedButton == nil)
-                        orderControls(managedButtonID, ids: buttonIDs, sets: false)
-                        Spacer()
-                        Menu {
-                            if let selectedButton { moveTargets(for: selectedButton) }
-                        } label: {
-                            Label("Move to…", systemImage: "folder").labelStyle(.titleAndIcon)
-                        }
-                        .fixedSize()
-                        .controlSize(.small)
-                        .padding(.trailing, 6)
-                        .help("Move selected button to another set")
-                        .disabled(selectedButton == nil)
-                    }
-                }
-                .settingsGroup(padding: 0)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            }
-        }
-        .padding(SettingsStyle.pageInset)
-        .controlSize(.regular)
-        .onChange(of: managedSet) { managedButtonID = nil }
-        .frame(minWidth: 600, minHeight: 300, maxHeight: .infinity)
-    }
-
-    @ViewBuilder private func moveTargets(for button: SendStringButton) -> some View {
-        Button("General") { move(button, to: nil) }.disabled(button.setID == nil)
-        ForEach(store.document.sets) { set in
-            Button(setLabel(set)) { move(button, to: set.id) }.disabled(button.setID == set.id)
-        }
-    }
-
-    private func move(_ button: SendStringButton, to set: UUID?) {
-        var copy = button
-        copy.setID = set
-        perform {
-            try store.save(copy)
-            if managedButtonID == button.id { managedButtonID = nil }
-        }
-    }
-
-    private func deleteButton(_ button: SendStringButton) {
-        guard model.confirm("Delete Button?", text: "Remove “" + button.title + "” from this button set?", action: "Delete") else { return }
-        perform {
-            try store.remove(button)
-            if managedButtonID == button.id { managedButtonID = nil }
-        }
-    }
-
-    private func managedSetRow(_ title: String, id: UUID?) -> some View {
-        let count = store.document.buttons.filter { $0.setID == id }.count
-        return managerRow(selected: managedSet == id, focus: .set(id), action: { managedSet = id }) {
-            Image(systemName: id == nil ? "square.grid.2x2.fill" : "square.stack.fill")
-                .foregroundStyle(managedSet == id && managerFocus == .set(id) ? Color(nsColor: .alternateSelectedControlTextColor) : Color.accentColor)
-                .frame(width: 16)
-            Text(verbatim: title)
-            Spacer(minLength: 4)
-            Text(String(count))
-                .font(.caption.weight(.medium).monospacedDigit())
-                .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 16)
-                .background(.primary.opacity(0.12), in: Capsule())
-                .fixedSize()
-        }
-    }
-
-    private func managedButtonRow(_ button: SendStringButton) -> some View {
-        let preview = String(button.string.prefix(240))
-            .replacingOccurrences(of: "\r", with: "\\r")
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\t", with: "\\t")
-        let tint = button.color.map { Color(nsColor: OutputHighlightStore.color($0)) }
-        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
-        return managerRow(selected: managedButtonID == button.id, focus: .button(button.id),
-                          action: { managedButtonID = button.id }) {
-            Text(verbatim: button.title)
-                .font(.callout.weight(.medium))
-                .foregroundStyle(tint ?? Color.primary)
-                .padding(.horizontal, 9)
-                .frame(height: 22)
-                .background(Color(nsColor: .controlBackgroundColor), in: shape)
-                .overlay(shape.fill((tint ?? Color.primary).opacity(tint == nil ? 0.08 : 0.15)))
-                .overlay(shape.strokeBorder((tint ?? Color.primary).opacity(tint == nil ? 0.12 : 0.4)))
-                .frame(width: Self.buttonColumnWidth, alignment: .leading)
-            Text(verbatim: preview)
-                .font(.system(.caption, design: .monospaced)).opacity(0.8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .simultaneousGesture(TapGesture(count: 2).onEnded {
-            managedButtonID = button.id
-            managerFocus = .button(button.id)
-            edit(button)
-        })
-        .contextMenu {
-            Button("Edit…") { edit(button) }
-            Button("Duplicate") { perform { try store.duplicate(button) } }
-            Menu("Move to Set") { moveTargets(for: button) }
-            Button("Delete…", role: .destructive) { deleteButton(button) }
-        }
-    }
-
-    private func managerRow<Content: View>(selected: Bool, focus: ManagerFocus, action: @escaping () -> Void,
-                                           @ViewBuilder content: () -> Content) -> some View {
-        let active = selected && managerFocus == focus
-        let highlight = active ? Color(nsColor: .selectedContentBackgroundColor) : Color.secondary.opacity(0.16)
-        return Button {
-            managerFocus = focus
-            action()
-        } label: {
-            HStack(spacing: 8) { content() }
-                .lineLimit(1)
-                .foregroundStyle(active ? Color(nsColor: .alternateSelectedControlTextColor) : Color.primary)
-                .padding(.horizontal, 8)
-                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-                .background(selected ? highlight : .clear, in: RoundedRectangle(cornerRadius: 5))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusable()
-        .focusEffectDisabled()
-        .focused($managerFocus, equals: focus)
-        .onKeyPress(keys: [.upArrow, .downArrow]) { press in
-            guard press.modifiers == .option, selected else { return .ignored }
-            let step = press.key == .upArrow ? -1 : 1
-            switch focus {
-            case .set(let id?):
-                reorder(id, in: store.document.sets.map(\.id), sets: true, step: step)
-            case .button(let id):
-                reorder(id, in: store.document.buttons.filter { $0.setID == managedSet }.map(\.id), sets: false, step: step)
-            default: return .ignored
-            }
-            return .handled
-        }
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     var body: some View {
@@ -525,7 +315,7 @@ struct SendStringButtonBar: View {
                                 ? String(button.string.prefix(240)) + "…\nOpen Manage Button Sets to edit this command."
                                 : button.string)
                     }
-                    if let error = store.loadError { Text("Button Bar unavailable").foregroundStyle(.red).help(error) }
+                    if let error = store.loadError { IssueLabel("Button Bar unavailable").help(error) }
                     else if buttons.isEmpty {
                         Text("No buttons in this set. Add one in Manage Button Sets.").foregroundStyle(.secondary)
                     }
@@ -540,8 +330,284 @@ struct SendStringButtonBar: View {
         .font(.system(size: 12)).controlSize(.small)
         .padding(.horizontal, 8).padding(.vertical, 4).frame(height: 32)
         .background(.bar).contentShape(Rectangle())
-        .background(ButtonSetsPanel(isPresented: $managingSets, content: AnyView(setManager)))
+        .onDisappear { managerPanel?.finish(.cancel) }
     }
+}
+
+private struct ButtonSetManager: View {
+    let model: AppModel
+    private let store = SendStringButtonStore.shared
+    @ViewState private var managedSet: UUID?
+    @ViewState private var selectedButtons: Set<UUID> = []
+    private var managedButtonID: UUID? { selectedButtons.count == 1 ? selectedButtons.first : nil }
+    private enum ManagerFocus: Hashable { case sets, buttons, addButton }
+    @FocusState private var managerFocus: ManagerFocus?
+
+    private func moveSet(_ id: UUID, by step: Int) {
+        guard step != 0 else { return }
+        perform {
+            try store.moveSet(id, by: step)
+            managedSet = id
+            managerFocus = .sets
+        }
+    }
+
+    private func moveButtons(_ rows: IndexSet, to gap: Int, ids: [UUID]) {
+        guard let last = rows.last, last < ids.count, (0...ids.count).contains(gap) else { return }
+        perform {
+            try store.moveButtons(in: managedSet, ids: ids, rows: rows, to: gap)
+            selectedButtons = Set(rows.map { ids[$0] })
+            managerFocus = .buttons
+        }
+    }
+
+    private func moveGroup(_ selection: Set<UUID>, in ids: [UUID], up: Bool) {
+        let rows = IndexSet(ids.indices.filter { selection.contains(ids[$0]) })
+        guard let first = rows.first, let last = rows.last else { return }
+        moveButtons(rows, to: up ? first - 1 : last + 2, ids: ids)
+    }
+
+    @ViewBuilder private func groupActions(_ selection: Set<UUID>, ids: [UUID]) -> some View {
+        Menu("Move to Set") { setTargets(for: selection, copy: false) }
+        Menu("Copy to Set") { setTargets(for: selection, copy: true) }
+        Divider()
+        Button("Move Up") { moveGroup(selection, in: ids, up: true) }.disabled(ids.first.map(selection.contains) == true)
+        Button("Move Down") { moveGroup(selection, in: ids, up: false) }.disabled(ids.last.map(selection.contains) == true)
+    }
+
+    var body: some View {
+        let buttons = store.document.buttons.filter { $0.setID == managedSet }
+        let name = store.document.sets.first { $0.id == managedSet }?.name ?? ButtonBarSet.builtInName
+        return HStack(spacing: 0) {
+            setSidebar
+                .onKeyPress(keys: [.rightArrow]) { key in
+                    guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return .ignored }
+                    if selectedButtons.isEmpty, let first = buttons.first { selectedButtons = [first.id] }
+                    managerFocus = buttons.isEmpty ? .addButton : .buttons
+                    return .handled
+                }
+            Divider()
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(verbatim: name).font(.title3.bold()).lineLimit(1).help(name)
+                    Spacer(minLength: 4)
+                    Menu {
+                        if selectedButtons.count > 1 {
+                            groupActions(selectedButtons, ids: buttons.map(\.id))
+                        } else if let button = buttons.first(where: { $0.id == managedButtonID }) {
+                            buttonActions(button, ids: buttons.map(\.id))
+                        }
+                    } label: { Label("Button Actions", systemImage: "ellipsis.circle") }
+                    .labelStyle(.iconOnly).panelIconMenu().dialogTabStop()
+                    .disabled(selectedButtons.isEmpty)
+                    Button { edit(nil) } label: { Label("Add Button", systemImage: "plus") }
+                        .labelStyle(.iconOnly).buttonStyle(PanelIconStyle()).help("Add Button")
+                        .dialogTabStop($managerFocus, equals: .addButton)
+                }
+                .padding(.leading, 14).padding(.trailing, 8).frame(height: 46)
+                Divider()
+                commandTable(buttons)
+            }
+            .onKeyPress(keys: [.leftArrow]) { key in
+                guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return .ignored }
+                managerFocus = .sets
+                return .handled
+            }
+        }
+        .controlSize(.regular)
+        .onAppear {
+            // Set focus once the panel has entered its modal event loop.
+            RunLoop.main.perform(inModes: [.modalPanel]) { managerFocus = .sets }
+        }
+        .onChange(of: managedSet) { selectedButtons = [] }
+        .frame(minWidth: 600, minHeight: 300, maxHeight: .infinity)
+    }
+
+    private var setSidebar: some View {
+        let sets = store.document.sets
+        let ids = sets.map(\.id)
+        let selection = Binding<ButtonBarSelection?>(get: {
+            managedSet.map(ButtonBarSelection.named) ?? .defaultSet
+        }, set: { value in
+            guard let value else { return }
+            switch value {
+            case .defaultSet: managedSet = nil
+            case .automatic: return
+            case .named(let id): managedSet = id
+            }
+        })
+        return VStack(spacing: 0) {
+            HStack {
+                Text("Button Sets").panelTitle().foregroundStyle(.secondary)
+                Spacer()
+                Menu {
+                    if let set = sets.first(where: { $0.id == managedSet }) { setActions(set, ids: ids) }
+                    else { defaultAction(nil) }
+                } label: { Label("Set Actions", systemImage: "ellipsis.circle") }
+                .labelStyle(.iconOnly).panelIconMenu().dialogTabStop()
+                Button { editSet() } label: { Label("New Set", systemImage: "plus") }
+                    .labelStyle(.iconOnly).buttonStyle(PanelIconStyle()).help("New Set").dialogTabStop()
+            }
+            .padding(.leading, 14).padding(.trailing, 8).frame(height: 46)
+            ScrollViewReader { proxy in
+                List(selection: selection) {
+                    managedSetRow(ButtonBarSet.builtInName, id: nil)
+                        .overlay(alignment: .bottom) { Divider().offset(y: 4) }
+                        .tag(ButtonBarSelection.defaultSet)
+                        .contextMenu { defaultAction(nil) }
+                    ForEach(sets) { set in
+                        managedSetRow(set.name, id: set.id)
+                            .tag(ButtonBarSelection.named(set.id))
+                            .contextMenu { setActions(set, ids: ids) }
+                    }
+                }
+                .listStyle(.sidebar).scrollContentBackground(.hidden)
+                .persistentListScroller()
+                .background(TableRowReorder(count: ids.count + 1, pinnedRows: 1) { rows, gap in
+                    guard let source = rows.first else { return }
+                    moveSet(ids[source - 1], by: gap - source - (gap > source ? 1 : 0))
+                })
+                .dialogTabStop($managerFocus, equals: .sets)
+                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                    guard press.modifiers == .option, let managedSet else { return .ignored }
+                    moveSet(managedSet, by: press.key == .upArrow ? -1 : 1)
+                    return .handled
+                }
+                .onChange(of: ids, initial: true) {
+                    if let managedSet { proxy.scrollTo(managedSet) }
+                }
+            }
+        }
+        .frame(width: 176)
+        .background(.bar)
+    }
+
+    private func defaultAction(_ id: UUID?) -> some View {
+        Button("Set as Default") {
+            perform {
+                var document = store.document
+                document.defaultSetID = id
+                try store.replace(document)
+            }
+        }.disabled(store.document.defaultSetID == id)
+    }
+
+    @ViewBuilder private func setActions(_ set: ButtonBarSet, ids: [UUID]) -> some View {
+        defaultAction(set.id)
+        Button("Rename…") { editSet(set.id, name: set.name) }
+        Divider()
+        Button("Move Up") { moveSet(set.id, by: -1) }.disabled(ids.first == set.id)
+        Button("Move Down") { moveSet(set.id, by: 1) }.disabled(ids.last == set.id)
+        Divider()
+        Button("Remove Set…", role: .destructive) {
+            guard model.confirm("Remove Shared Button Set?", text: "Its buttons and assigned sessions will move to the built-in \(ButtonBarSet.builtInName) set.", action: "Remove") else { return }
+            perform {
+                try model.removeButtonBarSet(set.id)
+                if managedSet == set.id { managedSet = nil }
+            }
+        }
+    }
+
+    private func managedSetRow(_ title: String, id: UUID?) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: id == nil ? "square.grid.2x2.fill" : "square.stack").frame(width: 16)
+            Text(verbatim: title).lineLimit(1).help(title)
+            Spacer(minLength: 2)
+            if id == store.document.defaultSetID {
+                Image(systemName: "checkmark").font(.caption.bold()).accessibilityLabel("Default").help("Default")
+            }
+            Text(String(store.document.buttons.filter { $0.setID == id }.count))
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 3).contentShape(Rectangle())
+    }
+
+    private func commandTable(_ buttons: [SendStringButton]) -> some View {
+        let ids = buttons.map(\.id)
+        return ScrollViewReader { proxy in
+            Table(buttons, selection: $selectedButtons) {
+                TableColumn("Button") { button in
+                    HStack(spacing: 6) {
+                        if let color = button.color {
+                            Circle().fill(Color(nsColor: OutputHighlightStore.color(color)))
+                                .frame(width: 8, height: 8).accessibilityLabel(color)
+                        }
+                        Text(verbatim: button.title).lineLimit(1).help(button.title)
+                    }
+                }.width(min: 90, ideal: 130, max: 240)
+                TableColumn("Command") { button in
+                    Text(verbatim: commandPreview(button))
+                        .font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .persistentListScroller()
+            .background(TableRowReorder(count: ids.count) { rows, gap in
+                moveButtons(rows, to: gap, ids: ids)
+            })
+            .alternatingRowBackgrounds(.enabled)
+            .dialogTabStop($managerFocus, equals: .buttons)
+            .onKeyPress(keys: [.upArrow, .downArrow]) { press in
+                guard press.modifiers == .option, !selectedButtons.isEmpty else { return .ignored }
+                moveGroup(selectedButtons, in: ids, up: press.key == .upArrow)
+                return .handled
+            }
+            .contextMenu(forSelectionType: UUID.self) { selection in
+                if selection.count > 1 {
+                    groupActions(selection, ids: ids)
+                } else if let button = buttons.first(where: { selection.contains($0.id) }) {
+                    buttonActions(button, ids: ids)
+                } else {
+                    Button("Add Button…") { edit(nil) }
+                }
+            } primaryAction: { selection in
+                if selection.count == 1, let button = buttons.first(where: { selection.contains($0.id) }) { edit(button) }
+            }
+            .overlay {
+                if buttons.isEmpty { Text("No buttons in this set").foregroundStyle(.secondary).allowsHitTesting(false) }
+            }
+            .onChange(of: ids, initial: true) {
+                if let managedButtonID, ids.contains(managedButtonID) { proxy.scrollTo(managedButtonID) }
+            }
+        }
+    }
+
+    private func commandPreview(_ button: SendStringButton) -> String {
+        String(button.string.prefix(240))
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\t", with: "\\t")
+    }
+
+    @ViewBuilder private func buttonActions(_ button: SendStringButton, ids: [UUID]) -> some View {
+        Button("Edit…") { edit(button) }
+        Button("Duplicate") { perform { try store.duplicate(button) } }
+        groupActions([button.id], ids: ids)
+        Divider()
+        Button("Delete…", role: .destructive) { deleteButton(button) }
+    }
+
+    @ViewBuilder private func setTargets(for ids: Set<UUID>, copy: Bool) -> some View {
+        Button(ButtonBarSet.builtInName) { transfer(ids, to: nil, copy: copy) }.disabled(managedSet == nil)
+        ForEach(store.document.sets) { set in
+            Button(set.name) { transfer(ids, to: set.id, copy: copy) }.disabled(managedSet == set.id)
+        }
+    }
+
+    private func transfer(_ ids: Set<UUID>, to set: UUID?, copy: Bool) {
+        perform {
+            try store.transfer(ids, from: managedSet, to: set, copy: copy)
+            if !copy { selectedButtons.subtract(ids) }
+        }
+    }
+
+    private func deleteButton(_ button: SendStringButton) {
+        guard model.confirm("Delete Button?", text: "Remove “" + button.title + "” from this button set?", action: "Delete") else { return }
+        perform {
+            try store.remove(button)
+            if managedButtonID == button.id { selectedButtons = [] }
+        }
+    }
+
     private func editSet(_ id: UUID? = nil, name: String = "") {
         ButtonBarEditor.present(title: id == nil ? "New Button Set" : "Rename Button Set", name: name) { name, _ in
             managedSet = try store.saveSet(name: name, id: id)
@@ -558,53 +624,9 @@ struct SendStringButtonBar: View {
                                 name: value.title, button: value) { _, edited in
             guard let edited else { return }
             try store.save(edited)
-            managedButtonID = edited.id
-            managerFocus = .button(edited.id)
+            selectedButtons = [edited.id]
+            managerFocus = .buttons
         }
-    }
-}
-
-private struct ButtonSetsPanel: NSViewRepresentable {
-    @Binding var isPresented: Bool
-    var content: AnyView
-
-    final class Coordinator {
-        var host: NSHostingView<AnyView>?
-        var panel: CancellableModalPanel?
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> NSView { NSView() }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        let coordinator = context.coordinator
-        if let host = coordinator.host {
-            host.rootView = content
-            return
-        }
-        guard isPresented else { return }
-        let panel = CancellableModalPanel(title: "Manage Button Sets", width: 680, height: 400)
-        panel.styleMask.insert(.resizable)
-        panel.contentMinSize = NSSize(width: 600, height: 300)
-        let host = NSHostingView(rootView: content)
-        panel.contentView = host
-        coordinator.panel = panel
-        coordinator.host = host
-        RunLoop.main.perform(inModes: [.default]) {
-            MainActor.assumeIsolated {
-                defer {
-                    coordinator.panel = nil
-                    coordinator.host = nil
-                    isPresented = false
-                }
-                guard isPresented, view.window != nil else { return }
-                panel.run()
-            }
-        }
-    }
-
-    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
-        coordinator.panel?.finish(.cancel)
     }
 }
 
@@ -622,7 +644,7 @@ private struct ConnectedSendButton: View {
             guard model.selectedConnection?.id == connection.id, canSend else { return }
             let target = connection.terminal.inputTarget
             if button.confirm == true {
-                guard model.confirm("Send Button Command?", text: connection.profile.name + "\n" + connection.profile.endpoint + "\n\n" + button.string, action: "Send") else { return }
+                guard model.confirm("Send Button Command?", text: connection.profile.name + "\n" + connection.profile.displayEndpoint() + "\n\n" + button.string, action: "Send") else { return }
             }
             guard model.selectedConnection?.id == connection.id, canSend,
                   connection.terminal.inputTarget == target else { return }
@@ -671,7 +693,7 @@ private struct ButtonBarEditor: View {
             try submit(name, edited)
             panel?.finish(.OK)
         }, cancel: { [weak panel] in panel?.finish(.cancel) })
-        let host = NSHostingView(rootView: editor)
+        let host = NSHostingView(rootView: editor.dialogTabOrder())
         panel.contentView = host
         panel.setContentSize(host.fittingSize)
         panel.run()
@@ -683,16 +705,17 @@ private struct ButtonBarEditor: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Name").foregroundStyle(.secondary)
-                    TextField("Name", text: $name).focused($naming)
+                    TextField("Name", text: $name)
                         .onKeyPress(keys: [.tab]) { key in
                             guard key.modifiers.isEmpty, let command,
                                   command.window?.makeFirstResponder(command) == true else { return .ignored }
                             return .handled
                         }
+                        .dialogTabStop($naming)
                 }
                 if let command {
                     Text("Send string").font(.headline)
-                    CommandField(editor: command)
+                    CommandField(editor: command).dialogTabStop()
                         .frame(height: 100)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                         .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
@@ -702,7 +725,7 @@ private struct ButtonBarEditor: View {
                     HStack(spacing: 16) {
                         Picker("Color", selection: $color) {
                             ForEach(["Default"] + SendStringButton.colors, id: \.self) { Text($0) }
-                        }.fixedSize()
+                        }.dialogTabStop().fixedSize()
                         SettingsSwitch("Confirm before sending", isOn: $confirm)
                     }
                 }
@@ -710,15 +733,15 @@ private struct ButtonBarEditor: View {
             .settingsGroup()
             HStack {
                 if let error {
-                    Text(error).font(.caption).foregroundStyle(.red)
+                    IssueLabel(error).font(.caption)
                         .lineLimit(2).help(error)
                 }
                 Spacer()
-                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Cancel", action: cancel).dialogTabStop().keyboardShortcut(.cancelAction)
                 Button("Save") {
                     do { try save(name, color, confirm) }
                     catch { self.error = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction)
+                }.dialogTabStop().keyboardShortcut(.defaultAction)
             }
             .frame(minHeight: 32)
         }

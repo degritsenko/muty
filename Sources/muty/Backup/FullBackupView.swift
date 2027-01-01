@@ -54,15 +54,15 @@ struct FullBackupExportView: View {
                                         confirmationTitle: "Confirm backup password", showTitles: true)
                     .labelsHidden()
                 if password.utf8.count > 1024 {
-                    Text("Backup password exceeds 1024 UTF-8 bytes.").font(.caption).foregroundStyle(.red)
+                    Text("Backup password exceeds 1024 UTF-8 bytes.").font(.caption).foregroundStyle(.secondary)
                 } else if !confirmation.isEmpty && !password.utf8.elementsEqual(confirmation.utf8) {
-                    Text("Passwords do not match.").font(.caption).foregroundStyle(.red)
+                    Text("Passwords do not match.").font(.caption).foregroundStyle(.secondary)
                 }
                 Text("Keep this password separately. Without it, the backup cannot be restored.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if busy { ProgressView(model.backupProgress ?? "Writing backup…") }
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error { IssueLabel(error).font(.caption) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
@@ -115,7 +115,7 @@ struct BackupUnlockView: View {
     @FocusState private var focus: PasswordFocus?
     @ViewState private var password = ""
     @ViewState private var busy = false
-    @ViewState private var error: String?
+    @ViewState private var error: Error?
     private var ready: Bool { !busy && !password.isEmpty && password.utf8.count <= 1024 }
 
     var body: some View {
@@ -124,7 +124,10 @@ struct BackupUnlockView: View {
             RevealablePasswordField("Backup password", text: $password, focus: $focus)
                 .settingsGroup()
             if busy { ProgressView("Decrypting…") }
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error {
+                IssueLabel(error.localizedDescription, isFailure: !(error is ProtectedStorage.UnlockFailure))
+                    .font(.caption)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
@@ -138,7 +141,7 @@ struct BackupUnlockView: View {
                             document.sourcePath = backup.sourcePath
                             password = ""; busy = false; dismiss()
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { model.configurationImport = document }
-                        } catch { self.error = error.localizedDescription; busy = false }
+                        } catch { self.error = error; busy = false }
                     }
                 }.keyboardShortcut(.defaultAction).disabled(!ready)
                     .focused($focus, equals: .save)

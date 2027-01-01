@@ -133,6 +133,7 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
     var onConsolePaste: ((String, MultilinePasteOptions) -> Void)?
 
     func feedOutput(_ bytes: ArraySlice<UInt8>) {
+        if review != nil && reviewRow == nil { closeReview() }
         cachedViewportRow = nil
         feed(byteArray: bytes)
     }
@@ -298,12 +299,13 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
         needsDisplay = true
     }
 
-    private func showRow(_ requested: Int, in info: TerminalContentSnapshot) {
+    private func showRow(_ requested: Int, in info: TerminalContentSnapshot, livePage: Bool = false) {
         let normal = retainedShellRows()
         let layout = historyLayout(info)
         let first = info.capturedRange.lowerBound + layout.padding
+        if review != nil, reviewRow == nil, requested >= layout.history { return }
         let target = min(max(0, requested), layout.history)
-        guard target < normal.count, target < layout.history else {
+        guard target < normal.count, livePage || target < layout.history else {
             closeReview()
             scrollTo(row: target - normal.count + layout.padding)
             return
@@ -353,7 +355,8 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
             addSubview(page, positioned: .below, relativeTo: alternateScroller)
             review = page
         }
-        reviewRow = target
+        // A live preview expires on output. Only manual scrollback pins a row.
+        reviewRow = livePage ? nil : target
         needsDisplay = true
     }
 
@@ -364,9 +367,20 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
             if !bar.isHidden { bar.isHidden = true }
             return
         }
-        let (_, history, row) = historyLayout(info)
-        guard history > 0 else { bar.isHidden = true; return }
+        let (padding, history, row) = historyLayout(info)
         let rows = info.dimensions.rows
+        // A short less page (including piped psql output) can end before the
+        // first wheel event. Fill its untouched top with the preceding shell.
+        let prompt = "(END)"
+        if review == nil, padding > info.liveTopRow, row == history,
+           info.cursorRow == info.liveTopRow + rows - 1, info.cursorColumn == prompt.count,
+           terminalContentSnapshot(region: .rows(info.cursorRow..<(info.cursorRow + 1)), buffer: .alt)?.rows.first?.text == prompt,
+           let top = terminalContentSnapshot(region: .rows(info.liveTopRow..<padding), buffer: .alt),
+           top.rows.allSatisfy({ $0.cells.allSatisfy(\.isBlank) }) {
+            let start = retainedShellRows().count + info.liveTopRow - padding
+            showRow(start, in: info, livePage: true)
+        }
+        guard history > 0 else { bar.isHidden = true; return }
         let proportion = CGFloat(rows) / CGFloat(rows + history)
         let position = Double(row) / Double(history)
         if bar.knobProportion != proportion { bar.knobProportion = proportion }
@@ -455,6 +469,7 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
     var onTerminalClick: (() -> Void)?
     private var dragAnchor: Position?
     private var triplePress: NSEvent?
+    private var heldPress: (down: NSEvent, dragged: Bool)?
 
     // SwiftTerm clamps a character selection to cols - 1. Its painter includes
     // that cell, but getSelection() treats the same endpoint as exclusive.
@@ -566,9 +581,18 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
         onTerminalClick?()
         dragAnchor = nil
         triplePress = nil
-        let local = event.modifierFlags.intersection([.option, .shift, .command, .control]).isEmpty &&
-            (!allowMouseReporting || currentMouseMode == .off)
-        if local, event.clickCount == 3,
+        heldPress = nil
+        let plain = event.modifierFlags.intersection([.option, .shift, .command, .control]).isEmpty
+        let reporting = allowMouseReporting && currentMouseMode != .off
+        // Wait for a click or drag before sending a press that could put Vim in Visual mode.
+        if plain, reporting, let info = terminalContentSnapshot(region: .rows(0..<0)),
+           let hit = pointerCell(event, in: info) {
+            heldPress = (event, false)
+            dragAnchor = hit
+            selectNone()
+            return
+        }
+        if plain, !reporting, event.clickCount == 3,
            let info = terminalContentSnapshot(region: .rows(0..<0)),
            let hit = pointerCell(event, in: info) {
             // Avoid SwiftTerm's whole-row selection, including its trailing blank cells.
@@ -579,7 +603,7 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
             return
         }
         super.mouseDown(with: event)
-        guard local else { return }
+        guard plain, !reporting else { return }
         if event.clickCount == 1, let info = terminalContentSnapshot(region: .rows(0..<0)) {
             dragAnchor = pointerCell(event, in: info)
         } else if getSelection()?.allSatisfy({ $0.isWhitespace || $0 == "\0" }) == true {
@@ -587,7 +611,17 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
         }
     }
 
+    private func updateHeldSelection(with event: NSEvent) {
+        guard let press = heldPress, let dragAnchor,
+              let info = terminalContentSnapshot(region: .rows(0..<0)),
+              let hit = pointerCell(event, in: info),
+              press.dragged || hit != dragAnchor else { return }
+        heldPress?.dragged = true
+        selectText(from: dragAnchor, through: hit, in: info)
+    }
+
     override func mouseDragged(with event: NSEvent) {
+        if heldPress != nil { return updateHeldSelection(with: event) }
         if let down = triplePress {
             // Let SwiftTerm handle a deliberate multi-row drag as before.
             guard hypot(event.locationInWindow.x - down.locationInWindow.x,
@@ -603,12 +637,16 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        dragAnchor = nil
-        if triplePress != nil {
-            triplePress = nil
+        defer { dragAnchor = nil; heldPress = nil; triplePress = nil }
+        if heldPress != nil {
+            guard dragAnchor != nil else { return }
+            updateHeldSelection(with: event)
+        }
+        if triplePress != nil || heldPress?.dragged == true {
             if selectionActive { selectionFinished(source: self) }
             return
         }
+        if let press = heldPress { super.mouseDown(with: press.down) }
         super.mouseUp(with: event)
     }
 
@@ -831,8 +869,9 @@ final class ReconnectTerminalView: TerminalView, TerminalViewDelegate {
                 self.closeReview()
             }
             if self.review != nil && !event.modifierFlags.contains(.command) {
+                let wasReviewing = self.reviewRow != nil
                 self.closeReview()
-                if event.keyCode == 53 { return nil }
+                if wasReviewing && event.keyCode == 53 { return nil }
             }
             if event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
                event.charactersIgnoringModifiers?.lowercased() == "f", let onFindRequested = self.onFindRequested {

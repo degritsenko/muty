@@ -41,11 +41,6 @@ final class KnownHostsStore {
 struct KnownHostsSettingsView: View {
     let model: AppModel
     @ViewState private var store: KnownHostsStore
-    private struct ResultNotice: Identifiable {
-        let id = UUID()
-        let message: String
-    }
-    @ViewState private var notice: ResultNotice?
     @ViewState private var operationError: String?
     @ViewState private var query = ""
     private enum Row: Hashable {
@@ -72,12 +67,12 @@ struct KnownHostsSettingsView: View {
             } label: {
                 Image(systemName: open ? "chevron.down" : "chevron.right")
                     .font(.caption.bold()).frame(width: 16, height: 18).contentShape(Rectangle())
-            }
+            }.dialogTabStop()
             .buttonStyle(.plain)
             .accessibilityLabel(open ? "Collapse host keys" : "Expand host keys")
             Text(first.displayHost).lineLimit(1).help(first.hosts)
             Spacer()
-            if !markers.isEmpty { Text(markers).font(.caption).foregroundStyle(.orange) }
+            if !markers.isEmpty { Text(markers).font(.caption).foregroundStyle(.secondary) }
             Text(types).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(types)
         }
         .tag(Row.host(first.hosts))
@@ -86,7 +81,7 @@ struct KnownHostsSettingsView: View {
             ForEach(keys) { entry in
                 HStack {
                     Text(entry.algorithm).foregroundStyle(.secondary).help(entry.keyType)
-                    if let marker = entry.marker { Text(marker).foregroundStyle(.orange) }
+                    if let marker = entry.marker { Text(marker).foregroundStyle(.secondary) }
                     let fingerprint = Text(entry.fingerprint).font(.system(size: 11, design: .monospaced))
                     if selection == [.key(entry.id)] {
                         fingerprint.textSelection(.enabled)
@@ -114,24 +109,29 @@ struct KnownHostsSettingsView: View {
             HStack {
                 SettingsPageTitle("Host Keys")
                 Spacer()
-                Button("Import from OpenSSH…", action: importOpenSSH).disabled(model.readOnly)
+                Button("Import from OpenSSH…", action: importOpenSSH).dialogTabStop().disabled(model.readOnly)
                 Button("Refresh", systemImage: "arrow.clockwise") {
                     selection = []
                     operationError = nil
-                    notice = nil
                     store.reload()
-                }
+                }.dialogTabStop()
                 .labelStyle(.iconOnly)
                 .help("Refresh")
             }
             Text("muty uses its own known_hosts file. OpenSSH files are unchanged.")
                 .font(.caption).foregroundStyle(.secondary)
-            SettingsSearchField(placeholder: "Search host, [host]:port or fingerprint", text: $query)
+            SettingsSearchField(placeholder: "Search host, [host]:port or fingerprint", text: $query).dialogTabStop()
                 .frame(height: 24)
                 .help("For hashed hosts, enter the exact host name or [host]:port.")
             List(selection: $selection) {
                 ForEach(hosts, id: \.hosts) { host in
                     hostRows(host, keys: groups[host.hosts] ?? [])
+                }
+            }.dialogTabStop()
+            .contextMenu(forSelectionType: Row.self) { rows in
+                if !rows.isEmpty {
+                    Button("Remove…", role: .destructive) { remove(rows, from: visible) }
+                        .disabled(model.readOnly || store.error != nil)
                 }
             }
             .settingsList()
@@ -139,22 +139,12 @@ struct KnownHostsSettingsView: View {
                 Text("\(groups.count) hosts · \(visible.count) keys")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Show File") { NSWorkspace.shared.activateFileViewerSelecting([store.file]) }
-                Button("Remove Selected…", role: .destructive) { remove(from: visible) }
+                Button("Show File") { NSWorkspace.shared.activateFileViewerSelecting([store.file]) }.dialogTabStop()
+                Button("Remove Selected…", role: .destructive) { remove(selection, from: visible) }.dialogTabStop()
                     .disabled(selection.isEmpty || model.readOnly || store.error != nil)
             }
             if let error = operationError ?? store.error {
-                Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-            } else if let notice {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text(notice.message)
-                }
-                .font(.caption)
-                .task(id: notice.id) {
-                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                    if self.notice?.id == notice.id { self.notice = nil }
-                }
+                IssueLabel(error).font(.caption).textSelection(.enabled)
             }
         }.padding(SettingsStyle.pageInset)
         .onAppear { selection = []; store.reload(file: SSHNetworking.knownHostsFile) }
@@ -169,15 +159,14 @@ struct KnownHostsSettingsView: View {
             action: "Import") else { return }
         do {
             let source = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/known_hosts")
-            let count = try store.importFrom(source)
+            try store.importFrom(source)
             selection = []
             operationError = nil
-            notice = ResultNotice(message: count == 1 ? "1 host key imported." : "\(count) host keys imported.")
         } catch { operationError = error.localizedDescription }
     }
-    private func remove(from visible: [KnownHostEntry]) {
+    private func remove(_ rows: Set<Row>, from visible: [KnownHostEntry]) {
         let ids = Set(visible.compactMap { entry in
-            selection.contains(.host(entry.hosts)) || selection.contains(.key(entry.id)) ? entry.id : nil
+            rows.contains(.host(entry.hosts)) || rows.contains(.key(entry.id)) ? entry.id : nil
         })
         let count = ids.count
         guard !model.readOnly, count > 0, model.confirm("Remove Stored Host Keys?",
@@ -187,7 +176,6 @@ struct KnownHostsSettingsView: View {
             try store.remove(ids)
             selection = []
             operationError = nil
-            notice = ResultNotice(message: count == 1 ? "1 host key removed." : "\(count) host keys removed.")
         } catch { operationError = error.localizedDescription }
     }
 }

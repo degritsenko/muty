@@ -36,7 +36,7 @@ struct SFTPTransfersView: View {
     }
 
     private var canDismiss: Bool {
-        !browser.busy && !queue.running && !queue.paused && queue.items.allSatisfy(\.isFinished)
+        !queue.running && !queue.paused && queue.items.allSatisfy(\.isFinished)
     }
 
     private var copyingFolder: Bool {
@@ -65,11 +65,14 @@ struct SFTPTransfersView: View {
     }
     private var actionsDisabled: Bool { browser.busy || browser.removing || browser.disconnected }
     private var summary: String {
-        let directions = Set(queue.items.map { browser.localOnly ? ($0.isUpload ? "Copy → Right" : "Copy → Left") : ($0.isUpload ? "Local → Remote" : "Remote → Local") })
+        let directions = Set(queue.items.map { browser.localOnly ? ($0.isUpload ? "Copy →" : "← Copy") : ($0.isUpload ? "Upload" : "Download") })
         var counts = [directions.count == 1 ? directions.first! : "Transfers"]
         if copyingFolder {
             let count = browser.progress?.filesCopied ?? 0
             counts.append(count == 1 ? "1 file copied" : "\(count) files copied")
+            if let progress = browser.progress {
+                counts.append("Copying: " + (progress.name as NSString).lastPathComponent)
+            }
         } else if browser.localOnly && queue.items.count == 1 && queue.items.first?.atomicDirectory == true {
             counts.append("1 folder")
         } else {
@@ -101,80 +104,63 @@ struct SFTPTransfersView: View {
     }
 
     var body: some View {
-        let cleaningUp = browser.copyingFiles && !browser.canCancelOperation
         let showsItems = move != nil || (!items.isEmpty && !browser.transferStatusDismissed)
-        if showsItems || cleaningUp || queue.completionNotice != nil {
+        if showsItems {
             VStack(spacing: 4) {
-                if showsItems {
-                    HStack {
-                        let display = progress
-                        Text(display.summary).font(.caption).monospacedDigit()
-                        if move == nil && queue.paused { Text("Paused").font(.caption).foregroundStyle(.secondary) }
-                        Spacer()
-                        if let fraction = display.fraction, move != nil || queue.running {
-                            ProgressView(value: fraction).frame(width: 110)
-                        }
-                        if move == nil { copyControls }
-                        Button(expanded ? "Hide Details" : "Details") { expanded.toggle() }
-                        if move == nil && canDismiss {
-                            Button {
-                                browser.transferStatusDismissed = true
-                                expanded = false
-                            } label: { Image(systemName: "xmark") }
-                                .buttonStyle(.borderless)
-                                .help("Dismiss transfer status")
-                                .accessibilityLabel("Dismiss transfer status")
-                        }
-                        if move == nil && expanded {
-                            Button("Clear") { queue.clearFinished(includingInterrupted: true) }.disabled(browser.busy || !queue.canClear)
-                        }
+                HStack {
+                    let display = progress
+                    Text(display.summary).font(.caption).monospacedDigit().lineLimit(1).help(display.summary)
+                    if move == nil && queue.paused { Text("Paused").font(.caption).foregroundStyle(.secondary) }
+                    Spacer()
+                    if let fraction = display.fraction, move != nil || queue.running {
+                        ProgressView(value: fraction).frame(width: 110)
                     }
-                    if move == nil, copyingFolder, let progress = browser.progress {
-                        Text("Copying: " + (progress.name as NSString).lastPathComponent)
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    if move == nil {
+                        copyControls
+                    } else {
+                        Button("Cancel") { browser.cancel() }.disabled(!browser.canCancelOperation)
                     }
-                    if move == nil && !expanded && (queue.items.contains(where: { $0.state == .failed }) || !interrupted.isEmpty) {
-                        let error = queue.items.first(where: { $0.state != .cancelled && $0.error != nil })?.error
-                        Text(error?.split(whereSeparator: { $0.isNewline }).first.map(String.init) ?? "Some transfers need attention.")
-                            .font(.caption).foregroundStyle(.orange).lineLimit(2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(expanded ? "Hide Details" : "Details") { expanded.toggle() }
+                    if move == nil && canDismiss {
+                        Button {
+                            browser.transferStatusDismissed = true
+                            expanded = false
+                        } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.borderless)
+                            .help("Dismiss transfer status")
+                            .accessibilityLabel("Dismiss transfer status")
                     }
-                    if expanded {
-                        List(items, selection: $selectedTransferID) { item in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Image(systemName: browser.localOnly ? (item.isUpload ? "arrow.right" : "arrow.left") : (item.isUpload ? "arrow.up" : "arrow.down"))
-                                    Text((item.source as NSString).lastPathComponent).lineLimit(1).help(item.destination.isEmpty ? item.source : item.source + " → " + item.destination)
-                                    Spacer()
+                    if move == nil && expanded {
+                        Button("Clear") { queue.clearFinished(includingInterrupted: true) }.disabled(browser.busy || !queue.canClear)
+                    }
+                }
+                if expanded {
+                    List(items, selection: $selectedTransferID) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Image(systemName: browser.localOnly ? (item.isUpload ? "arrow.right" : "arrow.left") : (item.isUpload ? "arrow.up" : "arrow.down"))
+                                Text((item.source as NSString).lastPathComponent).lineLimit(1).help(item.destination.isEmpty ? item.source : item.source + " → " + item.destination)
+                                Spacer()
+                                if item.state == .failed && item.error == nil {
+                                    IssueLabel(status(item)).font(.caption)
+                                } else {
                                     Text(status(item)).font(.caption)
-                                    if move == nil && item.canRetry {
-                                        Button(item.state == .interrupted ? "Restart" : "Retry") { browser.retryTransfers(id: item.id) }
-                                            .disabled(actionsDisabled)
-                                            .help("Transfer this item from the beginning")
-                                    }
                                 }
-                                if item.state != .cancelled, let error = item.error {
-                                    Label(error, systemImage: "exclamationmark.triangle")
-                                        .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
-                                        .fixedSize(horizontal: false, vertical: true)
+                                if move == nil && item.canRetry {
+                                    Button(item.state == .interrupted ? "Restart" : "Retry") { browser.retryTransfers(id: item.id) }
+                                        .disabled(actionsDisabled)
+                                        .help("Transfer this item from the beginning")
                                 }
                             }
-                            .contentShape(Rectangle())
-                            .simultaneousGesture(TapGesture().onEnded { selectedTransferID = item.id })
-                        }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                            .persistentScrollIndicators()
-                            .frame(height: items.contains(where: { $0.error != nil }) ? 156 : 100)
-                    }
-                } else if cleaningUp {
-                    Text("Cleaning up…")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else if let notice = queue.completionNotice {
-                    Label(notice.message, systemImage: notice.kind == .warning ? "exclamationmark.triangle" : "checkmark.circle")
-                        .font(.caption)
-                        .foregroundStyle(notice.kind == .warning ? Color.orange : Color.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                            if item.state != .cancelled, let error = item.error {
+                                BrowserIssueRow(browser: browser, issue: BrowserIssue(error, isFailure: item.state == .failed))
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(TapGesture().onEnded { selectedTransferID = item.id })
+                    }.scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                        .persistentListScroller()
+                        .frame(height: 100)
                 }
             }.controlSize(.small)
                 .padding(.horizontal, 6).padding(.vertical, expanded ? 6 : 2)

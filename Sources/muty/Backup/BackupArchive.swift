@@ -37,7 +37,11 @@ struct BackupSettings: Codable {
     private let scrollback: Double
     private let pasteDelay: Int
     private let managerFontSize: Int
-    let localButtonSet: UUID?
+    private let localButtonSet: UUID?
+    private let localUsesBuiltInSet: Bool?
+    var localSelection: ButtonBarSelection {
+        localButtonSet.map(ButtonBarSelection.named) ?? (localUsesBuiltInSet == true ? .defaultSet : .automatic)
+    }
     private(set) var startupAction: String
     private(set) var startupIDs: [UUID]
 
@@ -52,7 +56,9 @@ struct BackupSettings: Codable {
         scrollback = defaults.object(forKey: "terminalScrollback") as? Double ?? 10000
         pasteDelay = MultilinePasteOptions.load().delayMilliseconds
         managerFontSize = defaults.object(forKey: "sessionManagerFontSize") as? Int ?? 12
-        localButtonSet = defaults.string(forKey: AppModel.localShellButtonBarKey).flatMap(UUID.init(uuidString:))
+        let local = defaults.string(forKey: AppModel.localShellButtonBarKey)
+        localButtonSet = local.flatMap(UUID.init(uuidString:))
+        localUsesBuiltInSet = local == ""
         startupAction = model.startupAction
         let available = Set(model.profiles.map(\.id))
         startupIDs = model.startupSessionIDs.filter { available.contains($0) }
@@ -166,7 +172,7 @@ enum BackupArchive {
             do {
                 plain = try AES.GCM.open(AES.GCM.SealedBox(combined: envelope.ciphertext),
                     using: ProtectedStorage.deriveKey(password: masterPassword, salt: envelope.salt), authenticating: aad)
-            } catch { throw MutyError("Wrong master password or damaged backup.") }
+            } catch { throw ProtectedStorage.UnlockFailure(message: "Wrong master password or damaged backup.") }
             // Encrypted payload must be a full backup, never another envelope.
             guard try decoder.decode(Header.self, from: plain).format == "muty.backup" else {
                 throw MutyError("Invalid encrypted backup payload.")

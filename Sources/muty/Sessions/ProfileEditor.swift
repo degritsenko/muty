@@ -31,7 +31,7 @@ struct ProfileEditor: View {
                 TextField(label + " starting folder", text: Binding(
                     get: { path.wrappedValue == "~" ? "~/" : path.wrappedValue ?? "~/" },
                     set: { path.wrappedValue = $0 }
-                ), prompt: Text("~/"))
+                ), prompt: Text("~/")).dialogTabStop()
                 Button("Choose…") {
                     let panel = NSOpenPanel()
                     panel.title = label + " starting folder"
@@ -53,7 +53,7 @@ struct ProfileEditor: View {
                     if panel.runModal() == .OK, let url = panel.url {
                         path.wrappedValue = url.path
                     }
-                }
+                }.dialogTabStop()
                 .accessibilityLabel("Choose " + label.lowercased() + " starting folder")
             }
         }
@@ -87,11 +87,11 @@ struct ProfileEditor: View {
                     HStack(spacing: 16) {
                         Picker("Protocol", selection: $profile.connectionType) {
                             ForEach(ConnectionType.allCases) { Text($0.title).tag($0) }
-                        }.labelsHidden()
+                        }.dialogTabStop().labelsHidden()
                         if profile.connectionType == .ssh && !profile.tunnelOnly {
-                            Toggle("SSH", isOn: $profile.sshEnabled)
+                            Toggle("SSH", isOn: $profile.sshEnabled).dialogTabStop()
                                 .disabled(profile.sshEnabled && !profile.sftpEnabled)
-                            Toggle("SFTP", isOn: $profile.sftpEnabled)
+                            Toggle("SFTP", isOn: $profile.sftpEnabled).dialogTabStop()
                                 .disabled(profile.sftpEnabled && !profile.sshEnabled)
                         }
                     }.toggleStyle(.checkbox)
@@ -99,13 +99,13 @@ struct ProfileEditor: View {
                 GridRow {
                     SettingsFieldLabel("Name")
                     HStack(spacing: 8) {
-                        TextField("Name", text: $profile.name).accessibilityLabel("Name")
+                        TextField("Name", text: $profile.name).dialogTabStop().accessibilityLabel("Name")
                         Button { profile.favorite.toggle() } label: {
                             Image(systemName: profile.favorite ? "star.fill" : "star")
                                 .foregroundStyle(profile.favorite ? Color.yellow : Color.secondary)
                                 .frame(width: 24, height: 24)
                                 .contentShape(Rectangle())
-                        }
+                        }.dialogTabStop()
                         .buttonStyle(.plain)
                         .accessibilityLabel("Favorite")
                         .accessibilityValue(profile.favorite ? "On" : "Off")
@@ -117,9 +117,9 @@ struct ProfileEditor: View {
                     GridRow {
                         SettingsFieldLabel("Host / IP")
                         HStack(spacing: 10) {
-                            TextField("Host / IP", text: $profile.host)
+                            TextField("Host / IP", text: $profile.host).dialogTabStop()
                             Text("Port").foregroundStyle(.secondary)
-                            TextField("Port", text: $port).frame(width: SettingsStyle.portWidth)
+                            TextField("Port", text: $port).dialogTabStop().frame(width: SettingsStyle.portWidth)
                         }
                     }
                     GridRow {
@@ -157,7 +157,7 @@ struct ProfileEditor: View {
                 SettingsFieldLabel("Method")
                 Picker("Method", selection: $profile.authentication) {
                     ForEach(AuthenticationMode.allCases) { Text($0.title).tag($0) }
-                }.labelsHidden()
+                }.dialogTabStop().labelsHidden()
             }
             if profile.authentication.supportsKey && profile.authentication.supportsPassword {
                 GridRow {
@@ -185,7 +185,7 @@ struct ProfileEditor: View {
                 } else {
                     GridRow {
                         SettingsFieldLabel("Username");
-                        TextField("Username", text: $profile.user).accessibilityLabel("Username")
+                        TextField("Username", text: $profile.user).dialogTabStop().accessibilityLabel("Username")
                     }
                 }
                 if profile.credentialID != nil || profile.savePassword {
@@ -209,7 +209,7 @@ struct ProfileEditor: View {
                                     if model.forgetSavedPassword(original) {
                                         profile.savePassword = false
                                     }
-                                }.disabled(model.readOnly)
+                                }.dialogTabStop().disabled(model.readOnly)
                             }
                         }
                     } else {
@@ -222,7 +222,7 @@ struct ProfileEditor: View {
             if profile.authentication.supportsKey && !profile.authentication.supportsPassword {
                 GridRow {
                     SettingsFieldLabel("Username")
-                    TextField("Username", text: $profile.user)
+                    TextField("Username", text: $profile.user).dialogTabStop()
                 }
                 GridRow {
                     SettingsFieldLabel("SSH Key")
@@ -254,7 +254,7 @@ struct ProfileEditor: View {
                 ) {
                     Text("Default").tag("")
                     ForEach(["Red", "Orange", "Yellow", "Green", "Blue", "Purple"], id: \.self) { Text($0).tag($0) }
-                }.labelsHidden()
+                }.dialogTabStop().labelsHidden()
                 Text("Icon").foregroundStyle(.secondary).padding(.leading, 12)
                 Picker("Session Icon", selection: Binding(
                     get: { profile.icon ?? "" },
@@ -264,7 +264,7 @@ struct ProfileEditor: View {
                     ForEach(SessionIcon.allCases) { icon in
                         Label { Text(icon.title) } icon: { CatalogIconView.image(icon.rawValue, fallback: "desktopcomputer") }.tag(icon.rawValue)
                     }
-                }.labelsHidden()
+                }.dialogTabStop().labelsHidden()
             }
         }
     }
@@ -276,17 +276,15 @@ struct ProfileEditor: View {
                     colorAndIconRow
                     GridRow {
                         SettingsFieldLabel("Button Bar")
-                        Picker("Button Bar", selection: Binding(
-                            get: { profile.buttonBarSet ?? "" },
-                            set: { profile.buttonBarSet = $0 }
-                        )) {
-                            Text("General").tag("")
+                        Picker("Button Bar", selection: $profile.buttonBarSet) {
+                            Text(buttonStore.document.automaticLabel).tag(String?.none)
+                            Text(ButtonBarSet.builtInName).tag(Optional(""))
                             if let value = profile.buttonBarSet, !value.isEmpty,
                                !buttonStore.document.sets.contains(where: { $0.id.uuidString == value }) {
-                                Text("Unavailable").tag(value)
+                                Text("Unavailable").tag(Optional(value))
                             }
-                            ForEach(buttonStore.document.sets) { item in Text(item.name).tag(item.id.uuidString) }
-                        }.labelsHidden()
+                            ForEach(buttonStore.document.sets) { item in Text(item.name).tag(Optional(item.id.uuidString)) }
+                        }.dialogTabStop().labelsHidden()
                     }
                     GridRow {
                         SettingsFieldLabel("Terminal Theme")
@@ -297,7 +295,7 @@ struct ProfileEditor: View {
                         ) {
                             Text("Inherit from Settings").tag("")
                             ForEach(TerminalColorScheme.allCases) { Text($0.name).tag($0.rawValue) }
-                        }.labelsHidden()
+                        }.dialogTabStop().labelsHidden()
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 TerminalThemePreview(
@@ -309,7 +307,7 @@ struct ProfileEditor: View {
             .settingsGroup()
             if profile.connectionType.usesSSH {
                 Text("Description").font(.headline)
-                TextEditor(text: $profile.description)
+                TextEditor(text: $profile.description).dialogTabStop()
                     .font(.body)
                     .scrollContentBackground(.hidden)
                     .frame(minHeight: 64)
@@ -336,7 +334,7 @@ struct ProfileEditor: View {
                     Text("Connection").tag("Connection")
                     Text("Appearance").tag("Appearance")
                     Text("Port Forwarding").tag("Port Forwarding")
-                }
+                }.dialogTabStop()
                 .labelsHidden().pickerStyle(.segmented)
                 .fixedSize().frame(maxWidth: .infinity)
             }
@@ -361,13 +359,13 @@ struct ProfileEditor: View {
             Divider()
             HStack {
                 if let error {
-                    Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
+                    IssueLabel(error).font(.callout).textSelection(.enabled)
                         .lineLimit(3).help(error)
                 } else {
                     Text(saveHint).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).fixedSize()
+                Button("Cancel") { dismiss() }.dialogTabStop().keyboardShortcut(.cancelAction).fixedSize()
                 Button("Save") {
                     do {
                         var updated = profile
@@ -385,15 +383,10 @@ struct ProfileEditor: View {
                             catch { page = "Connection"; throw error }
                         }
                         if let onSave { guard try onSave(updated) else { return } }
-                        else {
-                            try model.save(updated, password: "", reuse: false)
-                            if draft.fromTemporaryTab {
-                                model.operationStatus = "Session saved. The current tab remains temporary."
-                            }
-                        }
+                        else { try model.save(updated, password: "", reuse: false) }
                         dismiss()
                     } catch { self.error = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction).fixedSize()
+                }.dialogTabStop().keyboardShortcut(.defaultAction).fixedSize()
             }
         }
         .padding(SettingsStyle.pageInset)

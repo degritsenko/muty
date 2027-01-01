@@ -2,23 +2,46 @@ import SwiftUI
 import QuickLook
 import UniformTypeIdentifiers
 
+struct BrowserIssueRow: View {
+    let browser: SFTPBrowserModel
+    let issue: BrowserIssue
+    var dismiss: (() -> Void)?
+
+    var body: some View {
+        let editor = browser.blockedEditorPath(for: issue.message)
+        HStack(spacing: 6) {
+            IssueLabel(issue.message, isFailure: issue.isFailure)
+                .font(.caption).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(issue.message)
+            Spacer(minLength: 0)
+            if let editor {
+                Button("Open Editor") { browser.activateBlockedEditor(for: issue.message) }
+                    .help(editor)
+            }
+            if let dismiss {
+                Button(action: dismiss) { Image(systemName: "xmark") }
+                    .buttonStyle(.plain).help("Dismiss").accessibilityLabel("Dismiss")
+            }
+        }.controlSize(.small)
+    }
+}
+
 struct SFTPBrowserView: View {
     let browser: SFTPBrowserModel
     let endpoint: String
     var visible = true
     var watchDirectories: Bool?
     @ViewState private var previewItem: (file: BrowserFile, localText: TextPreviewContent?)?
-    @ViewState private var visibleOperationID: UUID?
-    @ViewState private var statusShownAt: ContinuousClock.Instant?
     var body: some View {
         VStack(spacing: 0) {
             GeometryReader { geometry in
                     ScrollView(.horizontal) {
                         HSplitView {
-                            SFTPFilePane(browser: browser, pane: browser.left, remote: false, title: browser.leftTitle, visible: visible, watchDirectories: watchDirectories ?? visible, previewItem: $previewItem)
+                            SFTPFilePane(browser: browser, pane: browser.left, remote: false, title: browser.localOnly ? "Pane 1" : "Local", visible: visible, watchDirectories: watchDirectories ?? visible, previewItem: $previewItem)
                                 .id(ObjectIdentifier(browser.left))
                                 .background(SFTPDividerCursor(enabled: visible))
-                            SFTPFilePane(browser: browser, pane: browser.right, remote: true, title: browser.localOnly ? browser.rightTitle : endpoint, visible: visible, watchDirectories: watchDirectories ?? visible, previewItem: $previewItem)
+                            SFTPFilePane(browser: browser, pane: browser.right, remote: true, title: browser.localOnly ? "Pane 2" : endpoint, visible: visible, watchDirectories: watchDirectories ?? visible, previewItem: $previewItem)
                                 .id(ObjectIdentifier(browser.right))
                         }
                         .frame(width: max(640, geometry.size.width), height: geometry.size.height)
@@ -27,51 +50,6 @@ struct SFTPBrowserView: View {
                     .persistentScrollIndicators()
                 }
             SFTPTransfersView(queue: browser.transferQueue, browser: browser)
-            if browser.disconnected || (!browser.transferQueue.running && visibleOperationID == browser.operationID) {
-            Divider()
-            HStack(spacing: 10) {
-                if browser.disconnected { Text("SSH connection ended").foregroundStyle(.secondary) }
-                else if browser.busy || browser.removing {
-                    if let progress = browser.progress {
-                        Text(progress.name).lineLimit(1).truncationMode(.middle)
-                        if let total = progress.total, total > 0 {
-                            ProgressView(value: min(Double(progress.bytes) / Double(total), 1)).frame(width: 110)
-                            Text(Self.bytes(progress.bytes) + " / " + Self.bytes(total)).monospacedDigit()
-                        } else { ProgressView().controlSize(.small) }
-                    } else { ProgressView().controlSize(.small); Text(browser.removing ? "Removing… " + browser.removalPath : browser.status).lineLimit(1).truncationMode(.middle) }
-                    Spacer(minLength: 4)
-                    if browser.canCancelOperation { Button("Cancel") { browser.cancel() } }
-                } else { Text(browser.status).foregroundStyle(.secondary); Spacer(minLength: 0) }
-            }.font(.system(size: 11)).controlSize(.small).padding(.horizontal, 8).frame(height: 24)
-            }
-            if browser.skippedRemoteNames > 0 && !browser.disconnected {
-                Label("Some files are hidden because their names are not valid UTF-8.", systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
-            }
-            if let notice = browser.temporaryNotice {
-                Label(notice, systemImage: "info.circle")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let error = browser.error ?? browser.moveCleanupNotice {
-                HStack {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                    Text(error).font(.caption).textSelection(.enabled)
-                        .help(browser.blockedEditorPath ?? error)
-                    Spacer()
-                    if browser.blockedEditorPath != nil {
-                        Button("Open Editor") { browser.activateBlockedEditor() }
-                    }
-                    if browser.moveCleanupNotice != nil {
-                        Button("Retry Cleanup") { browser.retryMoveCleanup() }.disabled(!browser.canRetryMoveCleanup)
-                        Button("Keep Copy") { browser.keepMoveCopy() }.disabled(browser.busy)
-                    } else {
-                        Button { browser.error = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain)
-                    }
-                }.padding(8).background(Color.orange.opacity(0.1))
-            }
         }
         .disabled(previewItem != nil)
         .overlay {
@@ -91,26 +69,6 @@ struct SFTPBrowserView: View {
             if disconnected, previewItem?.localText == nil { previewItem = nil }
         }
         .onAppear { browser.start() }
-        .task(id: browser.busy || browser.removing ? browser.operationID : nil) {
-            let operationID = browser.operationID
-            if browser.busy || browser.removing {
-                visibleOperationID = nil
-                statusShownAt = nil
-                do { try await Task.sleep(for: .milliseconds(400)) }
-                catch { return }
-                guard !Task.isCancelled, browser.operationID == operationID, browser.busy || browser.removing else { return }
-                statusShownAt = ContinuousClock.now
-                visibleOperationID = operationID
-            } else {
-                if visibleOperationID == operationID, let shownAt = statusShownAt {
-                    do { try await ContinuousClock().sleep(until: shownAt.advanced(by: .milliseconds(600))) }
-                    catch { return }
-                }
-                guard !Task.isCancelled else { return }
-                visibleOperationID = nil
-                statusShownAt = nil
-            }
-        }
     }
     static func freeSpace(_ value: UInt64) -> String {
         guard value >= 1_000_000_000 else { return value == 0 ? "0 B" : bytes(value) }
@@ -141,6 +99,28 @@ private struct ShowTransfersButton: View {
     }
 }
 
+private struct PaneNoticeTimeout: ViewModifier {
+    let dismiss: () -> Void
+    @ViewState private var deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    @ViewState private var pausedAt: ContinuousClock.Instant?
+
+    func body(content: Content) -> some View {
+        content.contentShape(Rectangle())
+            .onHover { inside in
+                if inside { pausedAt = .now }
+                else if let pausedAt {
+                    deadline += pausedAt.duration(to: .now)
+                    self.pausedAt = nil
+                }
+            }
+            .task(id: deadline) {
+                do { try await ContinuousClock().sleep(until: deadline) }
+                catch { return }
+                if pausedAt == nil && !Task.isCancelled { dismiss() }
+            }
+    }
+}
+
 private struct SFTPFilePane: View {
     @ViewState private var spaceRefreshID = UUID()
     static let dragType = "local.muty.sftp-items"
@@ -153,6 +133,9 @@ private struct SFTPFilePane: View {
     @ViewState private var previewURL: URL?
     @ViewState private var pendingPreview: BrowserFile?
     @Binding var previewItem: (file: BrowserFile, localText: TextPreviewContent?)?
+    @ViewState private var visibleOperationID: UUID?
+    @ViewState private var dismissedTransferProblem: UUID?
+    private var operationID: UUID? { browser.paneOperationID(remote: remote) }
     @ViewState private var smbDirectory: String?
     private var isLocalPane: Bool { browser.localOnly || !remote }
     private var isSMBVolume: Bool { isLocalPane && smbDirectory == directory }
@@ -161,6 +144,7 @@ private struct SFTPFilePane: View {
     @FocusState private var filterFocused: Bool
     @ViewState private var files: [BrowserFile] = []
     @ViewState private var visibleFileCount = 0
+    @ViewState private var dismissedSkippedNames = false
     @ViewState private var positions = FolderScrollPositions()
     @ViewState private var tableIdentifier = NSUserInterfaceItemIdentifier(UUID().uuidString)
     private struct NewItem: Identifiable {
@@ -178,7 +162,6 @@ private struct SFTPFilePane: View {
     @ViewState private var typeSearch = ""
     @ViewState private var lastTypedAt: TimeInterval = 0
     @ViewState private var focusTarget: String?
-    @ViewState private var linkSortRevision: UInt64?
     @ViewState private var directoryFocusRequest: String?
     @ViewState private var focusRequest: UUID?
 
@@ -202,7 +185,81 @@ private struct SFTPFilePane: View {
         let missingRename = renaming.flatMap { original in files.contains(where: { $0.id == original.id }) ? nil : original }
         return [parentEntry, missingRename].compactMap { $0 } + files
     }
-    private var paneFooter: some View {
+    private func timedIssue(_ issue: BrowserIssue, dismiss: @escaping () -> Void) -> some View {
+        BrowserIssueRow(browser: browser, issue: issue, dismiss: dismiss)
+            .modifier(PaneNoticeTimeout(dismiss: dismiss))
+    }
+
+    private var operationProgress: some View {
+        HStack(spacing: 6) {
+            if remote && browser.removing {
+                ProgressView().controlSize(.mini)
+                Text("Removing… " + browser.removalPath).truncationMode(.middle)
+            } else if browser.copyingFiles && !browser.canCancelOperation {
+                ProgressView().controlSize(.mini)
+                Text("Cleaning up…")
+            } else if let progress = browser.progress {
+                Text(progress.name).truncationMode(.middle).help(progress.name)
+                if let total = progress.total, total > 0 {
+                    ProgressView(value: min(Double(progress.bytes) / Double(total), 1)).frame(width: 60)
+                    Text(SFTPBrowserView.bytes(progress.bytes) + " / " + SFTPBrowserView.bytes(total)).monospacedDigit()
+                } else {
+                    ProgressView().controlSize(.mini)
+                }
+            } else {
+                ProgressView().controlSize(.mini)
+                Text(browser.status)
+            }
+            Spacer(minLength: 0)
+            if browser.canCancelOperation && browser.moveProgress == nil {
+                Button("Cancel") { browser.cancel() }.fixedSize()
+            }
+        }.font(.caption)
+    }
+
+    @ViewBuilder private var paneFooter: some View {
+        if let operationID, visibleOperationID == operationID {
+            operationProgress
+        } else if let issue = pane.issue {
+            timedIssue(issue) {
+                if pane.issue?.id == issue.id { pane.issue = nil }
+            }.id(issue.id)
+        } else if renaming != nil, let creationError {
+            timedIssue(BrowserIssue(creationError)) { self.creationError = nil }.id(creationError)
+        } else if !remote, let issue = browser.moveIssue {
+            HStack(spacing: 6) {
+                BrowserIssueRow(browser: browser, issue: issue)
+                Button("Retry Cleanup") { browser.retryMoveCleanup() }.disabled(!browser.canRetryMoveCleanup)
+                Button("Keep Copy") { browser.keepMoveCopy() }.disabled(browser.busy)
+            }.controlSize(.small)
+        } else if remote, let warning = browser.cleanupWarning {
+            BrowserIssueRow(browser: browser, issue: BrowserIssue(warning, isFailure: false)) {
+                browser.cleanupWarning = nil
+            }
+        } else if remote && browser.disconnected {
+            Text("SSH connection ended").font(.caption).foregroundStyle(.secondary)
+        } else if let notice = pane.temporaryNotice {
+            Label(notice, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading).help(notice)
+                .modifier(PaneNoticeTimeout { pane.temporaryNotice = nil }).id(notice)
+        } else if remote, let notice = browser.transferQueue.completionNotice {
+            Label(notice.message, systemImage: notice.kind == .warning ? "exclamationmark.triangle" : "checkmark.circle")
+                .font(.caption).foregroundStyle(notice.kind == .warning ? Color.secondary : Color.primary)
+                .frame(maxWidth: .infinity, alignment: .leading).help(notice.message)
+                .modifier(PaneNoticeTimeout { browser.transferQueue.completionNotice = nil }).id(notice.message)
+        } else if remote && browser.skippedRemoteNames > 0 && !dismissedSkippedNames {
+            let warning = BrowserIssue("Some files are hidden because their names are not valid UTF-8.", isFailure: false)
+            timedIssue(warning) { dismissedSkippedNames = true }.id(browser.skippedRemoteNames)
+        } else if remote && !browser.transferStatusDismissed && browser.moveProgress == nil,
+                  let problem = browser.transferQueue.firstProblem, problem.id != dismissedTransferProblem {
+            let issue = BrowserIssue(problem.error ?? "Some transfers need attention.", isFailure: problem.state == .failed)
+            timedIssue(issue) { dismissedTransferProblem = problem.id }.id(problem.id)
+        } else {
+            paneStatistics
+        }
+    }
+
+    private var paneStatistics: some View {
         let ids = selection.wrappedValue
         var count = 0
         var total: UInt64? = nil
@@ -267,6 +324,9 @@ private struct SFTPFilePane: View {
     private var unavailable: Bool { browser.busy || (!remote && browser.loadingLocal) || (remote && (browser.disconnected || browser.remotePath.isEmpty)) }
     private var navigationUnavailable: Bool { !browser.canBrowse || (!remote && browser.loadingLocal) || (remote && (browser.disconnected || browser.remotePath.isEmpty)) }
 
+    private var copyAction: String { browser.copyAction(fromRemote: remote) }
+    private var transferArrow: String { remote ? "arrow.left" : "arrow.right" }
+
     private var fileActions: some View {
         HStack(spacing: 6) {
             Button { newItem(file: true) } label: { Label("New file", systemImage: "doc.badge.plus") }
@@ -274,15 +334,15 @@ private struct SFTPFilePane: View {
             Button { newItem(file: false) } label: { Label("New folder", systemImage: "folder.badge.plus") }
                 .labelStyle(.iconOnly).buttonStyle(PanelIconStyle()).help("New folder (⌘⇧N)").disabled(unavailable || !browser.canBrowse)
             Divider().frame(height: 16)
-            Button("Copy", systemImage: remote ? "arrow.left" : "arrow.right") {
+            Button(copyAction, systemImage: transferArrow) {
                 transfer(selection.wrappedValue)
             }
-            .help("Copy selected items to the other pane (F5, or Fn+F5)")
+            .help(copyAction + " selected items (F5, or Fn+F5)")
             .disabled(!canCopyToOtherPane)
-            Button("Move", systemImage: remote ? "arrow.left" : "arrow.right") {
+            Button("Move", systemImage: transferArrow) {
                 browser.moveSelection(remote: remote)
             }
-            .help("Move selected items to the other pane (F6, or Fn+F6)")
+            .help("Move selected items (F6, or Fn+F6)")
             .disabled(!canMoveToOtherPane)
             if browser.bookmarkDestination(remote: remote) != nil {
                 SFTPBookmarksMenu(browser: browser, remote: remote)
@@ -347,7 +407,7 @@ private struct SFTPFilePane: View {
                 Menu("Open With") {
                     ForEach(NSWorkspace.shared.urlsForApplications(toOpen: URL(fileURLWithPath: file.path)), id: \.self) { application in
                         Button(application.deletingPathExtension().lastPathComponent) {
-                            NSWorkspace.shared.open([URL(fileURLWithPath: file.path)], withApplicationAt: application, configuration: NSWorkspace.OpenConfiguration())
+                            openLocalFile(file, with: application)
                         }
                     }
                 }
@@ -371,10 +431,10 @@ private struct SFTPFilePane: View {
         Button("Cut") { browser.copyFiles(ids, remote: remote, cut: true) }.disabled(navigationUnavailable)
             .keyboardShortcut("x")
         Divider()
-        Button("Copy to " + browser.copyDestinationTitle(remote: !remote)) { transfer(ids) }
+        Button(copyAction, systemImage: transferArrow) { transfer(ids) }
             .disabled(browser.busy || browser.removing || browser.disconnected || browser.remotePath.isEmpty)
             .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF5FunctionKey)!)), modifiers: [])
-        Button("Move to " + browser.copyDestinationTitle(remote: !remote)) {
+        Button("Move", systemImage: transferArrow) {
             selection.wrappedValue = ids
             browser.moveSelection(remote: remote)
         }
@@ -485,6 +545,7 @@ private struct SFTPFilePane: View {
                                 // Ignore temporary window deactivation while the Rename menu closes.
                                 if eventNumber >= 0 { dismissRename() }
                             })
+                            .onChange(of: creationName) { creationError = nil }
                             .accessibilityLabel("Rename item")
                     } else {
                         TruncatedFileName(name: file.name)
@@ -505,22 +566,36 @@ private struct SFTPFilePane: View {
         }
     }
 
+    private func openLocalFile(_ file: BrowserFile, with application: URL? = nil) {
+        let url = URL(fileURLWithPath: file.path)
+        let source = pane
+        source.issue = nil
+        if let application {
+            NSWorkspace.shared.open([url], withApplicationAt: application, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                guard let error else { return }
+                DispatchQueue.main.async { source.report(error) }
+            }
+        } else if !NSWorkspace.shared.open(url) {
+            source.issue = BrowserIssue("Couldn’t open “" + file.name + "”.")
+        }
+    }
+
     private func openSelection(_ ids: Set<String>) {
         guard creationID == nil, !navigationUnavailable, ids.count == 1, let file = rows.first(where: { ids.contains($0.id) }) else { return }
         if (browser.localOnly || !remote) && file.isSymlink {
             var directory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: file.path, isDirectory: &directory) else {
-                browser.showUnavailableLink(file.name)
+                pane.showUnavailableLink(file.name)
                 return
             }
             if directory.boolValue { enterDirectory(file) }
             else if !unavailable {
-                if browser.localOnly { NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) }
+                if browser.localOnly { openLocalFile(file) }
                 else { browser.openLocalEditor(file, readOnly: false) }
             }
         } else if file.linkTarget == .file { browser.previewRemoteLink(file) }
         else if file.isDirectory || file.isSymlink { enterDirectory(file) }
-        else if browser.localOnly && !unavailable { NSWorkspace.shared.open(URL(fileURLWithPath: file.path)) }
+        else if browser.localOnly && !unavailable { openLocalFile(file) }
         else if !unavailable { if remote { browser.openEditor(file, readOnly: false) } else { browser.openLocalEditor(file, readOnly: false) } }
     }
 
@@ -529,7 +604,7 @@ private struct SFTPFilePane: View {
             if browser.localOnly {
                 HStack(spacing: 8) {
                     BrowserLocationsMenu(directory: directory, visible: visible, active: browser.activePaneRemote == remote,
-                                         isSMBVolume: isSMBVolume, navigate: navigate)
+                                         isSMBVolume: isSMBVolume, navigate: { navigate($0) })
                         .disabled(!browser.canBrowse || (remote && browser.disconnected))
                     Spacer(minLength: 0)
                     ViewThatFits(in: .horizontal) {
@@ -566,8 +641,8 @@ private struct SFTPFilePane: View {
                     completions: { parent, prefix in
                         try await browser.directoryCompletions(parent: parent, prefix: prefix, remote: remote)
                     },
-                    directory: directory,
-                    label: browser.localOnly ? (remote ? "Right directory" : "Left directory") : (remote ? "Remote directory" : "Local directory"),
+                    directory: directory, retryPath: pane.issue?.retryPath,
+                    label: browser.localOnly ? title + " directory" : (remote ? "Remote directory" : "Local directory"),
                     active: visible && browser.activePaneRemote == remote && creationID == nil,
                     highlightPane: browser.localOnly && visible && browser.activePaneRemote == remote,
                     request: browser.pathFocusRequest,
@@ -577,7 +652,10 @@ private struct SFTPFilePane: View {
                         filterFocused = false
                     },
                     navigate: navigate,
-                    restoreFocus: { focusRequest = UUID() }
+                    restoreFocus: {
+                        if pane.issue?.retryPath != nil { pane.issue = nil }
+                        focusRequest = UUID()
+                    }
                 )
                 Menu {
                     ForEach(browser.directoryHistory(remote: remote), id: \.position) { item in
@@ -616,10 +694,10 @@ private struct SFTPFilePane: View {
                 .frame(height: 24)
             }
             fileTable
-            .persistentScrollIndicators(stableOutlineLayout: true)
+            .scrollIndicators(.visible, axes: .vertical)
             .overlay {
                 if files.isEmpty, creationID == nil, !directory.isEmpty,
-                   !browser.busy, (!remote || !browser.disconnected), browser.error == nil,
+                   !browser.busy, (!remote || !browser.disconnected), pane.issue == nil,
                    remote || !browser.loadingLocal {
                     VStack(spacing: 8) {
                         Text(!pane.nameFilter.isEmpty ? "No matching files" :
@@ -632,7 +710,7 @@ private struct SFTPFilePane: View {
                 }
             }
             .background(SFTPTableConfiguration(positions: positions, remote: remote, tableIdentifier: tableIdentifier, rowIDs: rows.map(\.id),
-                                                linkSortRevision: linkSortRevision, focusTarget: focusTarget, focusRequest: focusRequest,
+                                                focusTarget: focusTarget, focusRequest: focusRequest,
                                                 focusTable: creationID == nil,
                                                 canFocus: { visible && browser.activePaneRemote == remote },
                                                 editActions: [
@@ -701,16 +779,24 @@ private struct SFTPFilePane: View {
                 return .handled
             }
             .onKeyPress(phases: .down, action: handleTableKey)
-            if renaming != nil, let creationError {
-                Text(creationError).font(.caption).foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
             paneFooter
+                .lineLimit(1)
+                .buttonStyle(.borderless)
                 .frame(height: 16)
                 .contentShape(Rectangle())
                 .contextMenu { if creationID == nil { directoryMenu } }
         }
         .padding(8).frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: browser.transferQueue.running) { _, running in
+            if running { dismissedTransferProblem = nil }
+        }
+        .task(id: operationID) {
+            visibleOperationID = nil
+            guard let operationID else { return }
+            do { try await Task.sleep(for: .seconds(3)) }
+            catch { return }
+            if !Task.isCancelled { visibleOperationID = operationID }
+        }
         .simultaneousGesture(TapGesture().onEnded { browser.activePaneRemote = remote })
         .onChange(of: creationID != nil || previewItem != nil || previewURL != nil, initial: true) { _, blocked in
             pane.blocksPaneCommands = blocked
@@ -782,7 +868,6 @@ private struct SFTPFilePane: View {
             focusRequest = UUID()
         }
         .onChange(of: pane.filesRevision, initial: true) {
-            linkSortRevision = pane.resolvedLinksRevision
             updateFiles(pane.files)
         }
         .onChange(of: browser.showHidden) { _, _ in updateFiles(pane.files) }
@@ -792,7 +877,9 @@ private struct SFTPFilePane: View {
             directoryFocusRequest = directory
             DispatchQueue.main.async { restoreDirectoryFocus() }
         }
+        .onChange(of: browser.skippedRemoteNames) { dismissedSkippedNames = false }
         .onChange(of: directory) { _, value in
+            dismissedSkippedNames = false
             pendingPreview = nil
             clearCreation()
             revealedCreatedPath = nil
@@ -869,7 +956,11 @@ private struct SFTPFilePane: View {
         }
     }
 
-    private func navigate(_ value: String) { if remote { browser.navigateRemote(value) } else { browser.navigateLocal(value) } }
+    private func navigate(_ value: String, typed: Bool = false) {
+        if typed { pane.issue = nil }
+        if remote { browser.navigateRemote(value, typed: typed) }
+        else { browser.navigateLocal(value, typed: typed) }
+    }
     private func home() { if remote { browser.goRemoteHome() } else { browser.localHome() } }
     private func newItem(file: Bool) {
         guard !unavailable, !creating else { return }
@@ -884,20 +975,21 @@ private struct SFTPFilePane: View {
             Text(request.isDirectory ? "New Folder" : "New File").font(.headline)
             TextField("Name", text: $creationName)
                 .textFieldStyle(.roundedBorder)
-                .focused($nameFocused)
+                .dialogTabStop($nameFocused)
                 .disabled(creating)
                 .onChange(of: creationName) { creationError = nil }
             if let creationError {
-                Text(creationError).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                IssueLabel(creationError)
+                    .fixedSize(horizontal: false, vertical: true)
             } else if !creationName.isEmpty && !BrowserFile.validName(creationName) {
-                Text("Choose a name other than . or .. without / or NUL.").foregroundStyle(.red)
+                Text("Choose a name other than . or .. without / or NUL.").foregroundStyle(.secondary)
             }
             HStack {
                 Spacer()
-                Button("Cancel", action: cancelCreation)
+                Button("Cancel", action: cancelCreation).dialogTabStop()
                     .keyboardShortcut(.cancelAction)
                     .disabled(creating)
-                Button("Create", action: submitCreation)
+                Button("Create", action: submitCreation).dialogTabStop()
                     .keyboardShortcut(.defaultAction)
                     .disabled(creating || unavailable || !BrowserFile.validName(creationName))
             }
@@ -922,6 +1014,7 @@ private struct SFTPFilePane: View {
         clearCreation()
         browser.activePaneRemote = remote
         filterFocused = false
+        pane.issue = nil
         renaming = file
         creationName = file.name
         selection.wrappedValue = [file.id]
@@ -984,7 +1077,7 @@ private struct SFTPFilePane: View {
                 creating = false
                 if original != nil && !returnFocusAfterCreation {
                     dismissRename()
-                    browser.error = error.localizedDescription
+                    pane.report(error)
                     return
                 }
                 creationError = error.localizedDescription
@@ -999,11 +1092,12 @@ private struct SFTPFilePane: View {
         Task {
             do {
                 let details = try await browser.properties(file, remote: remote)
+                pane.issue = nil
                 properties = FilePropertiesSnapshot(
                     directory: location, file: details.file, attributes: details.attributes,
                     target: details.target.map { BrowserFile.absoluteLinkTarget($0, link: file.path) }
                 )
-            } catch { browser.error = error.localizedDescription }
+            } catch { pane.report(error) }
         }
     }
 
@@ -1114,7 +1208,7 @@ private struct SFTPFilePane: View {
     }
     private func drop(_ providers: [NSItemProvider]) -> Bool {
         guard creationID == nil, !browser.busy, remote || !browser.loadingLocal, !browser.disconnected, !browser.remotePath.isEmpty, !providers.isEmpty else { return false }
-        let model = browser
+        let model = browser, target = pane
         let expectedLocal = browser.localPath, expectedRemote = browser.remotePath
         if remote {
             let batch = SFTPDropBatch(), group = DispatchGroup()
@@ -1129,17 +1223,24 @@ private struct SFTPFilePane: View {
                 }
             }
             group.notify(queue: .main) { [weak model] in
-                guard model?.remotePath == expectedRemote, model?.localPath == expectedLocal else { model?.error = "Directory changed. Drop the files again."; return }
+                guard model?.right === target, model?.remotePath == expectedRemote, model?.localPath == expectedLocal else {
+                    target.issue = BrowserIssue("Directory changed. Drop the files again.")
+                    return
+                }
                 let value = batch.result()
-                if value.failed { model?.error = "Some dropped files could not be read." }
-                else { model?.upload(value.urls) }
+                if value.failed { target.issue = BrowserIssue("Some dropped files could not be read.") }
+                else { model?.upload(value.urls, dropped: true) }
             }
         } else {
             for provider in providers {
                 provider.loadDataRepresentation(forTypeIdentifier: Self.dragType) { [weak model] data, _ in
-                    guard let data else { return }
                     DispatchQueue.main.async {
-                        guard model?.localPath == expectedLocal, model?.remotePath == expectedRemote else { model?.error = "Directory changed. Drop the files again."; return }
+                        guard let data else { target.issue = BrowserIssue("Couldn’t read the dropped files."); return }
+                        guard model?.left === target, model?.localPath == expectedLocal, model?.remotePath == expectedRemote else {
+                            target.issue = BrowserIssue("Directory changed. Drop the files again.")
+                            return
+                        }
+                        target.issue = nil
                         model?.acceptRemoteDrag(data)
                     }
                 }

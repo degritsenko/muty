@@ -382,7 +382,10 @@ final class LibSSHDriver: @unchecked Sendable {
             let methods = UInt32(ssh_userauth_list(session, nil))
             let passwordAllowed = methods & SSH_AUTH_METHOD_PASSWORD != 0
             let interactiveAllowed = !interactiveUnavailable && methods & SSH_AUTH_METHOD_INTERACTIVE != 0
-            if interactiveAllowed && (!passwordAllowed || attempts > 0) {
+            // After a stale saved password, offer one ordinary password retry
+            // before switching to a server-defined challenge that cannot be saved.
+            let retryPassword = attempts == 1 && (profile.savePassword || profile.credentialID != nil)
+            if interactiveAllowed && (!passwordAllowed || (attempts > 0 && !retryPassword)) {
                 switch try authenticateInteractive(rejected: attempts > 0, prefix: prefix) {
                 case .success(let authentication): return authentication
                 case .rejected: attempts += 1

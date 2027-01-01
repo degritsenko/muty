@@ -1,28 +1,46 @@
 import SwiftUI
 
+struct IssueLabel: View {
+    let message: String
+    let isFailure: Bool
+
+    init(_ message: String, isFailure: Bool = true) {
+        self.message = message
+        self.isFailure = isFailure
+    }
+
+    var body: some View {
+        if isFailure {
+            Text(message).foregroundStyle(.primary).accessibilityLabel("Error, \(message)")
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "exclamationmark.triangle").accessibilityLabel("Warning")
+                Text(message)
+            }.foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct OperationNotice {
     enum Kind { case progress, success, warning }
     let message: String
     let kind: Kind
-    var logURL: URL? = nil
 }
 
 struct OperationStatusView: View {
     let model: AppModel
     var body: some View {
-        if let status = model.operationStatus {
+        if let notice = model.operationNotice, notice.kind != .success {
             HStack(alignment: .top, spacing: 10) {
-                switch model.operationNotice?.kind ?? .success {
-                case .progress: ProgressView().controlSize(.small).accessibilityLabel("In progress")
-                case .success: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityLabel("Completed")
-                case .warning: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityLabel("Completed with warnings")
+                if notice.kind == .progress {
+                    ProgressView().controlSize(.small).accessibilityLabel("In progress")
+                } else {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.secondary).accessibilityLabel("Completed with warnings")
                 }
-                Text(status).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(notice.message).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(notice.kind == .warning ? Color.secondary : .primary)
                 Spacer(minLength: 4)
-                if let url = model.operationNotice?.logURL {
-                    Button("Open Log") { model.openSessionLog(url) }.controlSize(.small)
-                }
-                Button { model.operationStatus = nil } label: { Image(systemName: "xmark") }
+                Button { model.operationNotice = nil } label: { Image(systemName: "xmark") }.dialogTabStop()
                     .buttonStyle(.plain).help("Dismiss status")
             }
             .padding(12).frame(maxWidth: 600)

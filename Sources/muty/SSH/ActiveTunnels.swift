@@ -37,9 +37,9 @@ final class ActiveTunnelManager {
             throw MutyError("A tunnel is already listening on this address and port.")
         }
     }
-    func change(_ id: UUID, start: Bool) async {
+    func change(_ id: UUID, start: Bool, rememberForReconnect: Bool = true) async {
         guard !busy, !ended, let i = entries.firstIndex(where: { $0.id == id }), entries[i].active != start else { return }
-        entries[i].reconnectEnabled = start
+        if rememberForReconnect { entries[i].reconnectEnabled = start }
         var rule = entries[i].rule; rule.enabled = true
         busy = true; entries[i].failure = nil; entries[i].state = start ? "Starting…" : "Stopping…"
         defer { busy = false }
@@ -56,13 +56,22 @@ final class ActiveTunnelManager {
             }
         }
     }
-    func remove(_ id: UUID) async {
-        guard !busy, let entry = entries.first(where: { $0.id == id }) else { return }
-        if entry.active {
-            await change(id, start: false)
-            guard let current = entries.first(where: { $0.id == id }), !current.active else { return }
+}
+
+private struct TunnelStatus: View {
+    let entry: ActiveTunnelManager.Entry
+    let highlightActive: Bool
+
+    var body: some View {
+        Group {
+            if entry.failure != nil {
+                IssueLabel(entry.state)
+            } else {
+                Text(entry.state).foregroundStyle(highlightActive && entry.active ? Color.green : .secondary)
+            }
         }
-        entries.removeAll { $0.id == id }
+        .font(.caption)
+        .textSelection(.enabled)
     }
 }
 
@@ -116,9 +125,7 @@ struct TunnelOnlyPane: View {
                         }
                         Text(entry.rule.route(server: server)).font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                        Text(entry.state).font(.caption)
-                            .foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary)
-                            .textSelection(.enabled)
+                        TunnelStatus(entry: entry, highlightActive: true)
                     }
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
@@ -129,7 +136,7 @@ struct TunnelOnlyPane: View {
             .listStyle(.inset)
             .scrollContentBackground(.hidden)
             .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .persistentScrollIndicators()
+            .persistentListScroller()
             Text("Listening confirms the listener, not destination availability. Local destinations are reached from the SSH server; Remote destinations from this Mac. SOCKS5 must be configured in the client application.")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -142,126 +149,119 @@ struct ActiveTunnelsView: View {
     let model: AppModel
     let connection: SSHConnection
     private var profile: SessionProfile { connection.profile }
-    @ViewState private var selectedTunnelID: UUID?
-    @ViewState private var editing: PortForward?
+    @ViewState private var selected: UUID?
+    @ViewState private var rules: [PortForward] = []
     @ViewState private var error: String?
+    private var entry: ActiveTunnelManager.Entry? { manager.entries.first { $0.id == selected } }
+    private var draft: PortForward? { rules.first { $0.id == selected } }
+    private var dirty: Bool { draft != entry?.rule }
+    private var unavailable: Bool { manager.busy || manager.ended }
+    private var saved: SessionProfile? { model.profiles.first { $0.id == profile.id } }
+
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+            SettingsPageTitle("Active Tunnels — " + profile.host)
+            ForwardRulesEditor(rules: $rules, selected: $selected, server: profile.host, tunnelOnly: profile.tunnelOnly,
+                               manager: manager, lockSelection: dirty, onRemove: remove)
+                .disabled(unavailable)
+            if let error {
+                IssueLabel(error).font(.caption).textSelection(.enabled)
+            } else if let entry {
+                TunnelStatus(entry: entry, highlightActive: false)
+                    .help("Listening confirms the listener, not destination availability.")
+            }
+            Divider()
             HStack {
-                SettingsPageTitle("Active Tunnels")
+                Text(connection.temporary ? "Apply starts the tunnel in this tab only." :
+                     "Apply saves and starts the tunnel. Start and Stop affect this connection only.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Add…") { editing = PortForward() }.disabled(manager.busy || manager.ended)
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-            Text(connection.temporary
-                 ? "Changes apply immediately to this temporary tab. Save the tab as a session to keep them."
-                 : "Tunnel edits are saved to the session and applied immediately. Start and Stop affect this connection.")
-                .font(.caption).foregroundStyle(.secondary)
-            Text("Listening confirms the forwarding listener, not availability of the destination service.").font(.caption).foregroundStyle(.secondary)
-            List(manager.entries, selection: $selectedTunnelID) { entry in
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text(entry.rule.name ?? entry.rule.kind.title).bold()
-                        Text(entry.rule.kind.title).foregroundStyle(.secondary)
-                        Spacer()
-                        Button(entry.active ? "Stop" : "Start / Retry") { Task { await manager.change(entry.id, start: !entry.active) } }
-                        Button("Edit…") { editing = entry.rule }
-                        Button(isSaved(entry) ? "Saved" : "Save to Session") {
-                            save(entry.rule)
-                        }
-                        .disabled(isSaved(entry) || model.readOnly || !model.profiles.contains(where: { $0.id == profile.id }))
-                        Button("Remove") {
-                            let saved = model.profiles.first(where: { $0.id == profile.id })?.forwards.contains(where: { $0.id == entry.id }) == true
-                            let detail = saved ? "The tunnel will be stopped and removed from the saved session." : "The tunnel will be removed from this connection."
-                            if model.confirm("Remove Tunnel?", text: detail, action: "Remove") {
-                                Task {
-                                    if entry.active {
-                                        await manager.change(entry.id, start: false)
-                                        guard manager.entries.first(where: { $0.id == entry.id })?.active == false else { return }
-                                    }
-                                    do {
-                                        try persist(entry.rule, removing: true)
-                                        await manager.remove(entry.id)
-                                        if selectedTunnelID == entry.id { selectedTunnelID = nil }
-                                    } catch { self.error = error.localizedDescription }
-                                }
-                            }
-                        }
-                    }
-                    Text(entry.rule.route(server: profile.host)).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                    Text(entry.state).font(.caption).foregroundStyle(entry.failure != nil ? .red : entry.active ? .green : .secondary).textSelection(.enabled)
+                if dirty {
+                    Button("Revert") { reload() }.dialogTabStop().disabled(manager.busy)
+                } else if let entry, !connection.temporary, let saved, !saved.forwards.contains(entry.rule) {
+                    Button("Save to Session") {
+                        Task { await update(entry.rule, action: .save) }
+                    }.dialogTabStop().disabled(unavailable || model.readOnly)
                 }
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-                .simultaneousGesture(TapGesture().onEnded { selectedTunnelID = entry.id })
-                .disabled(manager.busy || manager.ended)
-            }
-            .settingsList()
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
-        }.padding(SettingsStyle.pageInset).frame(minWidth: 660, idealWidth: 750, minHeight: 330)
-        .sheetWithoutAnimation(item: $editing) { rule in
-            ActiveTunnelEditor(rule: rule, server: profile.host) { value in
-                try manager.validateListener(value)
-                Task {
-                    guard !manager.busy, !manager.ended else { return }
-                    do { try manager.validateListener(value) }
-                    catch { self.error = error.localizedDescription; return }
-                    if let old = manager.entries.first(where: { $0.id == value.id }), old.active {
-                        await manager.change(value.id, start: false)
-                        guard manager.entries.first(where: { $0.id == value.id })?.active == false else { return }
+                Button("Close") {
+                    if !dirty || model.confirm("Discard Changes?", text: "The tunnel has unapplied changes.", action: "Discard") {
+                        dismiss()
                     }
-                    do { try persist(value) }
-                    catch { self.error = error.localizedDescription; return }
-                    if let i = manager.entries.firstIndex(where: { $0.id == value.id }) { manager.entries[i] = .init(rule: value) }
-                    else { manager.entries.append(.init(rule: value)) }
-                    await manager.change(value.id, start: true)
-                }
+                }.dialogTabStop().keyboardShortcut(.cancelAction)
+                Button("Apply") {
+                    if let draft { Task { await update(draft, action: .apply) } }
+                }.dialogTabStop().keyboardShortcut(.defaultAction).disabled(!dirty || unavailable)
             }
         }
-    }
-    private func isSaved(_ entry: ActiveTunnelManager.Entry) -> Bool {
-        return model.profiles.first(where: { $0.id == profile.id })?.forwards.contains(entry.rule) == true
+        .padding(SettingsStyle.pageInset).frame(width: 700, height: 510)
+        .onAppear { reload() }
+        .onChange(of: draft) { error = nil }
     }
 
-    private func save(_ rule: PortForward) {
-        do { try persist(rule) }
-        catch { self.error = error.localizedDescription }
+    private func reload() {
+        error = nil
+        rules = manager.entries.map(\.rule)
+        if draft == nil { selected = rules.first?.id }
     }
 
-    private func persist(_ rule: PortForward, removing: Bool = false) throws {
-        guard connection.temporary || model.profiles.contains(where: { $0.id == profile.id }) else {
-            throw MutyError("The saved session was deleted.")
-        }
-        var updated = connection.temporary ? connection.profile : model.profiles.first(where: { $0.id == profile.id })!
-        if removing {
-            updated.forwards.removeAll { $0.id == rule.id }
-        } else if let index = updated.forwards.firstIndex(where: { $0.id == rule.id }) {
-            updated.forwards[index] = rule
-        } else {
-            updated.forwards.append(rule)
-        }
-        if connection.temporary {
-            connection.profile.forwards = updated.forwards
-        } else {
-            try model.save(updated, password: "", reuse: false, revokeActiveAuthentication: false)
-            connection.profile.forwards = updated.forwards
-        }
+    private func remove(_ rule: PortForward) {
+        let stored = saved?.forwards.contains { $0.id == rule.id } == true
+        let detail = stored ? "The tunnel will be stopped and removed from the saved session." :
+            "The tunnel will be removed from this connection."
+        guard model.confirm("Remove Tunnel?", text: detail, action: "Remove") else { return }
+        Task { await update(rule, action: .remove) }
     }
-}
-private struct ActiveTunnelEditor: View {
-    @Environment(\.dismiss) private var dismiss
-    @ViewState var rule: PortForward
-    let server: String
-    let apply: (PortForward) throws -> Void
-    @ViewState private var error: String?
-    var body: some View {
-        VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
-            SettingsPageTitle("Tunnel")
-            ForwardRuleFields(rule: $rule, server: server)
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
-            HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction); Button("Apply and Start") {
-                do { rule.enabled = true; try rule.validate(); try apply(rule); dismiss() } catch { self.error = error.localizedDescription }
-            } }
-        }.padding(SettingsStyle.pageInset).frame(width: 480, height: 420)
+
+    private enum Action { case apply, remove, save }
+
+    private func update(_ draft: PortForward, action: Action) async {
+        guard !unavailable else { return }
+        error = nil
+        var rule = draft
+        var stopped = false
+        do {
+            guard connection.temporary || !model.readOnly else { throw MutyError("Profiles are read-only.") }
+            guard let original = connection.temporary ? profile : saved, original.connectionType.usesSSH else {
+                throw MutyError("The saved SSH session is no longer available.")
+            }
+            var updated = original
+            if action == .apply { rule.enabled = true }
+            if action == .remove {
+                updated.forwards.removeAll { $0.id == rule.id }
+            } else if let index = updated.forwards.firstIndex(where: { $0.id == rule.id }) {
+                updated.forwards[index] = rule
+            } else {
+                updated.forwards.append(rule)
+            }
+            _ = try updated.validated()
+            if action == .apply { try manager.validateListener(rule) }
+
+            if action != .save, manager.entries.contains(where: { $0.id == rule.id && $0.active }) {
+                await manager.change(rule.id, start: false, rememberForReconnect: false)
+                guard !unavailable, manager.entries.first(where: { $0.id == rule.id })?.active == false else { return }
+                stopped = true
+            }
+            if !connection.temporary { try model.saveForwards(updated.forwards, for: original) }
+            connection.profile.forwards = updated.forwards
+            if action == .save { return }
+            if action == .remove {
+                manager.entries.removeAll { $0.id == rule.id }
+            } else if let index = manager.entries.firstIndex(where: { $0.id == rule.id }) {
+                manager.entries[index] = .init(rule: rule)
+            } else {
+                manager.entries.append(.init(rule: rule))
+            }
+            reload()
+            if action == .apply { await manager.change(rule.id, start: true) }
+        } catch {
+            var message = error.localizedDescription
+            if stopped {
+                await manager.change(rule.id, start: true, rememberForReconnect: false)
+                if let failure = manager.entries.first(where: { $0.id == rule.id })?.failure {
+                    message += "\nCould not restart the tunnel: " + failure
+                }
+            }
+            self.error = message
+        }
     }
 }

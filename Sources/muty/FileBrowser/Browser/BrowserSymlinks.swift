@@ -23,37 +23,3 @@ extension BrowserFile {
         return "/" + (parent + parts).joined(separator: "/")
     }
 }
-
-@MainActor
-final class RemoteLinkResolver {
-    private var task: Task<Void, Never>?
-
-    func cancel() {
-        task?.cancel()
-        task = nil
-    }
-
-    func resolve(_ files: [BrowserFile], client: SFTPClient, cachedPassword: String?,
-                 apply: @escaping ([BrowserFile]) -> Void) {
-        cancel()
-        guard files.contains(where: { $0.isSymlink }) else { return }
-        let channel = client.linkLookupChannel(cachedPassword: cachedPassword)
-        task = Task {
-            defer { channel.shutdown() }
-            // Optional enrichment must never hold a stalled channel indefinitely.
-            let timeout = Task {
-                try await Task.sleep(for: .seconds(30))
-                channel.shutdown()
-            }
-            defer { timeout.cancel() }
-            let resolved = try? await withTaskCancellationHandler {
-                try await channel.perform { try $0.resolvingLinks(in: files) }
-            } onCancel: {
-                channel.shutdown()
-            }
-            guard !Task.isCancelled, let resolved,
-                  resolved.contains(where: { $0.linkTarget != nil }) else { return }
-            apply(resolved)
-        }
-    }
-}

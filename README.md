@@ -10,9 +10,11 @@ Native SSH and SFTP client for macOS. No account or cloud service required.
 
 - **Terminal** — Run SSH sessions and local shells side by side, with independent tab groups and search in each pane.
 - **Session management** — Organize sessions into folders, pin favorites, reorder sessions and edit them in bulk.
-- **SSH and authentication** — Use passwords, SSH keys, shared credentials or multi-factor authentication. Configure jump hosts, port and X11 forwarding, automatic reconnect and legacy SSH compatibility.
+- **SSH and authentication** — Use passwords, SSH keys, shared credentials or multi-factor authentication. Configure jump hosts, automatic reconnect, X11 forwarding and legacy SSH compatibility.
+- **SSH tunnels** — Create local, remote and SOCKS5 tunnels. Start, stop or edit them while connected, or run a session without opening a shell.
 - **SFTP and Files** — Browse remote servers, local folders and mounted SMB shares in two panes. Bookmark folders, queue transfers, preview and edit files, or use sudo over SFTP.
-- **Customization** — Choose terminal themes, highlight output with custom rules and save frequent commands on Button Bars.
+- **Button Bar** — Group frequent commands into sets. Choose a default set or assign a different one to each session.
+- **Terminal appearance** — Choose a color scheme and preview highlighting rules for text, regular expressions and IP addresses.
 - **Backup and import** — Create encrypted backups, choose which categories to restore and import sessions from SecureCRT or MobaXterm.
 
 ## Screenshots

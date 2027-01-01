@@ -3,12 +3,12 @@ import SwiftUI
 
 extension View {
     func sheetWithoutAnimation<Sheet: View>(isPresented: Binding<Bool>, @ViewBuilder content: @escaping () -> Sheet) -> some View {
-        sheet(isPresented: isPresented, content: content)
+        sheet(isPresented: isPresented) { content().dialogTabOrder() }
             .withoutPresentationAnimation(when: isPresented.wrappedValue)
     }
 
     func sheetWithoutAnimation<Item: Identifiable, Sheet: View>(item: Binding<Item?>, @ViewBuilder content: @escaping (Item) -> Sheet) -> some View {
-        sheet(item: item, content: content)
+        sheet(item: item) { content($0).dialogTabOrder() }
             .withoutPresentationAnimation(when: item.wrappedValue?.id)
     }
 
@@ -24,11 +24,11 @@ extension View {
     static weak var trackingMenu: NSMenu?
 
     // Let SwiftUI complete the originating action, including inside Settings.
-    static func schedule(_ action: @escaping @MainActor () -> Void) {
+    static func schedule(requireSameParent: Bool = true, _ action: @escaping @MainActor () -> Void) {
         let parent = NSApp.modalWindow
         RunLoop.main.perform(inModes: [.default, .modalPanel]) {
             MainActor.assumeIsolated {
-                guard NSApp.modalWindow === parent else { return }
+                guard !requireSameParent || NSApp.modalWindow === parent else { return }
                 action()
             }
         }
@@ -67,20 +67,33 @@ extension View {
     }
 }
 
-extension NSAlert {
-    @MainActor @discardableResult
-    func runWithoutAnimation() -> NSApplication.ModalResponse {
-        window.animationBehavior = .none
-        return ModalPresentation.restoringFocus { runModal() }
-    }
-}
-
 @MainActor final class ModalButton: NSButton {
     override var acceptsFirstResponder: Bool { isEnabled }
 }
 
+extension NSWindow {
+    var visibleWindowFrame: NSRect {
+        let visible = screen.map { frame.intersection($0.visibleFrame) } ?? frame
+        return visible.isEmpty ? frame : visible
+    }
+
+    func showCentered(in owner: NSWindow) {
+        let parent = owner.visibleWindowFrame
+        alphaValue = 0
+        makeKeyAndOrderFront(nil)
+        var origin = NSPoint(x: parent.midX - frame.width / 2, y: parent.midY - frame.height / 2)
+        if let visible = owner.screen?.visibleFrame {
+            origin.x = max(visible.minX, min(origin.x, visible.maxX - frame.width))
+            origin.y = max(visible.minY, min(origin.y, visible.maxY - frame.height))
+        }
+        setFrameOrigin(origin)
+        alphaValue = 1
+    }
+}
+
 @MainActor class CancellableModalPanel: NSPanel, NSWindowDelegate {
-    private var finished = false
+    weak var centerOwner: NSWindow?
+    private(set) var finished = false
     init(title: String, width: CGFloat, height: CGFloat) {
         super.init(contentRect: NSRect(x: 0, y: 0, width: width, height: height), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         animationBehavior = .none
@@ -89,15 +102,17 @@ extension NSAlert {
     @discardableResult func run() -> NSApplication.ModalResponse {
         guard !finished else { return .cancel }
         return ModalPresentation.restoringFocus {
-            positionForPresentation()
+            if let owner = centerOwner ?? NSApp.modalWindow ?? NSApp.keyWindow ?? NSApp.mainWindow,
+               owner !== self, owner.isVisible {
+                showCentered(in: owner)
+            } else {
+                center()
+            }
             let result = NSApp.runModal(for: self)
             orderOut(nil)
             close()
             return result
         }
-    }
-    func positionForPresentation() {
-        center()
     }
     private var tabStops: [NSView] = []
 
@@ -131,35 +146,6 @@ extension NSAlert {
         super.sendEvent(event)
     }
 
-    private var checking = false
-
-    func verifyPassphrase(_ field: PasswordInput, file: URL, warning: NSTextField,
-                          accepted: @escaping @MainActor () -> Void) {
-        guard !checking else { return }
-        let secret = field.stringValue
-        checking = true
-        warning.stringValue = "Checking passphrase…"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let valid = !secret.isEmpty && SSHKeyLibrary.canImportPrivateKey(file, passphrase: secret)
-            RunLoop.main.perform(inModes: [.modalPanel, .default]) { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, !self.finished else { return }
-                    self.checking = false
-                    guard field.stringValue.utf8.elementsEqual(secret.utf8) else {
-                        warning.stringValue = ""
-                        return
-                    }
-                    if valid { accepted() }
-                    else {
-                        warning.stringValue = "Incorrect passphrase. Try again."
-                        field.stringValue = ""
-                        self.makeFirstResponder(field)
-                    }
-                }
-            }
-        }
-    }
-
     func finish(_ response: NSApplication.ModalResponse) {
         guard !finished else { return }
         finished = true
@@ -183,29 +169,251 @@ extension NSAlert {
     }
 }
 
-@MainActor final class NativeVaultPanel: CancellableModalPanel, NSTextFieldDelegate {
-    weak var positioningOwner: NSWindow?
+@MainActor class ConfirmationPanel: CancellableModalPanel {
+    let submit: ModalButton
 
-    override func positionForPresentation() {
-        center()
-        orderFront(nil)
-        center()
+    static func makeButtons(_ titles: [String], defaultIndex: Int? = nil) -> [ModalButton] {
+        titles.enumerated().map { index, title in
+            let button = ModalButton(title: title, target: nil, action: nil)
+            button.bezelStyle = .rounded
+            if index == defaultIndex {
+                button.bezelColor = NSColor(name: nil) { appearance in
+                    let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                    return NSColor(white: dark ? 0.32 : 0.82, alpha: 1)
+                }
+                button.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+            }
+            button.setFrameSize(NSSize(width: max(90, ceil(button.fittingSize.width)), height: 28))
+            return button
+        }
     }
 
-    override func center() {
-        guard let owner = positioningOwner, owner !== self else {
-            super.center()
+    init(title: String, width: CGFloat = 460, height: CGFloat, actions: [ModalButton],
+         defaultIndex: Int = 0, cancelIndex: Int? = nil, input: NSTextField? = nil, checkbox: NSButton? = nil) {
+        submit = actions[defaultIndex]
+        super.init(title: title, width: width, height: height)
+        var right = width - 20
+        for (index, button) in actions.enumerated() {
+            button.tag = index
+            button.target = self
+            button.action = index == cancelIndex ? #selector(cancel(_:)) : #selector(choose(_:))
+            if index == defaultIndex { button.keyEquivalent = "\r" }
+            else if index == cancelIndex { button.keyEquivalent = "\u{1b}" }
+            button.setFrameOrigin(NSPoint(x: right - button.frame.width, y: 16))
+            right = button.frame.minX - 10
+            contentView?.addSubview(button)
+        }
+        if let input {
+            input.target = self
+            input.action = #selector(accept)
+            contentView?.addSubview(input)
+        }
+        if let checkbox { contentView?.addSubview(checkbox) }
+        setTabOrder(([input as NSView?, checkbox as NSView?].compactMap { $0 }) + actions)
+        initialFirstResponder = input ?? submit
+    }
+
+    convenience init(title: String, text: String, action: String, cancel: String) {
+        self.init(title: title, text: text, buttons: [action, cancel], cancelIndex: 1)
+    }
+
+    convenience init(title: String, text: String = "", buttons: [String], defaultIndex: Int = 0,
+                     cancelIndex: Int? = nil, input: NSTextField? = nil, checkbox: NSButton? = nil,
+                     textHeightLimit: CGFloat = 240) {
+        let titleWidth = NSTextField(labelWithString: title).fittingSize.width
+        let actions = Self.makeButtons(buttons, defaultIndex: defaultIndex)
+        let buttonRowWidth = actions.reduce(CGFloat(40)) { $0 + $1.frame.width } + CGFloat(actions.count - 1) * 10
+        let minimumWidth = max(300, buttonRowWidth, (checkbox?.fittingSize.width ?? 0) + 40)
+        let longTitle = titleWidth + 100 > max(460, minimumWidth)
+        let message = NSTextField(wrappingLabelWithString: longTitle ? title + (text.isEmpty ? "" : "\n\n" + text) : text)
+        let sizingField = input ?? message
+        let font = sizingField.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let textWidth = (sizingField.stringValue as NSString).size(withAttributes: [.font: font]).width
+        let contentWidth = ceil(textWidth) + (input == nil ? 44 : 56)
+        let width = max(minimumWidth, min(460, max(ceil(titleWidth) + 100, contentWidth)))
+        message.preferredMaxLayoutWidth = width - 40
+        message.isSelectable = true
+        let height = max(20, ceil(message.fittingSize.height))
+        let visible = min(height, textHeightLimit)
+        let accessoryHeight: CGFloat = (input == nil ? 0 : 36) + (checkbox == nil ? 0 : 30)
+        let compact = height == 20
+        let baseHeight = message.stringValue.isEmpty ? 60 : (compact ? 60 : 74) + visible
+        let shortTitle = buttons[buttons.indices.first { $0 != cancelIndex } ?? defaultIndex]
+        self.init(title: longTitle ? shortTitle : title, width: width, height: baseHeight + accessoryHeight,
+                  actions: actions, defaultIndex: defaultIndex, cancelIndex: cancelIndex, input: input, checkbox: checkbox)
+        var y: CGFloat = 54
+        if let checkbox {
+            checkbox.frame = NSRect(x: 20, y: y, width: width - 40, height: 22)
+            y += 30
+        }
+        if let input {
+            input.frame = NSRect(x: 20, y: y, width: width - 40, height: 24)
+        }
+        guard !message.stringValue.isEmpty else { return }
+        let messageY = (compact ? 48 : 54) + accessoryHeight
+        message.frame = NSRect(x: 20, y: messageY, width: width - 40, height: height)
+        if height > visible {
+            let scroll = NSScrollView(frame: NSRect(x: 20, y: 54 + accessoryHeight, width: width - 40, height: visible))
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            message.preferredMaxLayoutWidth = scroll.contentSize.width
+            message.frame = NSRect(origin: .zero, size: NSSize(width: scroll.contentSize.width, height: ceil(message.fittingSize.height)))
+            scroll.documentView = message
+            contentView?.addSubview(scroll)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: message.isFlipped ? 0 : max(0, message.frame.height - visible)))
+        } else {
+            contentView?.addSubview(message)
+        }
+    }
+
+    static func prompt(title: String, text: String = "", placeholder: String, value: String = "", action: String) -> String? {
+        let field = NSTextField()
+        field.usesSingleLineMode = true
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel(placeholder)
+        field.stringValue = value
+        let panel = ConfirmationPanel(title: title, text: text, buttons: [action, "Cancel"], cancelIndex: 1, input: field)
+        return panel.run() == .alertFirstButtonReturn ? field.stringValue : nil
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53,
+           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            cancel(nil)
             return
         }
-        var origin = NSPoint(x: owner.frame.midX - frame.width / 2,
-                             y: owner.frame.midY - frame.height / 2)
-        if let visible = owner.screen?.visibleFrame {
-            origin.x = max(visible.minX, min(origin.x, visible.maxX - frame.width))
-            origin.y = max(visible.minY, min(origin.y, visible.maxY - frame.height))
-        }
-        setFrameOrigin(origin)
+        super.sendEvent(event)
     }
 
+    @objc private func accept() {
+        if submit.action == #selector(cancel(_:)) { cancel(nil) }
+        else { choose(submit) }
+    }
+
+    @objc private func choose(_ sender: NSButton) {
+        guard sender.isEnabled, makeFirstResponder(sender), sender.isEnabled else { return }
+        finish(NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + sender.tag))
+    }
+}
+
+@MainActor class FormPanel: CancellableModalPanel {
+    private var rows: [(view: NSView, height: CGFloat?, spacing: CGFloat)] = []
+    private let message = NSTextField(wrappingLabelWithString: "")
+    let submitButton: ModalButton
+    let cancelAction: ModalButton
+    let rowWidth: CGFloat
+
+    init(title: String, width: CGFloat = 340, submitTitle: String, action: Selector) {
+        let buttons = ConfirmationPanel.makeButtons([submitTitle, "Cancel"])
+        submitButton = buttons[0]
+        cancelAction = buttons[1]
+        rowWidth = width - 40
+        super.init(title: title, width: width, height: 60)
+        message.font = .systemFont(ofSize: 12)
+        message.isHidden = true
+        contentView?.addSubview(message)
+        cancelAction.keyEquivalent = "\u{1b}"
+        cancelAction.action = #selector(cancel(_:))
+        submitButton.keyEquivalent = "\r"
+        submitButton.action = action
+        var right = width - 20
+        for button in buttons {
+            button.target = self
+            button.setFrameOrigin(NSPoint(x: right - button.frame.width, y: 16))
+            right = button.frame.minX - 10
+            contentView?.addSubview(button)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func addRow(_ view: NSView, height: CGFloat, spacing: CGFloat = 8) {
+        rows.append((view, height, spacing))
+        contentView?.addSubview(view)
+    }
+
+    @discardableResult func addText(_ text: String, font: NSFont = .systemFont(ofSize: 13),
+                                    color: NSColor = .labelColor, spacing: CGFloat = 8) -> NSTextField {
+        let field = NSTextField(wrappingLabelWithString: text)
+        field.font = font
+        field.textColor = color
+        rows.append((field, nil, spacing))
+        contentView?.addSubview(field)
+        return field
+    }
+
+    func addIdentity(_ text: String, bold: Bool = true, spacing: CGFloat = 8) {
+        let field = addText(text, font: .systemFont(ofSize: 13, weight: bold ? .semibold : .regular), spacing: spacing)
+        field.maximumNumberOfLines = 1
+        field.lineBreakMode = .byTruncatingMiddle
+        field.toolTip = text
+    }
+
+    func showMessage(_ text: String, isFailure: Bool = false) {
+        message.stringValue = text
+        message.textColor = isFailure ? .labelColor : .secondaryLabelColor
+        message.isHidden = text.isEmpty
+        message.setAccessibilityLabel(isFailure ? "Error, " + text : nil)
+        fitRows()
+    }
+
+    func fitRows() {
+        var y: CGFloat = 56
+        func place(_ view: NSView, height: CGFloat?, spacing: CGFloat) {
+            if let label = view as? NSTextField, height == nil {
+                label.preferredMaxLayoutWidth = rowWidth
+            }
+            let h = height ?? ceil(view.fittingSize.height)
+            view.frame = NSRect(x: 20, y: y, width: rowWidth, height: h)
+            y += h + spacing
+        }
+        if !message.isHidden { place(message, height: nil, spacing: 8) }
+        for row in rows.reversed() where !row.view.isHidden {
+            place(row.view, height: row.height, spacing: row.spacing)
+        }
+        // Keep the top edge and the focused field steady when a message appears.
+        let delta = y + 8 - contentRect(forFrameRect: frame).height
+        guard delta != 0 else { return }
+        var target = frame
+        target.size.height += delta
+        target.origin.y -= delta
+        if isVisible, let screen { target = constrainFrameRect(target, to: screen) }
+        setFrame(target, display: isVisible)
+    }
+}
+
+@MainActor class AuthenticationPanel: FormPanel {
+    private var checking = false
+
+    func verifyPassphrase(_ field: PasswordInput, file: URL,
+                          accepted: @escaping @MainActor () -> Void) {
+        guard !checking else { return }
+        let secret = field.stringValue
+        checking = true
+        showMessage("Checking passphrase…")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let valid = !secret.isEmpty && SSHKeyLibrary.canImportPrivateKey(file, passphrase: secret)
+            RunLoop.main.perform(inModes: [.modalPanel, .default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.finished else { return }
+                    self.checking = false
+                    guard field.stringValue.utf8.elementsEqual(secret.utf8) else {
+                        self.showMessage("")
+                        return
+                    }
+                    if valid { accepted() }
+                    else {
+                        self.showMessage("Incorrect passphrase. Try again.")
+                        field.stringValue = ""
+                        self.makeFirstResponder(field)
+                    }
+                }
+            }
+        }
+    }
+
+}
+
+@MainActor final class NativeVaultPanel: AuthenticationPanel, NSTextFieldDelegate {
     private let vault: VaultStore
     private let mode: VaultAccessMode
     private let protected = ModalButton(checkboxWithTitle: "Use a master password", target: nil, action: nil)
@@ -215,44 +423,44 @@ extension NSAlert {
     private let visibleConfirmation = NSTextField()
     private let reveal = ModalButton()
     private var showingPassword = false
-    private let save = ModalButton()
+    private let inputs = NSView()
     private var hint: NSTextField!
-    private var error: NSTextField!
     init(vault: VaultStore, mode: VaultAccessMode) {
         self.vault = vault; self.mode = mode
-        super.init(title: "Password Storage", width: 450, height: 300)
-        let title = label(mode == .unlock ? "Unlock Password Storage" : mode == .setup ? "Set Up Password Storage" : "Change Master Password", y: 254, width: 410, height: 28)
-        title.font = .systemFont(ofSize: 18, weight: .semibold)
-        protected.frame = NSRect(x: 20, y: 220, width: 410, height: 22)
-        protected.state = .on; protected.target = self; protected.action = #selector(refresh(_:))
-        contentView?.addSubview(protected)
-        password.frame = NSRect(x: 20, y: 184, width: 410, height: 26)
+        let title: String
+        switch mode {
+        case .setup: title = "Set Up Password Storage"
+        case .unlock: title = "Unlock Password Storage"
+        case .change: title = vault.masterPasswordActionTitle
+        }
+        super.init(title: title, width: mode == .unlock ? 340 : 380,
+                   submitTitle: mode == .unlock ? "Unlock" : "Save", action: #selector(submit(_:)))
+        protected.state = .on
+        protected.target = self
+        protected.action = #selector(refresh(_:))
+        protected.isHidden = mode == .unlock || (mode == .change && !vault.isProtected)
+        addRow(protected, height: 22)
+        let inputHeight: CGFloat = mode == .unlock ? 26 : 60
+        addRow(inputs, height: inputHeight)
+        password.frame = NSRect(x: 0, y: inputHeight - 26, width: rowWidth - 36, height: 26)
         password.placeholderString = "Master password"; password.delegate = self
         (password.cell as? NSSecureTextFieldCell)?.allowedInputSourceLocales = nil
         (confirmation.cell as? NSSecureTextFieldCell)?.allowedInputSourceLocales = nil
-        confirmation.frame = NSRect(x: 20, y: 150, width: 410, height: 26)
+        confirmation.frame = NSRect(x: 0, y: 0, width: rowWidth - 36, height: 26)
         confirmation.placeholderString = "Confirm master password"; confirmation.delegate = self
-        contentView?.addSubview(password); contentView?.addSubview(confirmation)
-        password.frame.size.width = 374
-        confirmation.frame.size.width = 374
+        inputs.addSubview(password); inputs.addSubview(confirmation)
         visiblePassword.frame = password.frame
         visibleConfirmation.frame = confirmation.frame
         visiblePassword.placeholderString = password.placeholderString
         visibleConfirmation.placeholderString = confirmation.placeholderString
         visiblePassword.delegate = self; visibleConfirmation.delegate = self
-        contentView?.addSubview(visiblePassword); contentView?.addSubview(visibleConfirmation)
-        reveal.frame = NSRect(x: 398, y: 184, width: 32, height: 26)
+        inputs.addSubview(visiblePassword); inputs.addSubview(visibleConfirmation)
+        reveal.frame = NSRect(x: rowWidth - 32, y: inputHeight - 26, width: 32, height: 26)
         reveal.bezelStyle = .rounded
         reveal.target = self; reveal.action = #selector(togglePassword(_:))
-        contentView?.addSubview(reveal)
-        hint = label("", y: 100, width: 410, height: 38); hint.font = .systemFont(ofSize: 12); hint.textColor = .secondaryLabelColor
-        error = label("", y: 48, width: 410, height: 44); error.font = .systemFont(ofSize: 12); error.textColor = .systemRed
-        let cancel = cancelButton(x: 240)
-        save.title = mode == .unlock ? "Unlock" : "Save"; save.bezelStyle = .rounded
-        save.target = self; save.action = #selector(submit(_:)); save.keyEquivalent = "\r"
-        save.frame = NSRect(x: 340, y: 16, width: 90, height: 28)
-        contentView?.addSubview(save)
-        setTabOrder([protected, password, visiblePassword, confirmation, visibleConfirmation, save, cancel, reveal])
+        inputs.addSubview(reveal)
+        hint = addText("", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
+        setTabOrder([protected, password, visiblePassword, confirmation, visibleConfirmation, submitButton, cancelAction, reveal])
         initialFirstResponder = password
         refresh(nil)
     }
@@ -269,7 +477,7 @@ extension NSAlert {
             visiblePassword.stringValue = password.stringValue
             visibleConfirmation.stringValue = confirmation.stringValue
         }
-        refresh(nil)
+        updateSubmit()
     }
     @objc private func togglePassword(_ sender: Any?) {
         let editingConfirmation = currentEventFieldIsConfirmation()
@@ -283,7 +491,7 @@ extension NSAlert {
     }
     @objc private func refresh(_ sender: Any?) {
         let usesMaster = mode == .unlock || protected.state == .on
-        protected.isHidden = mode == .unlock
+        inputs.isHidden = !usesMaster
         password.isHidden = !usesMaster || showingPassword
         confirmation.isHidden = mode == .unlock || !usesMaster || showingPassword
         visiblePassword.isHidden = !usesMaster || !showingPassword
@@ -291,22 +499,22 @@ extension NSAlert {
         reveal.isHidden = !usesMaster
         reveal.image = NSImage(systemSymbolName: showingPassword ? "eye.slash" : "eye", accessibilityDescription: showingPassword ? "Hide password" : "Show password")
         reveal.toolTip = showingPassword ? "Hide password" : "Show password"
-        hint.frame = NSRect(x: 20, y: usesMaster ? 100 : 152, width: 410, height: usesMaster ? 38 : 55)
         hint.stringValue = usesMaster ? "Unlock once per app launch. A forgotten master password cannot be recovered." : "Without a master password, the key is stored with the vault. Anyone who copies the vault can recover its passwords."
-        hint.textColor = usesMaster ? .secondaryLabelColor : .systemOrange
-        save.isEnabled = !usesMaster || (!password.stringValue.isEmpty && password.stringValue.utf8.count <= 1024 &&
+        if sender != nil { showMessage("") } else { fitRows() }
+        updateSubmit()
+    }
+    private func updateSubmit() {
+        submitButton.isEnabled = protected.state == .off || (!password.stringValue.isEmpty && password.stringValue.utf8.count <= 1024 &&
             (mode == .unlock || password.stringValue.utf8.elementsEqual(confirmation.stringValue.utf8)))
     }
     @objc private func submit(_ sender: Any?) {
-        guard save.isEnabled else { return }
+        guard submitButton.isEnabled else { return }
         if mode != .unlock && protected.state == .off {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = mode == .change ? "Disable Master Password?" : "Save Without a Master Password?"
-            alert.informativeText = hint.stringValue
-            alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: mode == .change ? "Disable" : "Save Without Master Password")
-            guard alert.runWithoutAnimation() == .alertSecondButtonReturn else { return }
+            let panel = ConfirmationPanel(title: mode == .change ? "Disable Master Password?" : "Save Without a Master Password?",
+                                          text: hint.stringValue,
+                                          buttons: ["Cancel", mode == .change ? "Disable" : "Save Without Master Password"],
+                                          cancelIndex: 0)
+            guard panel.run() == .alertSecondButtonReturn else { return }
         }
         do {
             switch mode {
@@ -315,48 +523,42 @@ extension NSAlert {
             case .change: try vault.changeProtection(masterPassword: protected.state == .on ? password.stringValue : nil)
             }
             clearSecrets(); finish(.OK)
-        } catch { self.error.stringValue = error.localizedDescription }
+        } catch {
+            showMessage(error.localizedDescription, isFailure: !(error is ProtectedStorage.UnlockFailure))
+        }
     }
 }
 
-@MainActor final class NativeSSHPasswordPanel: CancellableModalPanel {
+@MainActor final class NativeSSHPasswordPanel: AuthenticationPanel {
     var validationFile: URL?
-    private var promptLabel: NSTextField!
     private let password = PasswordInput(frame: .zero)
     private let remember: NSButton
     private let canSave: Bool
     private(set) var result: (String, Bool)?
-    init(endpoint: String, prompt: String, canSave: Bool, replaceSaved: Bool, passwordRejected: Bool = false,
+    init(endpoint: String?, prompt: String, canSave: Bool, replaceSaved: Bool, passwordRejected: Bool = false,
          passphrase: Bool = false, submitTitle: String? = nil) {
         self.canSave = canSave
-        remember = ModalButton(checkboxWithTitle: passphrase ? "Save passphrase in vault" : "Save password in muty", target: nil, action: nil)
-        let offset: CGFloat = passwordRejected ? 30 : 0
-        super.init(title: passphrase ? "SSH Key Passphrase" : "SSH Authentication", width: 380, height: 190 + offset)
-        let server = label(endpoint, y: 148 + offset, width: 340)
-        server.font = .systemFont(ofSize: 13, weight: .semibold); server.lineBreakMode = .byTruncatingMiddle; server.toolTip = endpoint
+        let passwordTitle = replaceSaved ? "Replace saved password" : "Save password in muty"
+        remember = ModalButton(checkboxWithTitle: passphrase ? "Save passphrase in vault" : passwordTitle, target: nil, action: nil)
+        super.init(title: passphrase ? "SSH Key Passphrase" : "SSH Authentication",
+                   width: endpoint == nil ? 320 : 340, submitTitle: submitTitle ?? (passphrase ? "Verify" : "Connect"),
+                   action: #selector(submit(_:)))
+        if let endpoint { addIdentity(endpoint) }
         if passwordRejected {
-            let warning = label("Authentication failed. Check your password and try again.", y: 148, width: 340, height: 28)
-            warning.font = .systemFont(ofSize: 12); warning.textColor = .systemOrange
+            addText("Authentication failed. Try again.", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
         }
-        promptLabel = label(prompt, y: 119, width: 340)
-        password.frame = NSRect(x: 20, y: 86, width: 340, height: 26)
-        contentView?.addSubview(password)
-        remember.frame = NSRect(x: 20, y: 52, width: 340, height: 24)
-        remember.isHidden = !canSave; remember.state = canSave && replaceSaved ? .on : .off
-        contentView?.addSubview(remember)
-        let cancel = cancelButton(x: 170)
-        let connect = ModalButton(title: submitTitle ?? (passphrase ? "Verify" : "Connect"), target: self, action: #selector(submit(_:)))
-        connect.bezelStyle = .rounded; connect.keyEquivalent = "\r"
-        connect.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
-        contentView?.addSubview(connect)
-        setTabOrder([password, connect, cancel, password.revealButton, remember])
+        addText(prompt)
+        addRow(password, height: 26)
+        remember.isHidden = !canSave
+        addRow(remember, height: 22)
+        fitRows()
+        setTabOrder([password, submitButton, cancelAction, password.revealButton, remember])
         initialFirstResponder = password
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     @objc private func submit(_ sender: Any?) {
         if let validationFile {
-            promptLabel.textColor = .systemOrange
-            verifyPassphrase(password, file: validationFile, warning: promptLabel) { [weak self] in self?.complete() }
+            verifyPassphrase(password, file: validationFile) { [weak self] in self?.complete() }
         } else { complete() }
     }
     private func complete() {
@@ -367,44 +569,24 @@ extension NSAlert {
     func clearSecrets() { password.stringValue = "" }
 }
 
-@MainActor final class SessionPasswordPanel: CancellableModalPanel {
+@MainActor final class SessionPasswordPanel: AuthenticationPanel {
     private let password = PasswordInput(frame: .zero)
     private let confirmation = PasswordInput(frame: .zero)
-    private let warning = NSTextField(wrappingLabelWithString: "")
     private let save: (String) throws -> Void
     private var passwordFields: [PasswordInput] { [password, confirmation] }
 
     init(profile: SessionProfile, save: @escaping (String) throws -> Void) {
         self.save = save
-        super.init(title: "Change Password", width: 380, height: 246)
-        let heading = label(profile.name, y: 207, width: 340)
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        let endpoint = label(profile.endpoint, y: 187, width: 340)
-        for field in [heading, endpoint] {
-            field.maximumNumberOfLines = 1
-            field.lineBreakMode = .byTruncatingMiddle
-            field.toolTip = field.stringValue
-        }
-        let hint = label("Updates only the password saved in muty.", y: 166, width: 340)
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
+        super.init(title: "Change Password", submitTitle: "Save", action: #selector(accept))
+        addIdentity(profile.name)
+        addIdentity(profile.displayEndpoint(), bold: false, spacing: 3)
+        addText("Updates only the password saved in muty.", font: .systemFont(ofSize: 11),
+                color: .secondaryLabelColor, spacing: 4)
         password.placeholderString = "New password"
         confirmation.placeholderString = "Confirm new password"
-        for (index, field) in passwordFields.enumerated() {
-            field.frame = NSRect(x: 20, y: 132 - CGFloat(index * 34), width: 340, height: 26)
-            contentView?.addSubview(field)
-        }
-        warning.frame = NSRect(x: 20, y: 48, width: 340, height: 42)
-        warning.font = .systemFont(ofSize: 11)
-        warning.textColor = .systemOrange
-        contentView?.addSubview(warning)
-        let cancel = cancelButton(x: 170)
-        let submit = ModalButton(title: "Save", target: self, action: #selector(accept))
-        submit.bezelStyle = .rounded
-        submit.keyEquivalent = "\r"
-        submit.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
-        contentView?.addSubview(submit)
-        setTabOrder([password, confirmation, submit, cancel, password.revealButton, confirmation.revealButton])
+        for field in passwordFields { addRow(field, height: 26) }
+        fitRows()
+        setTabOrder([password, confirmation, submitButton, cancelAction, password.revealButton, confirmation.revealButton])
         initialFirstResponder = password
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -416,27 +598,26 @@ extension NSAlert {
 
     @objc private func accept() {
         guard !password.stringValue.isEmpty else {
-            warning.stringValue = "Enter a new password."
+            showMessage("Enter a new password.")
             makeFirstResponder(password)
             return
         }
         guard password.stringValue.utf8.elementsEqual(confirmation.stringValue.utf8) else {
-            warning.stringValue = "Passwords do not match."
+            showMessage("Passwords do not match.")
             makeFirstResponder(confirmation)
             return
         }
         do {
             try save(password.stringValue)
             finish(.OK)
-        } catch { warning.stringValue = error.localizedDescription }
+        } catch { showMessage(error.localizedDescription, isFailure: true) }
     }
 }
 
-@MainActor final class KeyPassphrasePanel: CancellableModalPanel {
+@MainActor final class KeyPassphrasePanel: AuthenticationPanel {
     private let fields: [PasswordInput]
     private let file: URL
     private let remove: Bool
-    private let warning = NSTextField(labelWithString: "")
     private let details = NSPopover()
 
     init(key: SSHKeyRecord, path: String, protected: Bool, remove: Bool) {
@@ -450,44 +631,23 @@ extension NSAlert {
             field.placeholderString = prompt
             return field
         }
-        let top = CGFloat(74 + fields.count * 34)
-        super.init(title: action + " Passphrase", width: 380, height: top + (remove ? 86 : 66))
-        let heading = label(key.name, y: top + (remove ? 50 : 30), width: 340)
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        heading.maximumNumberOfLines = 1
-        heading.lineBreakMode = .byTruncatingMiddle
-        let location = label("Changes only the copy in muty",
-                             y: top + (remove ? 30 : 10), width: 340)
-        location.maximumNumberOfLines = 1
-        location.lineBreakMode = .byTruncatingMiddle
-        location.font = .systemFont(ofSize: 11)
-        location.textColor = .secondaryLabelColor
+        super.init(title: action + " Passphrase", submitTitle: action, action: #selector(accept))
+        addIdentity(key.name)
+        let location = addText("Changes only the copy in muty", font: .systemFont(ofSize: 11),
+                               color: .secondaryLabelColor, spacing: 4)
         location.toolTip = path
         if remove {
-            let notice = label("The key will be stored without encryption.", y: top + 10, width: 340)
-            notice.font = .systemFont(ofSize: 12, weight: .medium)
-            notice.textColor = .systemOrange
+            addText("The key will be stored without encryption.", font: .systemFont(ofSize: 12, weight: .medium),
+                    color: .secondaryLabelColor)
         }
-        for (index, field) in fields.enumerated() {
-            field.frame = NSRect(x: 20, y: top - CGFloat(index + 1) * 34, width: 340, height: 26)
-            contentView?.addSubview(field)
-        }
-        warning.frame = NSRect(x: 20, y: 48, width: 340, height: 19)
-        warning.font = .systemFont(ofSize: 11)
-        warning.textColor = .systemOrange
-        contentView?.addSubview(warning)
+        for field in fields { addRow(field, height: 26) }
+        fitRows()
         let help = ModalButton(title: "Details", target: self, action: #selector(showDetails(_:)))
         help.bezelStyle = .inline
         help.frame = NSRect(x: 16, y: 19, width: 62, height: 22)
         contentView?.addSubview(help)
-        let cancel = cancelButton(x: 170)
-        let submit = ModalButton(title: action, target: self, action: #selector(accept))
-        submit.bezelStyle = .rounded
-        submit.keyEquivalent = "\r"
-        submit.frame = NSRect(x: 270, y: 16, width: 90, height: 28)
-        contentView?.addSubview(submit)
         let reveals = fields.map(\.revealButton)
-        let actions = [submit, cancel] + reveals + [help]
+        let actions = [submitButton, cancelAction] + reveals + [help]
         setTabOrder(fields + (actions as [NSView]))
         initialFirstResponder = fields.first
     }
@@ -501,17 +661,17 @@ extension NSAlert {
 
     @objc private func accept() {
         if let empty = fields.first(where: { $0.stringValue.isEmpty }) {
-            warning.stringValue = "Complete all fields."
+            showMessage("Complete all fields.")
             makeFirstResponder(empty)
         } else if !remove, !fields[fields.count - 2].stringValue.utf8.elementsEqual(fields.last!.stringValue.utf8) {
-            warning.stringValue = "New passphrases do not match."
+            showMessage("New passphrases do not match.")
             makeFirstResponder(fields.last)
         } else if fields.count != 2 {
             let values = fields.map { $0.stringValue }
-            verifyPassphrase(fields[0], file: file, warning: warning) { [weak self] in
+            verifyPassphrase(fields[0], file: file) { [weak self] in
                 guard let self else { return }
                 guard zip(fields, values).allSatisfy({ $0.stringValue.utf8.elementsEqual($1.utf8) }) else {
-                    warning.stringValue = ""
+                    showMessage("")
                     return
                 }
                 finish(.OK)
@@ -532,25 +692,29 @@ extension NSAlert {
     }
 }
 
-@MainActor final class NativeSSHInteractivePanel: CancellableModalPanel {
+@MainActor final class NativeSSHInteractivePanel: AuthenticationPanel {
     private var fields: [NSTextField] = []
     var answers: [String] { fields.map(\.stringValue) }
     func clearSecrets() { fields.forEach { $0.stringValue = "" } }
 
     init(endpoint: String, instructions: String, prompts: [LibSSHDriver.Prompt]) {
+        super.init(title: "SSH Authentication", width: 360, submitTitle: "Continue", action: #selector(accept))
+        addIdentity(endpoint)
         let document = NSView()
+        let documentWidth = rowWidth - 20
+        let fieldWidth = documentWidth - 8
         var y: CGFloat = 0
         func addLabel(_ text: String) {
             let label = NSTextField(wrappingLabelWithString: text)
-            label.preferredMaxLayoutWidth = 412
-            label.frame = NSRect(x: 4, y: y, width: 412, height: max(18, label.fittingSize.height))
+            label.preferredMaxLayoutWidth = fieldWidth
+            label.frame = NSRect(x: 4, y: y, width: fieldWidth, height: max(18, ceil(label.fittingSize.height)))
             document.addSubview(label)
             y = label.frame.maxY + 6
         }
         var inputs: [NSTextField] = []
         for prompt in prompts.reversed() {
             let input = prompt.echo ? NSTextField() : NSSecureTextField()
-            input.frame = NSRect(x: 4, y: y + 5, width: 412, height: 26)
+            input.frame = NSRect(x: 4, y: y + 5, width: fieldWidth, height: 26)
             input.usesSingleLineMode = true
             input.setAccessibilityLabel(prompt.text)
             document.addSubview(input)
@@ -559,27 +723,17 @@ extension NSAlert {
             addLabel(prompt.text.isEmpty ? "Response" : prompt.text)
         }
         if !instructions.isEmpty { addLabel(instructions) }
-        document.frame = NSRect(x: 0, y: 0, width: 420, height: y)
+        document.frame = NSRect(x: 0, y: 0, width: documentWidth, height: y)
         let height = min(380, y)
-        super.init(title: "SSH Authentication", width: 480, height: height + 112)
         fields = inputs.reversed()
-        let server = label(endpoint, y: height + 73, width: 440)
-        server.font = .systemFont(ofSize: 13, weight: .semibold)
-        server.lineBreakMode = .byTruncatingMiddle
-        server.toolTip = endpoint
-        let scroll = NSScrollView(frame: NSRect(x: 20, y: 58, width: 440, height: height))
+        let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = y > height
         scroll.documentView = document
-        contentView?.addSubview(scroll)
+        if height > 0 { addRow(scroll, height: height, spacing: 4) }
+        fitRows()
         scroll.contentView.scroll(to: NSPoint(x: 0, y: y - height))
-        let cancel = cancelButton(x: 270)
-        let submit = ModalButton(title: "Continue", target: self, action: #selector(accept))
-        submit.bezelStyle = .rounded
-        submit.keyEquivalent = "\r"
-        submit.frame = NSRect(x: 370, y: 16, width: 90, height: 28)
-        contentView?.addSubview(submit)
-        setTabOrder(fields + [submit, cancel])
+        setTabOrder(fields + [submitButton, cancelAction])
         initialFirstResponder = fields.first
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }

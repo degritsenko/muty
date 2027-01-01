@@ -4,6 +4,10 @@ import AppKit
 enum VaultAccessMode { case setup, unlock, change }
 
 extension VaultStore {
+    var masterPasswordActionTitle: String {
+        isProtected ? "Change Master Password" : "Set Master Password"
+    }
+
     @MainActor func ensureAvailable() throws {
         if let loadError { throw MutyError("Password storage is unavailable: " + loadError) }
         if needsSetup || isLocked {
@@ -11,9 +15,7 @@ extension VaultStore {
         }
     }
     @MainActor @discardableResult func showAccessDialog(mode: VaultAccessMode) -> Bool {
-        let owner = NSApp.modalWindow ?? NSApp.keyWindow
         let panel = NativeVaultPanel(vault: self, mode: mode)
-        panel.positioningOwner = owner
         defer { panel.clearSecrets() }
         return panel.run() == .OK
     }
@@ -40,12 +42,23 @@ struct CredentialsSettingsView: View {
         let savedIDs = vault.savedSessionIDs
         let shared = vault.credentials.map { Entry(id: $0.id, title: $0.title, username: $0.username, host: "", shared: true) }
         let sessions = model.profiles.filter { $0.credentialID == nil && savedIDs.contains($0.id) }
-            .map { Entry(id: $0.id, title: $0.name, username: $0.user, host: $0.host, shared: false) }
+            .map { Entry(id: $0.id, title: $0.name, username: $0.user, host: $0.displayEndpoint(includeUser: false), shared: false) }
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return (shared + sessions).filter { item in
             (filter == "All" || (filter == "Shared" ? item.shared : !item.shared)) &&
             (query.isEmpty || [item.title, item.username, item.host].contains { $0.localizedStandardContains(query) })
         }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    @ViewBuilder private func actions(for entry: Entry) -> some View {
+        if entry.shared {
+            Button("Edit…") { action { editing = try vault.credential(entry.id) } }.dialogTabStop()
+            Button("Delete…") { model.deleteSharedCredential(entry.id) }.dialogTabStop()
+        } else if let profile = model.profiles.first(where: { $0.id == entry.id }) {
+            ChangeSessionPasswordButton(model: model, profile: profile)
+            Button("Forget Saved Password…") { model.forgetSavedPassword(profile) }.dialogTabStop()
+            Button("Session Settings…") { editingSession = ProfileDraft(profile) }.dialogTabStop()
+        }
     }
 
     var body: some View {
@@ -55,13 +68,18 @@ struct CredentialsSettingsView: View {
             HStack {
                 SettingsPageTitle("Credentials")
                 Spacer()
+                if !vault.needsSetup && vault.loadError == nil {
+                    let status = vault.isLocked ? "Locked" : (vault.isProtected ? "Unlocked" : "No master password")
+                    Label(status, systemImage: vault.isLocked ? "lock" : "lock.open")
+                        .font(.body).foregroundStyle(.secondary)
+                }
                 if vault.needsSetup || vault.isLocked {
-                    Button(vault.needsSetup ? "Set Up…" : "Unlock…") { ModalPresentation.schedule { action { try vault.ensureAvailable() } } }
+                    Button(vault.needsSetup ? "Set Up…" : "Unlock…") { ModalPresentation.schedule { action { try vault.ensureAvailable() } } }.dialogTabStop()
                 } else {
-                    Label(vault.isProtected ? "Unlocked" : "Automatic unlock", systemImage: "lock.open")
-                        .font(.body).foregroundStyle(vault.isProtected ? Color.secondary : Color.orange)
                     Menu {
-                        Button("Change Master Password…") { ModalPresentation.schedule { _ = vault.showAccessDialog(mode: .change) } }
+                        Button(vault.masterPasswordActionTitle + "…") {
+                            ModalPresentation.schedule { _ = vault.showAccessDialog(mode: .change) }
+                        }
                         if vault.isProtected {
                             Button("Disable Master Password…") {
                                 guard model.confirm("Disable Master Password?",
@@ -74,21 +92,21 @@ struct CredentialsSettingsView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
-                    }.menuStyle(.borderlessButton).fixedSize()
+                    }.dialogTabStop().menuStyle(.borderlessButton).fixedSize()
                         .help("Password storage protection")
                 }
             }
-            if let problem = vault.loadError { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
+            if let problem = vault.loadError { IssueLabel(problem).textSelection(.enabled) }
             else if vault.needsSetup { Text("New local password storage. Existing Keychain passwords are not imported.").foregroundStyle(.secondary) }
-            else if vault.isLocked { Text("Locked. Unlock to access saved credentials.").foregroundStyle(.secondary) }
+            else if vault.isLocked { Text("Unlock to access saved credentials.").foregroundStyle(.secondary) }
             else {
-                SettingsSearchField(placeholder: "Search name, username or host", text: $search)
+                SettingsSearchField(placeholder: "Search name, username or host", text: $search).dialogTabStop()
                     .frame(height: 24)
                 Picker("Show", selection: $filter) {
                     Text("All").tag("All")
                     Text("Sessions").tag("Sessions")
                     Text("Shared").tag("Shared")
-                }.pickerStyle(.segmented).labelsHidden()
+                }.dialogTabStop().pickerStyle(.segmented).labelsHidden()
                 HStack(alignment: .top, spacing: 0) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -99,7 +117,7 @@ struct CredentialsSettingsView: View {
                                     editing = SavedCredential(title: "", username: NSUserName(), password: "")
                                 } label: {
                                     Label("Add…", systemImage: "plus")
-                                }.disabled(model.readOnly)
+                                }.dialogTabStop().disabled(model.readOnly)
                                     .help("Add shared credential").accessibilityLabel("Add shared credential")
                             }
                         }
@@ -113,9 +131,14 @@ struct CredentialsSettingsView: View {
                                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
                             }.padding(.vertical, 2).tag(item.id)
-                        }.listStyle(.plain)
+                        }.dialogTabStop().listStyle(.plain)
+                        .contextMenu(forSelectionType: UUID.self) { ids in
+                            if ids.count == 1, let entry = visibleEntries.first(where: { ids.contains($0.id) }) {
+                                actions(for: entry).disabled(model.readOnly)
+                            }
+                        }
                         .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                        .persistentScrollIndicators(controlSize: .small)
+                        .persistentListScroller()
                         .scrollContentBackground(.hidden)
                         .overlay {
                             if visibleEntries.isEmpty {
@@ -125,7 +148,7 @@ struct CredentialsSettingsView: View {
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     Spacer().frame(width: SettingsStyle.sectionSpacing)
-                    VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
+                    VStack(alignment: .leading, spacing: SettingsStyle.rowSpacing) {
                         if let selection {
                             Label(selection.shared ? "Shared Credential" : "Session Password",
                                   systemImage: selection.shared ? "person.2" : "terminal")
@@ -146,15 +169,9 @@ struct CredentialsSettingsView: View {
                             Divider()
                             SavedPasswordView(vault: vault, passwordID: selection.id).id(selection.id)
                             if selection.shared {
-                                HStack {
-                                    Button("Edit…") { action { editing = try vault.credential(selection.id) } }
-                                    Button("Delete…") { model.deleteSharedCredential(selection.id) }
-                                }.disabled(model.readOnly)
-                            } else if let profile = model.profiles.first(where: { $0.id == selection.id }) {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    ChangeSessionPasswordButton(model: model, profile: profile)
-                                    Button("Session Settings…") { editingSession = ProfileDraft(profile) }
-                                }.disabled(model.readOnly)
+                                HStack { actions(for: selection) }.disabled(model.readOnly)
+                            } else {
+                                VStack(alignment: .leading, spacing: 6) { actions(for: selection) }.disabled(model.readOnly)
                             }
                         } else {
                             Spacer()
@@ -170,7 +187,7 @@ struct CredentialsSettingsView: View {
                     .frame(width: 270, alignment: .topLeading)
                 }.frame(maxHeight: .infinity)
             }
-            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error { IssueLabel(error).font(.caption) }
         }.padding(SettingsStyle.pageInset)
         .sheetWithoutAnimation(item: $editing) { CredentialEditor(model: model, credential: $0) }
         .sheetWithoutAnimation(item: $editingSession) { ProfileEditor(model: model, draft: $0) }
@@ -204,7 +221,7 @@ private struct CredentialEditor: View {
                 RevealablePasswordField("Password", text: $value.password, focus: $focus, confirmation: $confirmation)
             }
             Text("Changes apply to all linked sessions on their next connection.").font(.caption).foregroundStyle(.secondary)
-            if let error { Text(error).foregroundStyle(.red).font(.caption) }
+            if let error { IssueLabel(error).font(.caption) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).focused($focus, equals: .cancel)
@@ -230,7 +247,7 @@ struct ChangeSessionPasswordButton: View {
                 }
                 panel.run()
             }
-        }
+        }.dialogTabStop()
         .disabled(model.readOnly || !profile.savePassword || profile.credentialID != nil ||
                   !profile.connectionType.usesSSH || !profile.authentication.supportsPassword)
     }
@@ -241,7 +258,6 @@ struct SavedPasswordView: View {
     let passwordID: UUID
     @ViewState private var revealedPassword: String?
     @ViewState private var copiedChange: Int?
-    @ViewState private var error: String?
 
     private func savedPassword() throws -> String {
         try vault.ensureAvailable()
@@ -255,16 +271,22 @@ struct SavedPasswordView: View {
         let item = NSPasteboardItem()
         guard item.setString(password, forType: .string),
               item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")) else {
-            error = "Could not prepare the password for copying."
+            reportUnavailable("Could not prepare the password for copying.")
             return
         }
         let board = NSPasteboard.general
         board.clearContents()
         guard board.writeObjects([item]) else {
-            error = "Could not copy the password."
+            reportUnavailable("Could not copy the password.")
             return
         }
         copiedChange = board.changeCount
+    }
+
+    private func reportUnavailable(_ message: String) {
+        ModalPresentation.schedule {
+            ConfirmationPanel(title: "Password Unavailable", text: message, buttons: ["OK"]).run()
+        }
     }
 
     private func hide() {
@@ -289,12 +311,12 @@ struct SavedPasswordView: View {
                         do {
                             revealedPassword = try savedPassword()
                         } catch {
-                            self.error = error.localizedDescription
+                            reportUnavailable(error.localizedDescription)
                         }
                     }
                 } label: {
                     Image(systemName: revealedPassword == nil ? "eye" : "eye.slash")
-                }
+                }.dialogTabStop()
                 .buttonStyle(.borderless)
                 .help(revealedPassword == nil ? "Show password" : "Hide password")
                 .accessibilityLabel(revealedPassword == nil ? "Show password" : "Hide password")
@@ -305,7 +327,7 @@ struct SavedPasswordView: View {
                             .contentTransition(.symbolEffect(.replace))
                             .symbolEffect(.bounce, value: copiedChange ?? 0)
                             .frame(width: 20, height: 20)
-                    }
+                    }.dialogTabStop()
                     .buttonStyle(.borderless)
                     .help("Copy password")
                     .accessibilityLabel(copiedChange == nil ? "Copy password" : "Password copied")
@@ -329,12 +351,6 @@ struct SavedPasswordView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in hide() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in hide() }
         .onDisappear { hide() }
-        .alert("Password Unavailable", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") { error = nil }
-        } message: {
-            Text(error ?? "")
-        }
-        .withoutPresentationAnimation(when: error != nil)
     }
 }
 
@@ -349,14 +365,14 @@ struct CredentialSelectionView: View {
             HStack {
                 Text(credentialID == nil ? sessionCredentialsTitle : "Shared credential selected")
                 Spacer()
-                Button(vault.needsSetup ? "Set Up Credentials…" : "Unlock Credentials…") { try? vault.ensureAvailable() }
+                Button(vault.needsSetup ? "Set Up Credentials…" : "Unlock Credentials…") { try? vault.ensureAvailable() }.dialogTabStop()
             }
         } else {
             Picker("Credentials", selection: $credentialID) {
                 Text(sessionCredentialsTitle).tag(nil as UUID?)
                 ForEach(vault.credentials) { Text($0.title).tag(Optional($0.id)) }
                 if let credentialID, !vault.credentials.contains(where: { $0.id == credentialID }) { Text("Missing credential").tag(Optional(credentialID)) }
-            }
+            }.dialogTabStop()
             .onAppear { selectOnlyCredentialIfNeeded() }
             .onChange(of: vault.credentials.map(\.id)) { _, _ in selectOnlyCredentialIfNeeded() }
         }

@@ -17,9 +17,9 @@ struct KeySelectionView: View {
                 selectedKey: keyID, title: title,
                 select: { keyID = $0; error = nil },
                 chooseFile: { chooseFile(from: $0) }
-            )
+            ).dialogTabStop()
             if let message = error ?? library.loadError {
-                Text(message).foregroundStyle(.red).font(.caption)
+                IssueLabel(message).font(.caption)
             }
         }
     }
@@ -166,7 +166,7 @@ extension View {
     func settingsList() -> some View {
         listStyle(.inset)
             .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .persistentScrollIndicators(controlSize: .small)
+            .persistentListScroller()
             .scrollContentBackground(.hidden)
             .settingsGroup(padding: 4)
     }
@@ -193,7 +193,7 @@ struct SettingsSwitch: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        }.dialogTabStop()
         .toggleStyle(.switch)
     }
 }
@@ -264,6 +264,8 @@ struct AppSettingsView: View {
     let model: AppModel
     let library: SSHKeyLibrary
     @ViewState private var selectedTab: Tab = .general
+    @FocusState private var focusedTab: Tab?
+    @ViewState private var firstControl: DialogTabStops.Stop?
 
     private enum Tab: String, CaseIterable {
         case general = "General"
@@ -289,23 +291,57 @@ struct AppSettingsView: View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Tab.allCases, id: \.self) { tab in
-                    Button { selectedTab = tab } label: {
+                    let isSelected = selectedTab == tab
+                    Button {
+                        selectedTab = tab
+                        focusedTab = tab
+                    } label: {
                         Label(tab.rawValue, systemImage: tab.icon)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
-                            .background(selectedTab == tab ? Color.accentColor.opacity(0.2) : .clear,
+                            .background(isSelected ? Color.accentColor.opacity(0.2) : .clear,
                                         in: RoundedRectangle(cornerRadius: 5))
                             .contentShape(Rectangle())
+                    }.dialogTabStop($focusedTab, equals: tab)
+                    .transformPreference(DialogTabStops.self) { stops in
+                        if !isSelected { stops.removeAll() }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }.frame(width: 170)
+            .focusEffectDisabled()
+            .onChange(of: focusedTab) {
+                if let focusedTab { selectedTab = focusedTab }
+            }
+            .onKeyPress(keys: [.upArrow, .downArrow]) { key in
+                let tabs = Tab.allCases
+                guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty,
+                      let index = tabs.firstIndex(of: focusedTab ?? selectedTab) else { return .ignored }
+                let next = index + (key.key == .upArrow ? -1 : 1)
+                if tabs.indices.contains(next) { focusedTab = tabs[next] }
+                return .handled
+            }
+            .onKeyPress(keys: [.rightArrow]) { key in
+                guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty,
+                      let firstControl else { return .ignored }
+                firstControl.focus()
+                return .handled
+            }
             Divider()
             settingsPage.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .onPreferenceChange(DialogTabStops.self) { firstControl = $0.first }
+                .onKeyPress(keys: [.leftArrow]) { key in
+                    guard key.modifiers.intersection([.command, .option, .control, .shift]).isEmpty else { return .ignored }
+                    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView,
+                       NSMaxRange(editor.selectedRange()) > 0 { return .ignored }
+                    focusedTab = selectedTab
+                    return .handled
+                }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(SettingsStyle.pageInset)
         .controlSize(.regular)
         .overlay(alignment: .bottom) { OperationStatusView(model: model) }
+        .dialogTabOrder()
     }
 
     @ViewBuilder private var settingsPage: some View {
@@ -359,10 +395,10 @@ private struct GeneralSettingsView: View {
             }
         )) {
             SessionProfileLabel(profile: profile)
-        }
+        }.dialogTabStop()
         .toggleStyle(.checkbox)
         .frame(maxWidth: .infinity, minHeight: managerTextSize + 6, alignment: .leading)
-        .help(profile.endpoint)
+        .help(profile.displayEndpoint())
     }
 
     private var startupList: some View {
@@ -370,7 +406,7 @@ private struct GeneralSettingsView: View {
             HStack {
                 Text("Startup order").font(.subheadline.weight(.semibold))
                 Spacer()
-                Button(action: chooseStartupSessions) { Label("Add…", systemImage: "plus") }
+                Button(action: chooseStartupSessions) { Label("Add…", systemImage: "plus") }.dialogTabStop()
             }
             .padding(10)
 
@@ -384,13 +420,13 @@ private struct GeneralSettingsView: View {
                             .truncationMode(.middle)
                             .help(startupSessionName(profile))
                         Spacer(minLength: 8)
-                        Button { moveStartupSession(id, by: -1) } label: { Image(systemName: "arrow.up") }
+                        Button { moveStartupSession(id, by: -1) } label: { Image(systemName: "arrow.up") }.dialogTabStop()
                             .accessibilityLabel("Move up").help("Move up")
                             .disabled(id == model.startupSessionIDs.first)
-                        Button { moveStartupSession(id, by: 1) } label: { Image(systemName: "arrow.down") }
+                        Button { moveStartupSession(id, by: 1) } label: { Image(systemName: "arrow.down") }.dialogTabStop()
                             .accessibilityLabel("Move down").help("Move down")
                             .disabled(id == model.startupSessionIDs.last)
-                        Button { model.startupSessionIDs.removeAll { $0 == id } } label: { Image(systemName: "minus.circle") }
+                        Button { model.startupSessionIDs.removeAll { $0 == id } } label: { Image(systemName: "minus.circle") }.dialogTabStop()
                             .accessibilityLabel("Remove from startup").help("Remove from startup")
                     }
                     .buttonStyle(.borderless)
@@ -435,7 +471,7 @@ private struct GeneralSettingsView: View {
                             Text("Local Shell").tag("localShell")
                             Text("Quick Connect").tag("quickConnect")
                             Text("Saved Sessions…").tag("session")
-                        }.labelsHidden()
+                        }.dialogTabStop().labelsHidden()
                     }
                 }
                 .settingsGroup()
@@ -449,17 +485,17 @@ private struct GeneralSettingsView: View {
         .sheetWithoutAnimation(isPresented: $choosingStartup) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Choose Startup Sessions").font(.headline)
-                TextField("Search sessions or folders", text: $startupQuery)
+                TextField("Search sessions or folders", text: $startupQuery).dialogTabStop()
                 SavedSessionPickerTree(model: model, search: startupQuery, row: startupSelectionRow)
                 HStack {
                     Spacer()
-                    Button("Cancel") { choosingStartup = false }.keyboardShortcut(.cancelAction)
+                    Button("Cancel") { choosingStartup = false }.dialogTabStop().keyboardShortcut(.cancelAction)
                     Button("Done") {
                         let available = Set(model.profiles.map(\.id))
                         model.startupSessionIDs = pendingStartupIDs.filter { available.contains($0) }
                         if !model.startupSessionIDs.isEmpty { model.startupAction = "session" }
                         choosingStartup = false
-                    }
+                    }.dialogTabStop()
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.readOnly)
                 }
@@ -520,17 +556,17 @@ private struct TerminalSettingsView: View {
                                 ForEach(fonts, id: \.name) { option in
                                     Text(option.family).tag(option.name)
                                 }
-                            }.labelsHidden()
+                            }.dialogTabStop().labelsHidden()
                         }
                         GridRow {
                             Text("Font size").foregroundStyle(.secondary)
                             HStack(spacing: 8) {
                                 TextField("Font size", value: boundedInteger($size, range: 9...30, fallback: 13),
-                                          format: .number.grouping(.never))
+                                          format: .number.grouping(.never)).dialogTabStop()
                                     .labelsHidden()
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 72)
-                                Stepper("Font size", value: boundedInteger($size, range: 9...30, fallback: 13), in: 9...30)
+                                Stepper("Font size", value: boundedInteger($size, range: 9...30, fallback: 13), in: 9...30).dialogTabStop()
                                     .labelsHidden()
                                 Text("pt").foregroundStyle(.secondary)
                             }
@@ -541,13 +577,13 @@ private struct TerminalSettingsView: View {
                                 ForEach(TerminalColorScheme.allCases) { scheme in
                                     Text(scheme.name).tag(scheme.rawValue)
                                 }
-                            }.labelsHidden()
+                            }.dialogTabStop().labelsHidden()
                         }
                         GridRow {
                             Text("Scrollback").foregroundStyle(.secondary)
                             HStack(spacing: 8) {
                                 TextField("Scrollback", value: boundedInteger($scrollback, range: 1000...50000, fallback: 10000),
-                                          format: .number.grouping(.never))
+                                          format: .number.grouping(.never)).dialogTabStop()
                                     .labelsHidden()
                                     .textFieldStyle(.roundedBorder)
                                     .frame(width: 100)
@@ -608,18 +644,17 @@ private struct KeyLibraryView: View {
     let library: SSHKeyLibrary
     @ViewState private var selected: UUID?
     @ViewState private var error: String?
-    @ViewState private var name = ""
     @ViewState private var importJob: Task<Void, Never>?
     var body: some View {
         VStack(alignment: .leading, spacing: SettingsStyle.sectionSpacing) {
             HStack {
                 SettingsPageTitle("SSH Keys"); Spacer()
-                Button("Import Key…") { ModalPresentation.schedule { add() } }
+                Button("Import Key…") { ModalPresentation.schedule { add() } }.dialogTabStop()
             }.disabled(library.busy)
             if library.busy {
                 HStack {
                     ProgressView("Inspecting SSH key…").controlSize(.small)
-                    Button("Cancel") { importJob?.cancel() }
+                    Button("Cancel") { importJob?.cancel() }.dialogTabStop()
                 }
             }
             Table(keyRows, selection: $selected) {
@@ -632,12 +667,13 @@ private struct KeyLibraryView: View {
                 TableColumn("Passphrase") { row in
                     status(row)
                 }.width(118)
-            }
+            }.dialogTabStop()
             .contextMenu(forSelectionType: UUID.self) { ids in
                 if ids.count == 1, let key = library.keys.first(where: { ids.contains($0.id) }) {
                     actions(key)
                 }
             }
+            .persistentListScroller()
             .frame(minHeight: 105)
             .settingsGroup(padding: 4)
             .overlay {
@@ -660,21 +696,13 @@ private struct KeyLibraryView: View {
             }
             Text("Passphrase changes and removal apply only to the copy in muty.")
                 .font(.caption).foregroundStyle(.secondary)
-            if let error = error ?? library.loadError { Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
+            if let error = error ?? library.loadError { IssueLabel(error).font(.caption).textSelection(.enabled) }
         }
         .padding(SettingsStyle.pageInset)
         .onDisappear { importJob?.cancel() }
-        .alert("Rename SSH Key", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-            TextField("Key name", text: $name)
-            Button("Cancel", role: .cancel) {}
-            Button("Rename") {
-                if let key = renaming { perform { try library.rename(key, to: name) } }
-            }
-        }
     }
 
     @ViewState private var details: [UUID: SSHKeyLibrary.Details] = [:]
-    @ViewState private var renaming: SSHKeyRecord?
 
     @ViewState private var failedInspections: Set<UUID> = []
 
@@ -691,8 +719,8 @@ private struct KeyLibraryView: View {
     }
 
     @ViewBuilder private func status(_ row: KeyRow) -> some View {
-        if row.key.pendingDeletion == true { Text("Retry removal").foregroundStyle(.orange) }
-        else if !row.key.imported { Text("Unavailable").foregroundStyle(.orange) }
+        if row.key.pendingDeletion == true { Text("Retry removal").foregroundStyle(.secondary) }
+        else if !row.key.imported { Text("Unavailable").foregroundStyle(.secondary) }
         else if let info = row.info {
             if row.key.passphraseID != nil { Label("Saved", systemImage: "lock.fill") }
             else if info.protected { Label("Protected", systemImage: "lock") }
@@ -712,7 +740,7 @@ private struct KeyLibraryView: View {
                     if let fingerprint = info?.fingerprint {
                         Text(fingerprint).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(fingerprint).textSelection(.enabled)
                     } else if info?.protected == true {
-                        Button("Unlock to View…") { unlock(key, save: false) }.disabled(library.busy)
+                        Button("Unlock to View…") { unlock(key, save: false) }.dialogTabStop().disabled(library.busy)
                     } else { Text(failedInspections.contains(key.id) || !key.available ? "Unavailable" : "Checking…") }
                     keyIcon("Copy Fingerprint", "doc.on.doc") { copyValue(key, publicKey: false) }
                         .disabled(info == nil || library.busy || key.pendingDeletion == true)
@@ -732,18 +760,18 @@ private struct KeyLibraryView: View {
             Divider()
             HStack(spacing: 6) {
                 if key.pendingDeletion != true {
-                    Button("Copy Public Key") { copyValue(key, publicKey: true) }.disabled(info == nil)
-                    Button("Export…") { exportKey(key) }.disabled(info == nil)
+                    Button("Copy Public Key") { copyValue(key, publicKey: true) }.dialogTabStop().disabled(info == nil)
+                    Button("Export…") { exportKey(key) }.dialogTabStop().disabled(info == nil)
                     if let info, !info.protected, key.passphraseID == nil {
-                        Button("Set Passphrase…") { editProtection(key, info: info, remove: false) }
+                        Button("Set Passphrase…") { editProtection(key, info: info, remove: false) }.dialogTabStop()
                     } else if key.available && (info != nil || key.passphraseID != nil) {
-                        Menu("Passphrase") { protectionActions(key) }.fixedSize()
+                        Menu("Passphrase") { protectionActions(key) }.dialogTabStop().fixedSize()
                     }
                     Spacer()
                     keyIcon("Rename…", "pencil") { beginRename(key) }
                     keyIcon("Remove…", "trash") { remove(key) }
                 } else {
-                    Button("Retry Removal…", role: .destructive) { remove(key) }
+                    Button("Retry Removal…", role: .destructive) { remove(key) }.dialogTabStop()
                 }
             }.controlSize(.small).disabled(library.busy)
         }
@@ -751,7 +779,7 @@ private struct KeyLibraryView: View {
     }
 
     private func keyIcon(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Label(title, systemImage: symbol) }
+        Button(action: action) { Label(title, systemImage: symbol) }.dialogTabStop()
             .labelStyle(.iconOnly).buttonStyle(PanelIconStyle()).help(title)
     }
 
@@ -760,8 +788,11 @@ private struct KeyLibraryView: View {
     }
 
     private func beginRename(_ key: SSHKeyRecord) {
-        name = key.name
-        renaming = key
+        ModalPresentation.schedule {
+            if let name = ConfirmationPanel.prompt(title: "Rename SSH Key", placeholder: "Key name", value: key.name, action: "Rename") {
+                perform { try library.rename(key, to: name) }
+            }
+        }
     }
 
     @ViewBuilder private func passphraseAction(_ key: SSHKeyRecord) -> some View {
@@ -909,13 +940,9 @@ private struct KeyLibraryView: View {
         }
         if key.passphraseID != nil { notice += "\n\nThe saved passphrase will also be deleted from the vault." }
         if !dependent.isEmpty {
-            let alert = NSAlert()
-            alert.messageText = "Remove Key?"
-            alert.informativeText = notice
-            alert.addButton(withTitle: "Remove and Use Password")
-            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-            alert.addButton(withTitle: "Remove Key Only")
-            let response = alert.runWithoutAnimation()
+            let response = ConfirmationPanel(title: "Remove Key?", text: notice,
+                                             buttons: ["Remove and Use Password", "Cancel", "Remove Key Only"],
+                                             cancelIndex: 1).run()
             guard response == .alertFirstButtonReturn || response == .alertThirdButtonReturn else { return }
             perform {
                 if response == .alertFirstButtonReturn {

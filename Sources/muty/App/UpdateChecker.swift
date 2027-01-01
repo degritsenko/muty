@@ -63,7 +63,6 @@ final class UpdateChecker {
                       let currentString = Bundle.main.mutyReleaseVersion else {
                     throw MutyError("Could not determine the release version.")
                 }
-                let alert = NSAlert()
                 if current.lexicographicallyPrecedes(remote) || (current == remote && currentString.hasPrefix(baseVersion + "-rc.")) {
                     if automatically {
                         checking = false
@@ -73,27 +72,21 @@ final class UpdateChecker {
                         try Task.checkCancellation()
                         guard UserDefaults.standard.bool(forKey: "checkUpdatesOnLaunch") else { return }
                     }
-                    alert.messageText = "muty \(latest) is available"
-                    alert.informativeText = "You are using \(currentString). Open GitHub Releases to read the changes and download the update. Install it manually."
-                    alert.addButton(withTitle: "Open Release")
-                    alert.addButton(withTitle: "Later")
-                    if alert.runWithoutAnimation() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasesURL) }
+                    let panel = ConfirmationPanel(title: "muty \(latest) is available",
+                                                  text: "You are using \(currentString). Open GitHub Releases to read the changes and download the update. Install it manually.",
+                                                  buttons: ["Open Release", "Later"], cancelIndex: 1)
+                    if panel.run() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasesURL) }
                 } else {
                     guard !automatically else { return }
-                    alert.messageText = "You’re up to date"
-                    alert.informativeText = "You are using muty \(currentString). Latest version: \(latest)."
-                    alert.addButton(withTitle: "OK")
-                    alert.runWithoutAnimation()
+                    ConfirmationPanel(title: "You’re up to date",
+                                      text: "You are using muty \(currentString). Latest version: \(latest).", buttons: ["OK"]).run()
                 }
             } catch {
                 guard !Task.isCancelled else { return }
                 guard !automatically else { return }
-                let alert = NSAlert()
-                alert.messageText = "Could Not Check for Updates"
-                alert.informativeText = error.localizedDescription
-                alert.addButton(withTitle: "OK")
-                alert.addButton(withTitle: "Open Releases")
-                if alert.runWithoutAnimation() == .alertSecondButtonReturn { NSWorkspace.shared.open(releasesURL) }
+                let panel = ConfirmationPanel(title: "Could Not Check for Updates", text: error.localizedDescription,
+                                              buttons: ["OK", "Open Releases"], cancelIndex: 0)
+                if panel.run() == .alertSecondButtonReturn { NSWorkspace.shared.open(releasesURL) }
             }
         }
     }

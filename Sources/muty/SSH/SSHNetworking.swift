@@ -4,6 +4,7 @@ struct PortForward: Codable, Identifiable, Equatable {
     enum Kind: String, Codable, CaseIterable, Identifiable {
         case local, remote, socks
         var id: String { rawValue }
+        var defaultListenPort: Int { self == .socks ? 1080 : 8080 }
         var title: String { switch self { case .local: return "Local"; case .remote: return "Remote"; case .socks: return "SOCKS" } }
     }
     var name: String?
@@ -11,9 +12,17 @@ struct PortForward: Codable, Identifiable, Equatable {
     var id = UUID()
     var kind: Kind = .local
     var bindAddress = "127.0.0.1"
-    var listenPort = 8080
+    var listenPort = Kind.local.defaultListenPort
     var destinationHost = "localhost"
     var destinationPort = 80
+
+    mutating func suggestListenPort(among rules: [PortForward]) {
+        let used = Set(rules.filter {
+            $0.id != id && $0.enabled != false && ($0.kind == .remote) == (kind == .remote)
+        }.map(\.listenPort))
+        listenPort = kind.defaultListenPort
+        while used.contains(listenPort), listenPort < 65535 { listenPort += 1 }
+    }
 
     var listenerKey: String {
         let scope = kind == .remote ? "remote" : "local"

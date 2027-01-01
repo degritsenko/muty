@@ -41,10 +41,10 @@ struct QuickConnectView: View {
                     HStack(spacing: 16) {
                         Picker("Protocol", selection: $connectionType) {
                             ForEach(ConnectionType.allCases.filter { $0 != .files }) { Text($0.title).tag($0) }
-                        }.labelsHidden()
+                        }.dialogTabStop().labelsHidden()
                         if connectionType.usesSSH {
-                            Toggle("SSH", isOn: $sshEnabled).disabled(sshEnabled && !sftpEnabled)
-                            Toggle("SFTP", isOn: $sftpEnabled).disabled(sftpEnabled && !sshEnabled)
+                            Toggle("SSH", isOn: $sshEnabled).dialogTabStop().disabled(sshEnabled && !sftpEnabled)
+                            Toggle("SFTP", isOn: $sftpEnabled).dialogTabStop().disabled(sftpEnabled && !sshEnabled)
                         }
                     }.toggleStyle(.checkbox)
                 }
@@ -52,9 +52,9 @@ struct QuickConnectView: View {
                     GridRow {
                         SettingsFieldLabel("Host / IP")
                         HStack(spacing: 10) {
-                            TextField("Host", text: $host)
+                            TextField("Host", text: $host).dialogTabStop()
                             Text("Port").foregroundStyle(.secondary)
-                            TextField("Port", text: $port).frame(width: SettingsStyle.portWidth)
+                            TextField("Port", text: $port).dialogTabStop().frame(width: SettingsStyle.portWidth)
                         }
                     }
                     GridRow {
@@ -73,7 +73,7 @@ struct QuickConnectView: View {
                         SettingsFieldLabel("Method")
                         Picker("Authentication", selection: $authentication) {
                             ForEach(AuthenticationMode.allCases) { Text($0.title).tag($0) }
-                        }.labelsHidden()
+                        }.dialogTabStop().labelsHidden()
                     }
                     GridRow {
                         SettingsFieldLabel("Username")
@@ -83,7 +83,7 @@ struct QuickConnectView: View {
                                     ?? "Unlock credentials to view")
                         } else {
                             TextField("Username", text: $user)
-                                .focused($usernameFocused)
+                                .dialogTabStop($usernameFocused)
                                 .accessibilityLabel("Username")
                         }
                     }
@@ -117,16 +117,16 @@ struct QuickConnectView: View {
             }
             Text(connectionHint)
                 .font(.caption).foregroundStyle(.secondary)
-            if let error { Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled) }
+            if let error { IssueLabel(error).font(.callout).textSelection(.enabled) }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { dismiss() }.dialogTabStop().keyboardShortcut(.cancelAction)
                 Button("Connect") {
                     do {
-                        var profile = SessionProfile()
-                        profile.connectionType = connectionType
-                        profile.sshEnabled = sshEnabled; profile.sftpEnabled = sftpEnabled
                         if connectionType.usesSSH {
+                            var profile = SessionProfile()
+                            profile.connectionType = connectionType
+                            profile.sshEnabled = sshEnabled; profile.sftpEnabled = sftpEnabled
                             guard let number = Int(port) else { throw MutyError("Enter a valid port.") }
                             let selectedUser: String
                             if authentication.supportsPassword, let credentialID {
@@ -151,14 +151,16 @@ struct QuickConnectView: View {
                             if authentication.supportsKey {
                                 try model.validateSSHKeySelection(profile)
                             }
+                            model.connect(try profile.validated(), temporary: true)
+                        } else {
+                            model.openLocalShell()
                         }
-                        model.connect(try profile.validated(), temporary: true)
                         dismiss()
                     } catch SessionProfile.ValidationError.missingUsername {
                         self.error = SessionProfile.ValidationError.missingUsername.localizedDescription
                         usernameFocused = true
                     } catch { self.error = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction)
+                }.dialogTabStop().keyboardShortcut(.defaultAction)
             }
         }.padding(SettingsStyle.pageInset).frame(minWidth: 480)
         .fixedSize(horizontal: false, vertical: true)

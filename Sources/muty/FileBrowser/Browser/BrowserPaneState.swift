@@ -1,15 +1,39 @@
 import Foundation
 import Observation
 
+struct BrowserIssue {
+    let id = UUID()
+    let message: String
+    let isFailure: Bool
+    let retryPath: String?
+
+    init(_ message: String, isFailure: Bool = true, retryPath: String? = nil) {
+        self.message = message
+        self.isFailure = isFailure
+        self.retryPath = retryPath
+    }
+}
+
 @MainActor
 @Observable
 final class BrowserPaneState {
+    var issue: BrowserIssue?
+    var temporaryNotice: String?
+
+    func report(_ error: Error, preserving: Bool = false, retryPath: String? = nil) {
+        guard !(error is CancellationError), !preserving || issue == nil else { return }
+        issue = BrowserIssue(error.localizedDescription, retryPath: retryPath)
+    }
+
+    func showUnavailableLink(_ name: String) {
+        issue = BrowserIssue("The target of “" + name + "” is unavailable.")
+    }
+
     let watcher = DirectoryWatcher()
     private(set) var directory: BrowserDirectory
     private(set) var history = DirectoryHistory()
     private(set) var files: [BrowserFile] = []
     private(set) var filesRevision: UInt64 = 0
-    @ObservationIgnored private(set) var resolvedLinksRevision: UInt64?
     var sortOrder = [KeyPathComparator(\BrowserFile.name)]
     var filterVisible = false
     var nameFilter = ""
@@ -23,7 +47,11 @@ final class BrowserPaneState {
         directory = BrowserDirectory(canonicalPath: path)
     }
 
-    func navigate(to next: BrowserDirectory, historyPosition: Int?) {
+    func navigate(to next: BrowserDirectory, historyPosition: Int?, preservingError: Bool = false) {
+        if !preservingError {
+            issue = nil
+            temporaryNotice = nil
+        }
         directory = next
         history.record(next.logicalPath, position: historyPosition)
     }
@@ -33,13 +61,5 @@ final class BrowserPaneState {
         files = entries
         // Track every listing, even when filenames compare equal under Unicode normalization.
         filesRevision &+= 1
-        resolvedLinksRevision = nil
-    }
-
-    func applyResolvedLinks(_ entries: [BrowserFile], forRevision revision: UInt64) {
-        guard filesRevision == revision else { return }
-        files = entries
-        filesRevision &+= 1
-        resolvedLinksRevision = filesRevision
     }
 }

@@ -134,10 +134,10 @@ struct SFTPBookmarksMenu: View {
                 ForEach(destinationBookmarks) { bookmark in
                     if browser.localOnly || !remote, bookmark.directoryPath == nil, bookmark.localPath != bookmark.remotePath {
                         Menu(bookmark.name) {
-                            Button("Left · " + bookmark.localPath) {
+                            Button(bookmark.localPath) {
                                 browser.openBookmark(bookmark, remote: remote, directoryPath: bookmark.localPath)
                             }
-                            Button("Right · " + bookmark.remotePath) {
+                            Button(bookmark.remotePath) {
                                 browser.openBookmark(bookmark, remote: remote, directoryPath: bookmark.remotePath)
                             }
                         }

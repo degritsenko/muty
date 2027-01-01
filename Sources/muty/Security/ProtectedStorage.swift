@@ -4,6 +4,12 @@ import CommonCrypto
 import Darwin
 
 enum ProtectedStorage {
+    // An authentication failure can mean either a wrong password or damaged data.
+    struct UnlockFailure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
     static let limit = 64_000_000
 
     static func load(_ url: URL) throws -> Data {

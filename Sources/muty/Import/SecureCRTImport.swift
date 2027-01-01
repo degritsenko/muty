@@ -185,11 +185,12 @@ extension AppModel {
             // Standalone named credentials can also be imported without sessions.
             if preview.profiles.isEmpty { backup.restoredCredentials = preview.credentials }
         }
-        try importConfiguration(backup, selected: Set(backup.sessions.map(\.id)), keyBindings: [:],
-                                options: .init(restorePasswords: importPasswords, replacePasswords: importPasswords && replacePasswords,
-                                linkExistingCredentials: true))
+        let options = RestoreOptions(restorePasswords: importPasswords, replacePasswords: importPasswords && replacePasswords,
+                                     linkExistingCredentials: true)
+        let plan = try prepareRestore(backup, selected: Set(backup.sessions.map(\.id)), keyBindings: [:], options: options)
+        try applyRestore(plan)
         if skipped > 0 || omittedPasswords > 0 {
-            showOperationStatus((operationStatus ?? "Import complete.") + " \(skipped) sessions and \(omittedPasswords) unavailable/incompatible password records skipped.", kind: .warning)
+            operationNotice = OperationNotice(message: plan.result + " \(skipped) sessions and \(omittedPasswords) unavailable/incompatible password records skipped.", kind: .warning)
         }
     }
 
@@ -211,13 +212,13 @@ extension AppModel {
         panel.animationBehavior = .none
         guard panel.runModal() == .OK, let file = panel.url else { return }
         let passphrase = passphraseField.stringValue
-        showOperationStatus("Reading SecureCRT backup…", kind: .progress)
+        operationNotice = OperationNotice(message: "Reading SecureCRT backup…", kind: .progress)
         Task {
             do {
                 let preview = try await Task.detached(priority: .userInitiated) { try SecureCRTParser.read(file, configurationPassphrase: passphrase) }.value
-                operationStatus = nil
+                operationNotice = nil
                 importPreview = preview
-            } catch { operationStatus = nil; errorMessage = error.localizedDescription }
+            } catch { operationNotice = nil; errorMessage = error.localizedDescription }
         }
     }
 }
@@ -251,26 +252,26 @@ struct SessionImportView: View {
                 ForEach(preview.profiles) { profile in
                     VStack(alignment: .leading) {
                         Text([profile.folder, profile.name].compactMap { $0 }.joined(separator: "/"))
-                        Text(profile.endpoint).font(.caption).foregroundStyle(.secondary)
+                        Text(profile.displayEndpoint()).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 ForEach(Array(preview.passwordWarnings.enumerated()), id: \.offset) { _, reason in
-                    Text(reason).font(.caption).foregroundStyle(.orange)
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(Array(preview.skipped.enumerated()), id: \.offset) { _, reason in
-                    Text(reason).font(.caption).foregroundStyle(.orange)
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
                 }
-            }
+            }.dialogTabStop()
             .settingsList()
             .frame(minHeight: 140, idealHeight: SettingsStyle.previewHeight, maxHeight: SettingsStyle.previewHeight)
-            if let error { Text(error).foregroundStyle(.red) }
+            if let error { IssueLabel(error) }
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
+                Button("Cancel", role: .cancel) { dismiss() }.dialogTabStop()
                 Button("Import") {
                     do { try model.importSecureCRT(preview, importPasswords: importPasswords, replacePasswords: replacePasswords); dismiss() }
                     catch { self.error = error.localizedDescription }
-                }.disabled(model.readOnly || (preview.profiles.isEmpty && preview.folders.isEmpty && (!importPasswords || preview.credentials.isEmpty)))
+                }.dialogTabStop().disabled(model.readOnly || (preview.profiles.isEmpty && preview.folders.isEmpty && (!importPasswords || preview.credentials.isEmpty)))
             }
         }.padding(SettingsStyle.pageInset).frame(width: 620)
     }

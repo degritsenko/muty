@@ -162,10 +162,7 @@ struct TerminalWorkspace<Pane: View>: View {
             .disabled(!model.tabs.contains { !group.tabs.contains($0.id) })
             Button("New Local Shell") {
                 model.focusGroup(index)
-                var profile = SessionProfile()
-                profile.connectionType = .localShell
-                profile.name = "Local Shell"
-                model.connect(profile, manual: true, temporary: true)
+                model.openLocalShell(manual: true)
             }.buttonStyle(.borderless)
         }.fixedSize()
     }
@@ -193,7 +190,7 @@ struct TerminalWorkspace<Pane: View>: View {
     private var savedSessionPicker: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Open Saved Session").font(.headline)
-            TextField("Search sessions or folders", text: $sessionQuery)
+            TextField("Search sessions or folders", text: $sessionQuery).dialogTabStop()
             SavedSessionPickerTree(model: model, search: sessionQuery) { profile in
                 PaneSessionButton(profile: profile) { profile in
                     guard let index = sessionPickerIndex, model.splitGroups.indices.contains(index) else { return }
@@ -202,7 +199,7 @@ struct TerminalWorkspace<Pane: View>: View {
                     model.connect(profile)
                 }
             }
-            HStack { Spacer(); Button("Cancel") { sessionPickerIndex = nil }.keyboardShortcut(.cancelAction) }
+            HStack { Spacer(); Button("Cancel") { sessionPickerIndex = nil }.dialogTabStop().keyboardShortcut(.cancelAction) }
         }.padding().frame(width: 420, height: 360)
     }
 
@@ -517,7 +514,7 @@ private struct SavedSessionDisclosureStyle: DisclosureGroupStyle {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
-            }
+            }.dialogTabStop()
             .buttonStyle(.plain)
             .accessibilityValue(configuration.isExpanded ? "Expanded" : "Collapsed")
             if configuration.isExpanded {
@@ -568,10 +565,10 @@ struct PaneSessionButton: View {
                 SessionProfileIcon(profile: profile)
                 VStack(alignment: .leading) {
                     Text(profile.name)
-                    Text(profile.endpoint).font(.caption).foregroundStyle(.secondary)
+                    Text(profile.displayEndpoint()).font(.caption).foregroundStyle(.secondary)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
-        }.buttonStyle(.plain)
+        }.dialogTabStop().buttonStyle(.plain)
     }
 }
 

@@ -5,6 +5,7 @@ import SwiftUI
 // sees a drag. Track manual moves locally, leaving clicks and modified selection
 // to the outline. The list background owns the monitor for this tree.
 struct TreeDragRow: NSViewRepresentable {
+    static let resizeHandleWidth: CGFloat = 8
     let key: String?
     let parent: String?
     let folder: String?
@@ -12,7 +13,7 @@ struct TreeDragRow: NSViewRepresentable {
     var selection: Binding<Set<SessionRowID>>? = nil
     private var monitorOnly: Bool { selection != nil }
 
-    enum Position { case before, inside, after }
+    typealias Position = TableRowDrag.Position
 
     func placement(y: CGFloat, height: CGFloat) -> Position {
         let fraction = y / max(height, 1)
@@ -53,13 +54,12 @@ struct TreeDragRow: NSViewRepresentable {
         private func installMonitor() {
             if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
             guard window != nil, item?.monitorOnly == true else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-                guard let self, let window = self.window, event.window === window,
-                      event.clickCount == 1, event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
+            monitor = TableRowDrag.monitorClicks(in: self) { [weak self] event in
+                guard let self, let window = self.window,
+                      self.convert(event.locationInWindow, from: nil).x < self.bounds.maxX - TreeDragRow.resizeHandleWidth,
                       let row = self.row(at: event), let source = row.item, source.key != nil,
-                      source.folder != nil || row.convert(event.locationInWindow, from: nil).x < row.bounds.maxX - 22,
-                      self.track(source, rowView: row, in: window, from: event) else { return event }
-                return nil
+                      source.folder != nil || row.convert(event.locationInWindow, from: nil).x < row.bounds.maxX - 22 else { return false }
+                return self.track(source, rowView: row, in: window, from: event)
             }
         }
 
@@ -85,85 +85,11 @@ struct TreeDragRow: NSViewRepresentable {
             return closest
         }
 
-        // Move only the visible rows. Restore their layout before hit testing or committing a drop.
-        private final class Preview {
-            private var moved: [(NSTableRowView, CGFloat)] = []
-            private let outline = NSView()
-            private var originalZ: CGFloat = 0
-            private var wasLayerBacked = false
-            private var background: NSColor = .clear
-
-            func reset() {
-                outline.removeFromSuperview()
-                if let row = moved.first?.0 {
-                    row.layer?.zPosition = originalZ
-                    row.backgroundColor = background
-                    row.wantsLayer = wasLayerBacked
-                }
-                for (view, y) in moved { view.setFrameOrigin(NSPoint(x: view.frame.minX, y: y)) }
-                moved.removeAll(keepingCapacity: true)
-            }
-
-            func update(table: NSTableView, from: Int, over: Int, delta: CGFloat,
-                        folderEdge: Position?) -> Position? {
-                guard from >= 0, over >= 0, table.isFlipped,
-                      let row = table.rowView(atRow: from, makeIfNecessary: false) else { return nil }
-                let rect = table.rect(ofRow: from)
-                let visible = table.visibleRect
-                let dy = min(max(0, visible.maxY - rect.maxY), max(min(0, visible.minY - rect.minY), delta))
-                let target = table.rect(ofRow: over)
-                let movingDown = over > from
-                let edge = (movingDown ? rect.maxY : rect.minY) + dy
-                let position = folderEdge ?? (edge > target.midY ? Position.after : .before)
-                let insertion = over + (position == .after ? 1 : 0)
-                let distance = over == from ? 0 : abs(table.rect(ofRow: from + (movingDown ? 1 : -1)).minY - rect.minY)
-                func shift(_ view: NSTableRowView, by offset: CGFloat) {
-                    moved.append((view, view.frame.minY))
-                    view.setFrameOrigin(NSPoint(x: view.frame.minX, y: view.frame.minY + offset))
-                }
-                shift(row, by: dy)
-                background = row.backgroundColor
-                if !row.isSelected { row.backgroundColor = .windowBackgroundColor }
-                wasLayerBacked = row.wantsLayer
-                row.wantsLayer = true
-                originalZ = row.layer?.zPosition ?? 0
-                row.layer?.zPosition = 1
-                outline.frame = row.bounds
-                outline.wantsLayer = true
-                outline.layer?.cornerRadius = 7
-                outline.layer?.borderWidth = 2
-                outline.layer?.borderColor = NSColor.controlAccentColor.cgColor
-                row.addSubview(outline)
-                for index in min(from, insertion)..<max(from, insertion) where index != from {
-                    if let neighbor = table.rowView(atRow: index, makeIfNecessary: false) {
-                        shift(neighbor, by: index > from ? -distance : distance)
-                    }
-                }
-                return position
-            }
-        }
-
-        private func makeBadge(count: Int) -> NSView {
-            let label = NSTextField(labelWithString: "\(count) sessions")
-            label.font = .systemFont(ofSize: 12, weight: .semibold)
-            label.textColor = .white
-            label.sizeToFit()
-            label.setFrameOrigin(NSPoint(x: 9, y: 4))
-            let pill = NSView(frame: NSRect(x: 0, y: 0, width: label.frame.width + 18,
-                                            height: label.frame.height + 8))
-            pill.wantsLayer = true
-            pill.layer?.backgroundColor = NSColor.systemBlue.cgColor
-            pill.layer?.cornerRadius = pill.frame.height / 2
-            pill.layer?.zPosition = 1
-            pill.addSubview(label)
-            return pill
-        }
-
         private func track(_ source: TreeDragRow, rowView: Row, in window: NSWindow, from down: NSEvent) -> Bool {
             guard let key = source.key else { return false }
             let start = down.locationInWindow
-            let indicator = NSView()
-            indicator.wantsLayer = true
+            let drag = TableRowDrag()
+            let indicator = drag.indicator
             func highlight(_ row: Row, at position: Position) {
                 let inside = position == .inside
                 var rect = row.bounds
@@ -175,7 +101,7 @@ struct TreeDragRow: NSViewRepresentable {
                 indicator.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(inside ? 0.25 : 1).cgColor
                 row.addSubview(indicator)
             }
-            let preview = Preview()
+            let preview = drag.preview
             let table = rowView.enclosingScrollView?.documentView as? NSTableView
             let origin = table?.convert(start, from: nil) ?? start
             let from = table?.row(at: origin) ?? -1
@@ -195,77 +121,41 @@ struct TreeDragRow: NSViewRepresentable {
                     table.selectRowIndexes(IndexSet(integer: from), byExtendingSelection: false)
                 }
             }
-            var badge: NSView?
-            defer {
-                preview.reset()
-                indicator.removeFromSuperview()
-                badge?.removeFromSuperview()
-            }
-            var dragging = false
-            let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp, .keyDown]
-            // AppKit may wait indefinitely for mouseUp if we forward mouseDown
-            // after tracking was interrupted. Only pass through a complete click.
-            while window.isVisible && NSApp.isActive && rowView.window === window {
-                guard let event = window.nextEvent(matching: mask, until: Date(timeIntervalSinceNow: 0.1),
-                                                   inMode: .eventTracking, dequeue: false) else {
-                    if NSEvent.pressedMouseButtons & 1 == 0 || !NSApp.isActive { break }
-                    continue
+            return drag.track(in: window, from: down, view: rowView) {
+                if group, let table, from >= 0, from < table.numberOfRows {
+                    table.selectRowIndexes(IndexSet(integer: from), byExtendingSelection: false)
                 }
-                if event.type == .keyDown || event.window !== window { return true }
+            } update: { event in
                 let point = event.locationInWindow
-                if !dragging {
-                    if event.type == .leftMouseUp {
-                        if group, let table, from >= 0, from < table.numberOfRows {
-                            table.selectRowIndexes(IndexSet(integer: from), byExtendingSelection: false)
-                        }
-                        return false
-                    }
-                    dragging = hypot(point.x - start.x, point.y - start.y) >= 4
-                }
-                guard window.nextEvent(matching: mask, until: .distantPast, inMode: .eventTracking, dequeue: true) != nil else { break }
-                guard dragging else { continue }
-                preview.reset()
-                indicator.removeFromSuperview()
                 let done = event.type == .leftMouseUp
                 if !done { row(at: event)?.enclosingScrollView?.documentView?.autoscroll(with: event) }
-                if group, !done, let table {
-                    let pill = badge ?? makeBadge(count: keys.count)
-                    let cursor = table.convert(point, from: nil)
-                    let area = table.visibleRect
-                    pill.setFrameOrigin(NSPoint(
-                        x: max(area.minX, min(cursor.x + 14, area.maxX - pill.frame.width)),
-                        y: max(area.minY, min(cursor.y + 14, area.maxY - pill.frame.height))))
-                    if badge == nil {
-                        table.addSubview(pill, positioned: .above, relativeTo: nil)
-                        badge = pill
+                defer {
+                    if !done, !group, let table {
+                        preview.follow(table: table, from: from, delta: table.convert(point, from: nil).y - origin.y)
                     }
                 }
-                guard let row = row(at: event), let target = row.item else {
-                    if done { break }
-                    continue
+                if group, !done, let table {
+                    drag.showBadge("\(keys.count) sessions", in: table, at: point)
                 }
+                guard let row = row(at: event), let target = row.item else { return }
                 if source.parent != target.parent, target.parent == AppModel.favoritesGroup {
                     if group {
-                        if done { source.model.moveSessionGroup(keys, into: AppModel.favoritesGroup); break }
+                        if done { source.model.moveSessionGroup(keys, into: AppModel.favoritesGroup); return }
                         highlight(row, at: .inside)
-                        continue
+                        return
                     }
                     guard source.folder == nil,
                           let profile = source.model.profiles.first(where: { AppModel.TreeItem.session($0).id == key }),
-                          !profile.favorite else {
-                        if done { break }
-                        continue
-                    }
+                          !profile.favorite else { return }
                     if done {
                         source.model.toggleFavorite(profile)
-                        break
+                        return
                     }
                     highlight(row, at: .inside)
-                    continue
+                    return
                 }
                 if source.parent == AppModel.favoritesGroup, target.parent != source.parent || target.key == nil {
-                    if done { break }
-                    continue
+                    return
                 }
                 let position = target.placement(y: row.convert(point, from: nil).y, height: row.bounds.height)
                 let otherFolder = target.folder != nil && target.key != key
@@ -275,27 +165,22 @@ struct TreeDragRow: NSViewRepresentable {
                     if let position = preview.update(table: table, from: from, over: table.row(at: location),
                                                      delta: location.y - origin.y,
                                                      folderEdge: otherFolder ? position : nil) {
-                        if !done { continue }
+                        if !done { return }
                         preview.reset()
                         if target.key != key { target.move(keys, to: position) }
-                        break
+                        return
                     }
                 }
-                guard !keys.contains(target.key ?? "") else {
-                    if done { break }
-                    continue
-                }
+                guard !keys.contains(target.key ?? "") else { return }
                 if position != .inside && source.parent != target.parent {
-                    if done { break }
-                    continue
+                    return
                 }
                 if done {
                     target.move(keys, to: position)
-                    break
+                    return
                 }
                 highlight(row, at: position)
             }
-            return true
         }
     }
 }

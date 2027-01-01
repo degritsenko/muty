@@ -42,11 +42,13 @@ struct SessionProfile: Codable, Identifiable, Equatable {
     var jumpHostID: UUID?
     var authentication: AuthenticationMode = .password
     func displayEndpoint(includeUser: Bool = true) -> String {
+        guard connectionType.usesSSH else { return connectionType.title }
         let address = port == 22 ? host : PortForward.address(host) + ":\(port)"
         return includeUser ? "\(user)@\(address)" : address
     }
 
-    var endpoint: String { connectionType == .files ? "Files" : connectionType == .localShell ? "Local Shell" : "\(user)@\(host):\(port)" }
+    // The full address is part of saved SFTP bookmark keys.
+    var endpoint: String { connectionType.usesSSH ? "\(user)@\(host):\(port)" : connectionType.title }
 
     init() {}
 
